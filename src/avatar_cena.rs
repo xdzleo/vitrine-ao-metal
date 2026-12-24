@@ -283,9 +283,6 @@ impl Ator {
         if (self.piscada..self.piscada + 0.14).contains(&t) { rosto.olho = quadro::PISCADA; }
         (pose, rosto)
     }
-
-    /// Falta um quadro novo: a animação dele anda a uns 20 por segundo.
-    pub fn compasso(&self) -> f32 { 1.0 / 20.0 }
 }
 
 #[cfg(test)]

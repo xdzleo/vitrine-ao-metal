@@ -1477,6 +1477,7 @@ fn itens_do_guia(ui: &UiState, pagina: usize) -> Vec<Item> {
     let mut v = Vec::new();
     if x360::jogando(ui) {
         v.extend([Retomar, Conquistas]);
+        if ui.dlss5.is_some() { v.push(Dlss5); }
         if ui.overlay_jogo { v.push(Overlay); }
         v.push(Fechar);
     }
@@ -1509,6 +1510,7 @@ fn explica(item: Item) -> &'static str {
     match item {
         Item::Retomar => "Volte ao jogo que está aberto.",
         Item::Conquistas => "As conquistas do jogo que está aberto.",
+        Item::Dlss5 => "Ajuste o DLSS 5 com o jogo aberto.",
         Item::Overlay => "Abra o menu do próprio jogo por cima dele.",
         Item::Capturar => "Guarde uma imagem do jogo.",
         Item::Gravar => "Grave um vídeo do jogo.",

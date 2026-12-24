@@ -63,6 +63,11 @@ pub fn parecer(steam_id: u32, loja: bool) -> Parecer {
     });
     Parecer::Esperando
 }
+/// O jogo tem o anti-cheat da Valve? Espera a resposta da loja: não chamar da thread da tela.
+pub fn tem_vac(steam_id: u32) -> Option<bool> {
+    let sabida = arquivo().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| ler(&t).remove(&steam_id));
+    sabida.or_else(|| baixar(steam_id)).map(|c| c.contains(&VAC))
+}
 fn categorias(v: &serde_json::Value, appid: u32) -> Option<Vec<u32>> {
     let lista: Vec<u32> = v[appid.to_string()]["data"]["categories"].as_array()?.iter()
         .filter_map(|c| c["id"].as_u64().map(|n| n as u32)).collect();

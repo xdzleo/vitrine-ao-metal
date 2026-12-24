@@ -293,7 +293,7 @@ pub(crate) fn animar(ui: &mut UiState, dt: f32) -> bool {
 /* ------------------------------------------------------------------ */
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Cartao { Voltar, Trofeus, Overlay, Ultimo, Downloads, Novidades, Loja, Foto }
+enum Cartao { Voltar, Trofeus, Dlss5, Overlay, Ultimo, Downloads, Novidades, Loja, Foto }
 
 /// Com um jogo aberto, primeiro o que é dele; sem jogo, a ordem do console: as dicas (aqui, a
 /// loja), a captura nova e as novidades.
@@ -303,6 +303,7 @@ fn cartoes(ui: &UiState) -> Vec<Cartao> {
     if jogando(ui) {
         v.push(Cartao::Voltar);
         if matches!(ui.conquistas_estado, Some(Ok(()))) { v.push(Cartao::Trofeus); }
+        if ui.dlss5.is_some() { v.push(Cartao::Dlss5); }
         if ui.overlay_jogo { v.push(Cartao::Overlay); }
         if ui.downloads_ativos > 0 { v.push(Cartao::Downloads); }
         v.push(Cartao::Loja);
@@ -519,6 +520,7 @@ fn itens(ui: &UiState, lib: Option<&Library>, qual: Botao) -> Vec<Item> {
             v.push(item(I(ic::MEDIDOR), "FPS e temperaturas", Faz::Acao(Action::EasyFps)).liga(ui.easyfps_on));
             v.push(item(I(ic::TENDENCIA), "Ver as medidas", Faz::Abre(Page::Performance)).valor(if ui.easyfps_on && !ui.easyfps.fps.is_empty() { format!("{} FPS", ui.easyfps.fps) } else { String::new() }));
             v.push(item(I(ic::VENTO), "Ventoinhas", Faz::Abre(Page::Fans)));
+            if ui.dlss5.is_some() && !sem_jogo { v.push(item(I(ic::CAMADAS), "DLSS 5", Faz::Abre(Page::Dlss5)).valor(ui.dlss5.as_ref().map(|d| d.resumo().to_string()).unwrap_or_default())); }
             v.push(item(I(ic::CAMADAS), "Overlay do jogo", Faz::Acao(Action::Overlay)).apagada(sem_jogo || !ui.overlay_jogo));
         }
     }
@@ -686,6 +688,7 @@ pub fn passo_do_guia(ui: &mut UiState, i: Input, opcoes: bool, aberto: bool) -> 
         Cartao::Voltar => if aberto { Action::Resume } else { Action::None },
         Cartao::Trofeus => { ui.console.open(Page::Achievements); Action::Achievements }
         Cartao::Overlay => Action::Overlay,
+        Cartao::Dlss5 => { ui.console.open(Page::Dlss5); Action::None }
         Cartao::Ultimo => Action::Game(0),
         Cartao::Downloads => Action::Downloads,
         Cartao::Novidades => novidade(ui).map_or(Action::Catalogue, |jogo| Action::Abrir { jogo, jogar: false }),
@@ -1155,6 +1158,7 @@ fn cartao(t: &mut Tela, lib: &Library, qual: Cartao, x: f32, y: f32, cw: f32, ch
             match aberto { Some(i) => t.capa(lib, i, x + 16.0, y + 16.0, 48.0, 48.0, 6.0), None => selo(t, ic::TROFEU) }
             ("Acompanhe seu progresso".into(), "Troféus".into(), if total > 0 { format!("Obtidos: {obtidos}/{total}") } else { String::new() })
         }
+        Cartao::Dlss5 => { selo(t, ic::CAMADAS); grande(t, ic::CAMADAS); ("Imagem do jogo".into(), "DLSS 5".into(), ui.dlss5.as_ref().map(|d| d.resumo().to_string()).unwrap_or_default()) }
         Cartao::Overlay => { selo(t, ic::CAMADAS); grande(t, ic::CAMADAS); ("RenoDX e DLSS".into(), "Overlay do jogo".into(), "Abre por cima do jogo".into()) }
         Cartao::Loja => {
             // O azul do cartão de dicas, com as formas de luz.

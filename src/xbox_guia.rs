@@ -153,7 +153,7 @@ pub(super) enum Item {
     /// O grupo de voz do Xbox: criar ou, com ele aberto, chamar gente, o microfone e sair.
     Grupo, GrupoMudo, GrupoSair,
     Discord, WhatsApp, Steam, Ubisoft, Conversas, Nova,
-    Conquistas, Overlay, EasyFps, Ventoinhas, Fechar,
+    Conquistas, Dlss5, Overlay, EasyFps, Ventoinhas, Fechar,
     Capturar, Gravar, Volume, Mudo, Ajustes, Energia,
 }
 
@@ -179,6 +179,7 @@ pub(super) fn itens(ui: &UiState, aba: Aba) -> (Vec<Item>, usize) {
         Aba::Jogo => {
             let mut v = Vec::new();
             if aberto { v.extend([Retomar, Conquistas]); }
+            if aberto && ui.dlss5.is_some() { v.push(Dlss5); }
             if aberto && ui.overlay_jogo { v.push(Overlay); }
             v.extend([EasyFps, Ventoinhas]);
             if aberto { v.push(Fechar); }
@@ -197,6 +198,7 @@ fn pode(ui: &UiState, item: Item) -> bool {
         Item::Capturar | Item::Gravar => jogando(ui) && !ui.capture.busy,
         Item::Volume | Item::Mudo => ui.audio.available,
         Item::Overlay => jogando(ui) && ui.overlay_jogo,
+        Item::Dlss5 => jogando(ui) && ui.dlss5.is_some(),
         Item::Grupo => ui.gamertag.is_some(),
         Item::GrupoMudo => !ui.party.sem_mic,
         Item::Conquistas => jogando(ui) && matches!(ui.conquistas_estado, Some(Ok(()))),
@@ -277,6 +279,7 @@ pub fn passo_do_guia(ui: &mut UiState, i: Input, aberto: bool) -> Action {
         Item::Recente(k) => return Action::Game(k),
         Item::Conquistas => { c.open(Page::Achievements); return Action::Achievements; }
         Item::Overlay => return Action::Overlay,
+        Item::Dlss5 => c.open(Page::Dlss5),
         Item::Capturar => return Action::Screenshot,
         Item::Gravar => return Action::Record,
         Item::EasyFps => c.open(Page::Performance),
@@ -414,6 +417,7 @@ fn rotulo(ui: &UiState, item: Item) -> (char, String, String) {
             Some(Err(motivo)) => motivo.to_string(),
             None => "Verificando…".into(),
         }),
+        Item::Dlss5 => (icon::MONITOR, "DLSS 5", ui.dlss5.as_ref().map(|d| d.resumo().to_string()).unwrap_or_default()),
         Item::Overlay => (icon::MONITOR, "Overlay do jogo", "RenoDX e DLSS".into()),
         Item::Capturar => (icon::CAMERA, "Capturar imagem", String::new()),
         Item::Gravar => if ui.capture.recording { (icon::STOP, "Parar gravação", "Gravando".into()) } else { (GRAVAR, "Começar a gravar", String::new()) },
@@ -434,7 +438,7 @@ fn rotulo(ui: &UiState, item: Item) -> (char, String, String) {
 fn bloco_do_item(item: Item) -> u8 {
     match item {
         Item::Recente(_) | Item::Procurar | Item::Perfil | Item::Discord | Item::WhatsApp | Item::Steam | Item::Ubisoft => 1,
-        Item::Conversas | Item::Nova | Item::Ajustes | Item::Downloads | Item::Catalogo | Item::Conquistas | Item::Overlay => 2,
+        Item::Conversas | Item::Nova | Item::Ajustes | Item::Downloads | Item::Catalogo | Item::Conquistas | Item::Dlss5 | Item::Overlay => 2,
         Item::Energia | Item::EasyFps | Item::Ventoinhas => 3,
         Item::Fechar => 4,
         _ => 0,

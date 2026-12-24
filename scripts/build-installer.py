@@ -78,6 +78,9 @@ def main():
     add(RELEASE/'media/trophynx/listas.json', 'media/trophynx/listas.json')
     # A guarda da barra de tarefas, carregada dentro do Explorer (ver `barra_tarefas`).
     add(RELEASE/'media/tungsten_barra.dll', 'media/tungsten_barra.dll')
+    # O ajuste do DLSS 5 com o jogo aberto, carregado pelo mod dele (ver `dlss5`).
+    for name in ['matrix-dlss5.addon64', 'matrix-dlss5.addon32']:
+        add(RELEASE/'media/dlss5'/name, 'media/dlss5/'+name)
     for name in ['LICENSE', 'LEIAME.md']:
         add(ROOT/'native/trophynx'/name, 'licenses/trophynx/'+name)
     for name in ['LICENSE.txt', 'provenance.json']:

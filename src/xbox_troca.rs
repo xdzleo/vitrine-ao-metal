@@ -397,6 +397,80 @@ pub fn ventoinhas(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiStat
     });
 }
 
+/// O DLSS 5 DO JOGO: um ajuste por linha, com a barra ou a chave dele, e a linha em foco por
+/// extenso no pé (ver `dlss5.rs`). O jogo fica à vista ao lado: é olhando para ele que se ajusta.
+pub fn dlss5(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, w: f32, h: f32) {
+    const W: f32 = 800.0;
+    let vazia = crate::dlss5::Vista::default();
+    let d = ui.dlss5.as_ref().unwrap_or(&vazia);
+    let n = d.linhas.len();
+    let sel = ui.console.selected.min(n.saturating_sub(1));
+    let por_cima = crate::jogo_atras::desenhar(list, ui, w, h);
+    list.cores_exatas(|list| {
+        let t = &mut Tela { list, atlas, fonts, ui, r: regua(w, h) };
+        let s = t.r.s;
+        if por_cima {
+            t.list.ramp(0.0, 0.0, (X0 + W + 180.0) * s, h, alpha(argb(0xff101010), 0.94), alpha(argb(0xff101010), 0.0), 0.0);
+            t.list.rect(0.0, 0.0, w, 150.0 * s, alpha(argb(0xff101010), 0.5), 0.0);
+        } else {
+            t.list.rect(0.0, 0.0, w, h, FUNDO_P, 0.0);
+        }
+        let at = t.list.mark();
+        t.titulo_da_pagina(X0 - 1.0, 88.0, if ui.running_name.is_empty() { "Jogo" } else { &ui.running_name }, "DLSS 5");
+        let vista = janela(t.r.h, n, sel);
+        let mut anel = None;
+        for (pos, i) in vista.clone().enumerate() {
+            let (l, y, foco) = (&d.linhas[i], LY + LP * pos as f32, i == sel);
+            let cy = y + LH * 0.5;
+            t.ret(X0, y, W, LH, 3.0, if foco { BLOCO_FOCO } else { BLOCO });
+            if foco { anel = Some(y); }
+            t.fala_ate(R26, X0 + 28.0, cy, l.id.nome(), 290.0, TEXTO);
+            let fim = X0 + W - 28.0;
+            let lw = t.mede(R26, &l.valor);
+            t.fala(R26, fim - lw, cy, &l.valor, if l.ligada == Some(false) { CINZA } else { TEXTO });
+            if let Some(f) = l.fracao {
+                let (x, larg) = (X0 + 330.0, 270.0);
+                t.ret(x, cy - 3.0, larg, 6.0, 3.0, argb(0xff6a6a6a));
+                t.ret(x, cy - 3.0, larg * f, 6.0, 3.0, FOCO);
+                t.ret(x + (larg * f - 13.0).clamp(0.0, larg - 26.0), cy - 13.0, 26.0, 26.0, 13.0, BRANCO);
+            }
+            t.list.alvo_clique(X0 * s, y * s, W * s, LH * s, foco, |ui, i| ui.console.selected = i, i);
+        }
+        if let Some(y) = anel { t.borda(X0, y, W, LH, 8.0, 5.0); }
+        if n > vista.len() {
+            let alto = LP * vista.len() as f32 - (LP - LH);
+            let pega = (alto * vista.len() as f32 / n as f32).max(36.0);
+            t.ret(X0 + W + 22.0, LY, 4.0, alto, 2.0, argb(0xff4a4a4a));
+            t.ret(X0 + W + 22.0, LY + (alto - pega) * vista.start as f32 / (n - vista.len()) as f32, 4.0, pega, 2.0, argb(0xffb0b0b0));
+        }
+        if let Some(l) = d.linhas.get(sel) {
+            // A chapa acaba acima da caixa das dicas.
+            let x = X0 + W + 70.0;
+            let larg = (t.r.w - x - 98.0).max(300.0);
+            let dentro = larg - 56.0;
+            let explica = t.quebra(R26, l.id.explica(), dentro, 4);
+            let aviso = t.quebra(R20, &d.aviso, dentro, 4);
+            let quando = l.quando();
+            let alto = 84.0 + explica.len() as f32 * 35.0 + if quando.is_empty() { 0.0 } else { 46.0 } + if aviso.is_empty() { 0.0 } else { 12.0 + aviso.len() as f32 * 28.0 };
+            let mut y = t.r.h - 150.0 - alto;
+            t.ret(x, y, larg, alto, 3.0, BLOCO);
+            y += 36.0;
+            t.fala_ate(S26, x + 28.0, y, l.id.nome(), dentro, TEXTO);
+            y += 42.0;
+            for li in &explica { t.fala(R26, x + 28.0, y, li, CINZA); y += 35.0; }
+            if !quando.is_empty() { t.fala_ate(R26, x + 28.0, y + 8.0, quando, dentro, if l.na_hora { argb(0xff5ad168) } else { argb(0xffffd34d) }); y += 46.0; }
+            y += 8.0;
+            for li in &aviso { t.fala(R20, x + 28.0, y, li, CINZA); y += 28.0; }
+            let lados = if quando.is_empty() { "" } else { "[DPAD] Mudar   " };
+            t.dica(&format!("{lados}[A] {}   [B] Voltar", l.no_a()));
+        } else {
+            t.dica("[B] Voltar");
+        }
+        t.chega(at);
+        t.relogio(t.r.w - 98.0, 80.0);
+    });
+}
+
 /// O DESEMPENHO: a chave dos números sobre o jogo, e as leituras de agora.
 pub fn desempenho(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, w: f32, h: f32) {
     pagina(list, atlas, fonts, ui, w, h, |t| {

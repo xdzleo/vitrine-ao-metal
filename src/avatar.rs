@@ -5,7 +5,7 @@
 //! Microsoft publica (só o arquivo delas, 14 MB dos 116) e ficam em
 //! `%LOCALAPPDATA%\Vitrine\avatar`. O que se comprou à parte vem do servidor de avatares dela.
 //!
-//! O desenho é feito no processador por uma linha só, de prioridade baixa, e só enquanto alguém
+//! O desenho é feito no processador, em prioridade baixa, e só enquanto alguém
 //! está olhando: `mostrar` diz o que a tela quer e `quadro` entrega a imagem pronta.
 //!
 //! O avatar mudado aqui fica neste PC (`meu.bin`, no mesmo formato do console): nada é gravado
@@ -67,6 +67,8 @@ struct Estado {
     pedido: Option<Pedido>,
     fase: Fase,
     quadro: Option<Vec<u8>>,
+    /// Um quadro já mostrado: a memória dele serve ao próximo.
+    usado: Option<Vec<u8>>,
     guarda: Option<Arc<Guarda>>,
     /// Quem está em cena, e a conta de vezes que ele mudou.
     quem: Option<Descricao>,
@@ -77,7 +79,7 @@ struct Estado {
     de_novo: bool,
 }
 
-static ESTADO: Mutex<Estado> = Mutex::new(Estado { pedido: None, fase: Fase::Comecando, quadro: None, guarda: None, quem: None, vez: 0, da_conta: None, gesto: None, de_novo: false });
+static ESTADO: Mutex<Estado> = Mutex::new(Estado { pedido: None, fase: Fase::Comecando, quadro: None, usado: None, guarda: None, quem: None, vez: 0, da_conta: None, gesto: None, de_novo: false });
 static ACORDA: Condvar = Condvar::new();
 
 fn estado() -> MutexGuard<'static, Estado> { ESTADO.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -104,6 +106,8 @@ pub fn mostrar(pedido: Option<Pedido>) {
 
 /// O quadro novo, se há um.
 pub fn quadro() -> Option<Vec<u8>> { estado().quadro.take() }
+/// A tela já copiou este quadro.
+pub fn devolve(q: Vec<u8>) { estado().usado = Some(q); }
 pub fn tem_quadro() -> bool { estado().quadro.is_some() }
 pub fn fase() -> Fase { estado().fase }
 pub fn guarda() -> Option<Arc<Guarda>> { estado().guarda.clone() }
@@ -364,6 +368,11 @@ fn pergunta_a_conta(tx: std::sync::mpsc::Sender<Descricao>, pasta: PathBuf) {
     });
 }
 
+/// De quanto em quanto tempo sai um quadro. PARADA, A TELA SÓ SE REDESENHA QUANDO ELE CHEGA: a
+/// vinte por segundo, a página inteira andava a vinte. Num processador que não dá conta, ele nunca
+/// ocupa mais de metade do tempo.
+fn compasso(levou: Duration) -> Duration { (levou * 2).max(Duration::from_micros(16_600)) }
+
 fn linha() {
     crate::prioridade::abaixo_da_tela();
     let Some(pasta) = pasta() else { estado().fase = Fase::Falhou; return };
@@ -384,6 +393,7 @@ fn linha() {
     pergunta_a_conta(tx, pasta.clone());
     let mut of = Oficina { pacote, http, rt, pasta, sem: HashSet::new(), animacoes: HashMap::new() };
     let mut img = Imagem::nova(L, A);
+    let mut sobra: Vec<u8> = Vec::new();
     let mut ator: Option<Ator> = None;
     let (mut vestida, mut de_antes) = (0u64, None::<Pedido>);
     // O relógio da animação só anda enquanto ela está à vista.
@@ -427,13 +437,16 @@ fn linha() {
         img.limpa();
         a.figura.pinta(&pose, rosto, &camera(&pedido, a.figura.alto), if pedido.vista == Vista::Rosto { 0.0 } else { 0.35 }, &mut img);
         de_antes = Some(pedido);
-        let compasso = Duration::from_secs_f32(a.compasso());
+        // A cópia é feita antes da trava, e o quadro que ninguém pegou volta para ser reusado: a tela
+        // espera por ela a cada quadro, e esta linha tem menos prioridade do que a tela.
+        sobra.clear();
+        sobra.extend_from_slice(&img.px);
         {
             let mut e = estado();
-            if e.pedido.is_some() { e.quadro = Some(img.px.clone()); }
+            if e.pedido.is_some() { sobra = e.quadro.replace(std::mem::take(&mut sobra)).or(e.usado.take()).unwrap_or_default(); }
         }
         crate::wake::notify();
-        if let Some(resta) = compasso.checked_sub(agora.elapsed()) { std::thread::sleep(resta); }
+        std::thread::sleep(compasso(agora.elapsed()).saturating_sub(agora.elapsed()));
     }
 }
 
@@ -474,6 +487,12 @@ mod testes {
     }
 
     #[test]
+    fn sessenta_por_segundo_e_nunca_mais_de_metade_do_processador() {
+        assert_eq!(compasso(Duration::from_millis(4)), Duration::from_micros(16_600));
+        assert_eq!(compasso(Duration::from_millis(30)), Duration::from_millis(60));
+    }
+
+    #[test]
     fn um_pedaco_errado_do_zip_nao_passa() {
         assert!(do_zip(b"").is_none());
         assert!(do_zip(b"PK\x03\x04").is_none());
@@ -500,6 +519,41 @@ mod testes {
                 }
             }
         });
+    }
+
+    /// Quanto um quadro ocupa do processador, com o avatar e as peças deste PC. Só lê.
+    #[test]
+    #[ignore = "usa o avatar guardado neste PC"]
+    fn quanto_custa_um_quadro() {
+        let pasta = pasta().unwrap();
+        let pacote = Pacote::abre(&pasta.join("pecas-17559.bin"), PORTUGUES).unwrap();
+        let of = Oficina { pacote, http: None, rt: tokio::runtime::Builder::new_current_thread().build().unwrap(), sem: HashSet::new(), animacoes: HashMap::new(), pasta: pasta.clone() };
+        let f = of.monta(&do_disco(&pasta).unwrap()).unwrap();
+        println!("{} triângulos", f.triangulos());
+        let (mut ator, mut img, mut animacoes) = (Ator::novo(f, 7), Imagem::nova(L, A), HashMap::new());
+        for vista in [Vista::Festa, Vista::Corpo, Vista::Rosto] {
+            let p = Pedido { giro: 0.0, vista, vivo: true };
+            let mut v: Vec<[f32; 2]> = (0..240).map(|k| {
+                let (pose, rosto) = ator.em(k as f32 / 60.0, &mut |n: u16| animacoes.entry(n).or_insert_with(|| Animacao::abre(&of.pacote.arquivo(n as usize)?).map(Arc::new)).clone());
+                let t = Instant::now();
+                img.limpa();
+                ator.figura.pinta(&pose, rosto, &camera(&p, ator.figura.alto), if vista == Vista::Rosto { 0.0 } else { 0.35 }, &mut img);
+                let pintou = t.elapsed().as_secs_f32() * 1000.0;
+                let t = Instant::now();
+                std::hint::black_box(img.px.clone());
+                let copiou = t.elapsed().as_secs_f32() * 1000.0;
+                // Em faixas ou de uma vez só, a imagem é a mesma.
+                if k % 40 == 0 {
+                    let mut inteira = Imagem::nova(L, A);
+                    ator.figura.pinta_em(A, &pose, rosto, &camera(&p, ator.figura.alto), if vista == Vista::Rosto { 0.0 } else { 0.35 }, &mut inteira);
+                    assert!(inteira.px == img.px, "{vista:?} {k}");
+                    if let Some(d) = std::env::var_os("AVATAR_FOTOS") { std::fs::write(Path::new(&d).join(format!("{vista:?}-{k}.raw")), &img.px).unwrap(); }
+                }
+                [pintou, copiou]
+            }).collect();
+            v.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            println!("{vista:?}: meio {:.2} ms, 95% {:.2} ms, pior {:.2} ms; cópia {:.2} ms", v[120][0], v[228][0], v[239][0], v.iter().map(|x| x[1]).sum::<f32>() / 240.0);
+        }
     }
 
     #[test]

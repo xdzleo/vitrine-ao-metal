@@ -654,7 +654,13 @@ pub fn draw(
     let inset = s(4.) * press;
     let fio = s(1.).max(1.);
 
-    if crate::jogo_atras::desenhar(list, ui, w, h) {
+    let por_cima = crate::jogo_atras::desenhar(list, ui, w, h);
+    if por_cima && ui.console.page == Page::Dlss5 {
+        // O DLSS 5 se ajusta olhando para o jogo: só a coluna da lista escurece.
+        let p = enter(0);
+        list.ramp(0., 0., x + s(1060.), h, alpha(glass::INK, 0.92 * p), alpha(glass::INK, 0.), 0.);
+        list.rect(0., 0., w, s(110.), alpha(glass::INK, 0.45 * p), 0.);
+    } else if por_cima {
         // POR CIMA DO JOGO: um véu inteiro, porque estas páginas têm letra na tela toda.
         list.rect(0., 0., w, h, alpha(glass::INK, 0.84 * enter(0)), 0.);
     } else {
@@ -749,6 +755,81 @@ pub fn draw(
                 list.shift_fade(at, 0., lift(p), p);
             }
             text(list, small, x + s(32.), s(766.), "Ligado, o FPS e as temperaturas ficam no canto do jogo quando você volta para ele.", s(1700.), glass::SOFT);
+        }
+        Page::Dlss5 => {
+            /* O DLSS 5 DO JOGO: um ajuste por linha, com a barra ou a chave dele; ao lado, o que
+             * a linha em foco faz e quando a mudança vale. */
+            let vazia = crate::dlss5::Vista::default();
+            let d = ui.dlss5.as_ref().unwrap_or(&vazia);
+            let at = list.mark();
+            text(list, title, x, s(130.), "DLSS 5", s(1720.), glass::TEXT);
+            text(list, body, x, s(130.) + title.line_height + s(2.), &ui.running_name, s(1720.), glass::SOFT);
+            let p = enter(0);
+            list.shift_fade(at, 0., lift(p), p);
+            const A_VISTA: usize = 9;
+            let n = d.linhas.len();
+            let (ty, th, pitch, lw) = (s(268.), s(68.), s(75.), s(800.));
+            let alto = pitch * A_VISTA as f32 - (pitch - th);
+            let sobra = n.saturating_sub(A_VISTA) as f32;
+            let start_at = m.list_scroll.get(ui.console.selected.saturating_sub(6) as f32).min(sobra);
+            let sel_at = m.list.get(ui.console.selected as f32);
+            let at = list.mark();
+            list.set_clip_band(ty - s(2.), ty + alto + s(2.));
+            list.clipped(|list| {
+                let row_y = |i: f32| ty + (i - start_at) * pitch;
+                let first = (start_at.floor() as usize).saturating_sub(1);
+                for i in first..n.min(first + A_VISTA + 2) { glass::panel(list, x, row_y(i as f32), lw, th, s(10.), scale); }
+                glass::lens(list, x + inset, row_y(sel_at) + inset, lw - inset * 2., th - inset * 2., s(10.), 1.);
+                for (i, l) in d.linhas.iter().enumerate().skip(first).take(A_VISTA + 2) {
+                    let y = row_y(i as f32);
+                    list.alvo_clique(x, y, lw, th, ui.console.selected == i, |ui, i| ui.console.selected = i, i);
+                    let e = (1. - (i as f32 - sel_at).abs()).clamp(0., 1.);
+                    let ink = glass::letra(glass::TEXT, e);
+                    let ly = y + (th - body.line_height) * 0.5;
+                    text(list, body, x + s(32.), ly, l.id.nome(), s(290.), ink);
+                    let vw = body.measure(&l.valor).min(s(260.));
+                    if let Some(on) = l.ligada {
+                        glass::switch(list, x + lw - s(92.), y + (th - s(32.)) * 0.5, if on { 1. } else { 0. }, e, scale);
+                        text(list, body, x + lw - s(116.) - vw, ly, &l.valor, vw + 1., ink);
+                    } else {
+                        text(list, body, x + lw - s(32.) - vw, ly, &l.valor, vw + 1., ink);
+                    }
+                    if let Some(f) = l.fracao { glass::trilho(list, x + s(340.), y + (th - s(10.)) * 0.5, s(270.), s(10.), f, glass::TEXT, e); }
+                }
+            });
+            rolagem(list, x + lw + s(12.), ty, alto, n, A_VISTA, ui.console.selected, scale);
+            let p = enter(1);
+            list.shift_fade(at, 0., lift(p), p);
+            // A linha em foco, por extenso, numa chapa no pé: o resto da tela é do jogo.
+            let at = list.mark();
+            let folga = s(28.);
+            let (cx, cw) = (x + lw + s(60.), s(900.));
+            let (dx, dw) = (cx + folga, cw - folga * 2.);
+            let foco = d.linhas.get(ui.console.selected);
+            let explica = foco.map(|l| body.wrap(l.id.explica(), dw, 4)).unwrap_or_default();
+            let aviso = small.wrap(&d.aviso, dw, 3);
+            let tem_quando = foco.is_some_and(|l| !l.quando().is_empty());
+            let ch = folga * 2. + forte.line_height + s(10.) + explica.len() as f32 * body.line_height
+                + if tem_quando { s(16.) + small.line_height } else { 0. }
+                + if aviso.is_empty() { 0. } else { s(16.) + aviso.len() as f32 * small.line_height };
+            let mut y = ty + alto - ch;
+            glass::panel(list, cx, y, cw, ch, s(10.), scale);
+            y += folga;
+            if let Some(l) = d.linhas.get(ui.console.selected) {
+                text(list, forte, dx, y, l.id.nome(), dw, glass::TEXT);
+                y += forte.line_height + s(10.);
+                for linha in &explica { list.text(body, dx, y, linha, glass::SOFT); y += body.line_height; }
+                if tem_quando {
+                    y += s(16.);
+                    list.rect(dx, y + (small.line_height - s(12.)) * 0.5, s(12.), s(12.), if l.na_hora { glass::BRASA } else { t.yellow }, s(3.));
+                    text(list, small, dx + s(26.), y, l.quando(), dw - s(26.), glass::TEXT);
+                    y += small.line_height;
+                }
+            }
+            y += s(16.);
+            for linha in &aviso { list.text(small, dx, y, linha, t.yellow); y += small.line_height; }
+            let p = enter(2);
+            list.shift_fade(at, 0., lift(p), p);
         }
         Page::Fans => {
             /* AS VENTOINHAS: duas linhas, a bomba e os fans. Os lados mudam de 5 em 5 e o
@@ -859,6 +940,11 @@ pub fn draw(
             list.shift_fade(at, 0., lift(p), p);
             text(list, small, x, s(800.), &ui.console.message, s(1640.), t.yellow);
         }
+    }
+    if let Some(l) = ui.dlss5.as_ref().filter(|_| ui.console.page == Page::Dlss5).and_then(|d| d.linhas.get(ui.console.selected)) {
+        let lados = if l.quando().is_empty() { "" } else { "[DPAD] Mudar   " };
+        list.prompt(small, ui, x, h - s(44.), &format!("{lados}[A] {}   [B] Voltar", l.no_a()), glass::SOFT);
+        return;
     }
     list.prompt(small, ui, x, h - s(44.), "[DPAD] Navegar   [A] Confirmar   [B] Voltar", glass::SOFT);
 }

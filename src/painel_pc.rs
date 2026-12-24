@@ -82,6 +82,7 @@ pub fn linhas(ui: &crate::layout::UiState) -> usize {
     match ui.console.page {
         crate::console_model::Page::Tarefas => ui.pc.resumo.programas.len(),
         crate::console_model::Page::Apps => ui.pc.apps.len(),
+        crate::console_model::Page::Dlss5 => ui.dlss5.as_ref().map_or(0, |d| d.linhas.len()),
         _ => 0,
     }
 }

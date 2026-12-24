@@ -341,7 +341,7 @@ pub fn achar<'a>(catalogo: &'a [Entrada], nome: &str, steam: Option<u32>) -> Opt
     None
 }
 
-fn pasta_dados() -> PathBuf {
+pub(crate) fn pasta_dados() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Vitrine").join("renodx")
 }
 
@@ -467,6 +467,19 @@ fn contem_sem_caixa(b: &[u8], agulha: &[u8]) -> bool {
     agulha.len() <= b.len() && b.windows(agulha.len()).any(|w| w.eq_ignore_ascii_case(agulha))
 }
 
+/// O jogo só desenha em Vulkan? Ali o ReShade não entra por uma DLL na pasta (ver `camada_vulkan`).
+pub(crate) fn so_vulkan(exe: &Path) -> bool {
+    let Ok(b) = std::fs::read(exe) else { return false };
+    let Some(pe) = ler_pe_bytes(&b) else { return false };
+    let outra = pe.imports.iter().any(|i| i == "dxgi.dll" || i == "opengl32.dll" || i.starts_with("d3d")) || menciona_api_moderna(&b);
+    !outra && (pe.imports.iter().any(|i| i == "vulkan-1.dll") || contem_sem_caixa(&b, b"vulkan-1.dll"))
+}
+
+/// O jogo sabe desenhar em Vulkan, entre outras? O Unity guarda isso na DLL dele.
+pub(crate) fn fala_vulkan(exe: &Path) -> bool {
+    [exe.to_path_buf(), exe.with_file_name("UnityPlayer.dll")].iter().any(|p| std::fs::read(p).is_ok_and(|b| contem_sem_caixa(&b, b"vulkan-1.dll")))
+}
+
 /// O nome do proxy do ReShade para este executável (o `PickDllName`).
 pub fn nome_do_proxy(exe: &Path) -> String {
     let Ok(bytes) = std::fs::read(exe) else { return "dxgi.dll".into() };
@@ -484,7 +497,7 @@ pub fn nome_do_proxy(exe: &Path) -> String {
 }
 
 const STUBS: &[&str] = &["launcher", "setup", "unins", "uninstall", "redist", "dxsetup", "vc_redist", "vcredist", "install", "installer", "config", "eac", "easyanticheat", "activation", "support", "benchmark", "updater", "bootstrap", "helper", "cleanup", "touchup"];
-const STUBS_COLADOS: &[&str] = &["gamelaunchhelper", "easyanticheat", "vcredist", "dxsetup", "unins000", "crashreport", "crashhandler", "crashpad", "crashsender", "errorreport", "certsupdater", "prereqsetup"];
+const STUBS_COLADOS: &[&str] = &["gamelaunchhelper", "easyanticheat", "vcredist", "dxsetup", "unins000", "crashreport", "crashhandler", "crashpad", "crashsender", "errorreport", "certsupdater", "prereqsetup", "uplifthelper"];
 const PASTAS_DE_TERCEIROS: &[&str] = &["redist", "_commonredist", "directx", "dotnet", "vcredist", "support", "easyanticheat", "battleye", "__installer", "_redist", "prereqs", "engine\\extras", "crashreport"];
 /// Pastas de conteúdo, grandes e sem executável de jogo: não vale descer nelas.
 const PASTAS_DE_CONTEUDO: &[&str] = &["content", "paks", "movies", "videos", "localization", "shadercache", "data", "archive", "sound", "audio", "dlc"];
@@ -563,7 +576,7 @@ pub fn executavel_do_jogo(pasta: &Path, jogo: &str, dica: Option<&Path>) -> Opti
 pub struct NaPasta {
     pub addon: Option<PathBuf>,
     pub addon_ligado: bool,
-    /// (nome do proxy, é ReShade) — o primeiro ReShade achado.
+    /// O nome do proxy do primeiro ReShade achado; `camada_vulkan::NOME` se ele entra pela camada.
     pub reshade: Option<String>,
 }
 
@@ -579,11 +592,13 @@ fn eh_addon_renodx(nome: &str) -> bool {
     n.starts_with("renodx-") && (n.ends_with(".addon64") || n.ends_with(".addon32"))
 }
 
-/// Um arquivo é ReShade? Pelo nome do produto no recurso de versão (UTF-16 "ReShade").
+/// Um arquivo é ReShade? Pelo nome do produto no recurso de versão (UTF-16 "ReShade") e pelo que só
+/// ele exporta: o OptiScaler, que ocupa os mesmos nomes, também traz a palavra dentro.
 pub fn eh_reshade(caminho: &Path) -> bool {
     let Ok(b) = std::fs::read(caminho) else { return false };
     let alvo: Vec<u8> = "ReShade".bytes().flat_map(|c| [c, 0]).collect();
-    b.windows(alvo.len()).any(|w| w == alvo.as_slice())
+    let tem = |o_que: &[u8]| memchr::memmem::find(&b, o_que).is_some();
+    tem(&alvo) && tem(b"ReShadeVersion")
 }
 
 pub fn na_pasta(pasta: &Path) -> NaPasta {
@@ -595,16 +610,18 @@ pub fn na_pasta(pasta: &Path) -> NaPasta {
     let ligado = addons.iter().find(|p| !p.to_string_lossy().ends_with(".disabled")).cloned();
     r.addon_ligado = ligado.is_some();
     r.addon = ligado.or_else(|| addons.first().cloned());
-    r.reshade = PROXIES.iter().find(|n| { let p = pasta.join(n); p.is_file() && eh_reshade(&p) }).map(|n| n.to_string());
+    r.reshade = PROXIES.iter().find(|n| { let p = pasta.join(n); p.is_file() && eh_reshade(&p) }).map(|n| n.to_string())
+        .or_else(|| crate::camada_vulkan::tem(pasta).then(|| crate::camada_vulkan::NOME.to_string()));
     r
 }
 
 /// O jogo está aberto? Algum processo com o nome de um `.exe` da pasta.
-fn jogo_aberto(pasta: &Path) -> bool {
+pub(crate) fn jogo_aberto(pasta: &Path) -> bool {
     let nomes: HashSet<String> = std::fs::read_dir(pasta).into_iter().flatten().flatten()
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.to_lowercase().ends_with(".exe"))
         .map(|n| n.to_lowercase())
+        // O ajudante do DLSS 5 tem o mesmo nome em todo jogo: aberto, pode ser o de outro.
+        .filter(|n| n.ends_with(".exe") && n != crate::dlss5::AJUDANTE)
         .collect();
     if nomes.is_empty() { return false; }
     processos().iter().any(|p| nomes.contains(p))
@@ -630,8 +647,9 @@ fn processos() -> Vec<String> {
 
 // ---------------------------------------------------------------- ReShade
 
-/// Os dois DLLs do ReShade com addon, na biblioteca local; baixa e confere se faltar.
-fn reshade_pronto() -> Result<PathBuf, String> {
+/// Os dois DLLs do ReShade com addon, na biblioteca local; baixa e confere se faltar, ou se o que
+/// há é mais velho que `minimo`.
+pub(crate) fn reshade_pronto(minimo: &[u32]) -> Result<PathBuf, String> {
     let raiz = pasta_dados().join("reshade");
     // A versão mais nova já preparada por inteiro (as duas DLLs).
     let mut prontas: Vec<(Vec<u32>, PathBuf)> = std::fs::read_dir(&raiz).into_iter().flatten().flatten().map(|e| e.path())
@@ -639,16 +657,13 @@ fn reshade_pronto() -> Result<PathBuf, String> {
         .map(|d| (d.file_name().map(|n| n.to_string_lossy().split('.').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default(), d))
         .collect();
     prontas.sort();
-    if let Some((_, d)) = prontas.pop() { return Ok(d); }
+    if let Some((_, d)) = prontas.pop().filter(|(v, _)| v.as_slice() >= minimo) { return Ok(d); }
 
     let c = cliente().ok_or("sem rede")?;
     let versao = c.texto("https://reshade.me", Some("https://reshade.me"))
-        .and_then(|html| {
-            let i = html.find("/downloads/ReShade_Setup_")? + "/downloads/ReShade_Setup_".len();
-            let v: String = html[i..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-            html[i + v.len()..].starts_with("_Addon.exe").then_some(v)
-        })
+        .and_then(|html| versao_no_site(&html))
         .unwrap_or_else(|| RESHADE_FIXADO.into());
+    if versao.split('.').filter_map(|x| x.parse().ok()).collect::<Vec<u32>>().as_slice() < minimo { return Err("não deu para baixar o ReShade novo que este jogo pede".into()); }
     let nome = format!("ReShade_Setup_{versao}_Addon.exe");
     let exe = c.bytes(&format!("https://reshade.me/downloads/{nome}"), Some("https://reshade.me"))
         .or_else(|| c.bytes(&format!("https://static.reshade.me/downloads/{nome}"), Some("https://reshade.me")))
@@ -684,6 +699,11 @@ fn reshade_pronto() -> Result<PathBuf, String> {
     let _ = std::fs::remove_dir_all(&fim);
     std::fs::rename(&tmp, &fim).map_err(|e| e.to_string())?;
     Ok(fim)
+}
+
+/// A versão do instalador com add-ons na página do ReShade. O link do instalador comum vem antes.
+fn versao_no_site(html: &str) -> Option<String> {
+    html.split("/downloads/ReShade_Setup_").skip(1).find_map(|r| r.split_once("_Addon.exe").map(|(v, _)| v).filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.')).map(String::from))
 }
 
 /// O início do ZIP anexado: o registro EOCD (PK\x05\x06) nos últimos 64 KB.
@@ -804,7 +824,7 @@ fn eh_reshade_nosso(caminho: &Path) -> bool {
 /// programa) ou que não está em UTF-8 (salvo à mão em ANSI, com acento num caminho)
 /// fica intocado: lido como vazio, ele seria trocado por uma seção só, e iam junto
 /// as pastas de efeitos, as teclas e o resto do que o usuário ajustou.
-fn ini_mexer(ini: &Path, mudar: impl FnOnce(&str) -> Option<String>) {
+pub(crate) fn ini_mexer(ini: &Path, mudar: impl FnOnce(&str) -> Option<String>) {
     let texto = match std::fs::read(ini) {
         Ok(b) => match String::from_utf8(b) { Ok(t) => t, Err(_) => return },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -819,12 +839,12 @@ fn ini_mexer(ini: &Path, mudar: impl FnOnce(&str) -> Option<String>) {
 }
 
 /// Põe uma chave do `ReShade.ini` num valor, trocando a linha se ela já existir.
-fn ini_definir(ini: &Path, secao: &str, chave: &str, valor: &str) {
+pub(crate) fn ini_definir(ini: &Path, secao: &str, chave: &str, valor: &str) {
     ini_mexer(ini, |texto| Some(ini_com(texto, secao, chave, valor)));
 }
 
 /// O texto do `.ini` com a chave no valor pedido. Puro, para testar.
-fn ini_com(texto: &str, secao: &str, chave: &str, valor: &str) -> String {
+pub(crate) fn ini_com(texto: &str, secao: &str, chave: &str, valor: &str) -> String {
     let quebra = if texto.contains("\r\n") { "\r\n" } else { "\n" };
     let mut linhas: Vec<String> = texto.lines().map(str::to_string).collect();
     let cab = format!("[{secao}]");
@@ -891,7 +911,7 @@ pub fn overlay_do_jogo(j: &Jogo) -> Option<[u16; 4]> {
 }
 
 /// Liga uma chave no `ReShade.ini` só se ela ainda não estiver lá.
-fn ini_garantir(ini: &Path, secao: &str, chave: &str, valor: &str) {
+pub(crate) fn ini_garantir(ini: &Path, secao: &str, chave: &str, valor: &str) {
     ini_mexer(ini, |texto| {
         let mut linhas: Vec<String> = texto.lines().map(str::to_string).collect();
         let cab = format!("[{secao}]");
@@ -914,6 +934,98 @@ fn ini_garantir(ini: &Path, secao: &str, chave: &str, valor: &str) {
 
 // ---------------------------------------------------------------- instalar e remover
 
+/// Deixa um ReShade com add-ons na pasta do jogo, se ainda não há. Devolve o nome do arquivo dele.
+pub(crate) fn por_reshade(exe: &Path, x64: bool) -> Result<String, String> {
+    let pasta = exe.parent().ok_or("executável sem pasta")?;
+    let dll = if x64 { "ReShade64.dll" } else { "ReShade32.dll" };
+    // O jogo que já se viu rodando em Vulkan, e o que só tem Vulkan.
+    let camada = crate::camada_vulkan::tem(pasta);
+    if camada || so_vulkan(exe) {
+        crate::camada_vulkan::por(pasta, x64, camada)?;
+        ini_do_reshade(&pasta.join("ReShade.ini"));
+        return Ok(crate::camada_vulkan::NOME.into());
+    }
+    let mut nome = nome_do_proxy(exe);
+    // No OpenGL os add-ons só enxergam a imagem inteira da 6.8 em diante.
+    let minimo: &[u32] = if nome == "opengl32.dll" { &[6, 8] } else { &[] };
+    if let Some(n) = na_pasta(pasta).reshade {
+        let alvo = pasta.join(&n);
+        // Só o que saiu daqui é trocado por um mais novo.
+        if !minimo.is_empty() && eh_reshade_nosso(&alvo) {
+            let novo = std::fs::read(reshade_pronto(minimo)?.join(dll)).map_err(|e| e.to_string())?;
+            if std::fs::read(&alvo).ok().as_deref() != Some(&novo[..]) { std::fs::write(&alvo, &novo).map_err(|e| format!("trocar o ReShade: {e}"))?; }
+        }
+        return Ok(n);
+    }
+    let mut alvo = pasta.join(&nome);
+    if alvo.is_file() {
+        /* O OPTISCALER JÁ OCUPA O LUGAR: ele mesmo abre um ReShade64.dll posto ao lado, com a
+         * chave ligada no arquivo dele. */
+        let opti = pasta.join("OptiScaler.ini");
+        let dele = x64 && opti.is_file() && std::fs::read(&alvo).is_ok_and(|b| memchr::memmem::find(&b, b"OptiScaler").is_some());
+        if !dele { return Err(format!("já existe um {nome} de outro mod nesta pasta; tire-o antes")); }
+        ini_definir(&opti, "Plugins", "LoadReshade", "true");
+        nome = dll.into();
+        alvo = pasta.join(dll);
+    }
+    std::fs::copy(reshade_pronto(minimo)?.join(dll), &alvo).map_err(|e| format!("copiar o ReShade: {e}"))?;
+    ini_do_reshade(&pasta.join("ReShade.ini"));
+    Ok(nome)
+}
+
+fn ini_do_reshade(ini: &Path) {
+    ini_garantir(ini, "ADDON", "DisabledAddons", "Generic Depth,Effect Runtime Sync");
+    ini_garantir(ini, "OVERLAY", "TutorialProgress", "4");
+    // O menu do ReShade (onde os mods se ajustam) anda pelo controle.
+    ini_definir(ini, "INPUT", "GamepadNavigation", "1");
+}
+
+/// O jogo tem DirectX e Vulkan, e o ReShade ficou do lado que ele não usa: passa para o outro.
+/// `false`: o que está lá não saiu daqui.
+pub(crate) fn trocar_de_lado(exe: &Path, x64: bool) -> Result<bool, String> {
+    let pasta = exe.parent().ok_or("executável sem pasta")?;
+    let Some(proxy) = na_pasta(pasta).reshade else { return Ok(false) };
+    if proxy == crate::camada_vulkan::NOME {
+        crate::camada_vulkan::tirar(pasta)?;
+        crate::camada_vulkan::devolver_ini(pasta);
+        por_reshade(exe, x64)?;
+        return Ok(true);
+    }
+    let caminho = pasta.join(&proxy);
+    if !PROXIES[..7].contains(&proxy.as_str()) || pasta.join(format!("{proxy}.renodx-bak")).is_file() || !eh_reshade_nosso(&caminho) { return Ok(false); }
+    crate::camada_vulkan::por(pasta, x64, true)?;
+    if let Err(e) = std::fs::remove_file(&caminho) {
+        // Presa por alguém: fica como estava.
+        let _ = crate::camada_vulkan::tirar(pasta);
+        crate::camada_vulkan::devolver_ini(pasta);
+        return Err(format!("tirar o {proxy}: {e}"));
+    }
+    Ok(true)
+}
+
+/// Tira o ReShade que saiu daqui, se nenhum add-on ficou usando (o de antes volta do `.renodx-bak`).
+pub(crate) fn tirar_reshade(pasta: &Path) -> Result<&'static str, String> {
+    let addons = crate::dlss5::pasta_dos_addons(pasta);
+    let sobrou = [pasta, addons.as_path()].iter().flat_map(|p| std::fs::read_dir(p).into_iter().flatten().flatten()).any(|e| {
+        let n = e.file_name().to_string_lossy().to_lowercase();
+        // A nossa DLL do submenu do DLSS 5 não é mod de ninguém: não segura o ReShade.
+        !crate::dlss5::NOSSAS.contains(&n.as_str()) && (n.ends_with(".addon") || n.ends_with(".addon64") || n.ends_with(".addon32"))
+    });
+    let Some(proxy) = na_pasta(pasta).reshade.filter(|_| !sobrou) else { return Ok("") };
+    if proxy == crate::camada_vulkan::NOME { crate::camada_vulkan::tirar(pasta)?; return Ok(" · ReShade removido"); }
+    let caminho = pasta.join(&proxy);
+    let bak = pasta.join(format!("{proxy}.renodx-bak"));
+    if bak.is_file() {
+        std::fs::rename(&bak, &caminho).or_else(|_| std::fs::copy(&bak, &caminho).map(|_| ())).map_err(|e| e.to_string())?;
+        return Ok(" · o ReShade de antes voltou");
+    }
+    if !eh_reshade_nosso(&caminho) { return Ok(""); }
+    std::fs::remove_file(&caminho).map_err(|e| e.to_string())?;
+    let opti = pasta.join("OptiScaler.ini");
+    if proxy == "ReShade64.dll" && opti.is_file() { ini_definir(&opti, "Plugins", "LoadReshade", "auto"); }
+    Ok(" · ReShade removido")
+}
+
 /// Instala ReShade (se preciso) e o addon do mod na pasta do executável. Devolve a mensagem.
 pub fn instalar(entrada: &Entrada, exe: &Path) -> Result<String, String> {
     let pasta = exe.parent().ok_or("executável sem pasta")?;
@@ -928,29 +1040,7 @@ pub fn instalar(entrada: &Entrada, exe: &Path) -> Result<String, String> {
     }
 
     // 1. ReShade
-    let antes = na_pasta(pasta);
-    let proxy = match &antes.reshade {
-        Some(n) => n.clone(),
-        None => {
-            let nome = nome_do_proxy(exe);
-            let alvo = pasta.join(&nome);
-            if alvo.is_file() && !eh_reshade(&alvo) {
-                return Err(format!("já existe um {nome} de outro mod nesta pasta; tire-o antes"));
-            }
-            let biblioteca = reshade_pronto()?;
-            if alvo.is_file() && !eh_reshade_nosso(&alvo) {
-                let bak = pasta.join(format!("{nome}.renodx-bak"));
-                if !bak.exists() { std::fs::copy(&alvo, &bak).map_err(|e| e.to_string())?; }
-            }
-            std::fs::copy(biblioteca.join(if pe.x64 { "ReShade64.dll" } else { "ReShade32.dll" }), &alvo).map_err(|e| format!("copiar o ReShade: {e}"))?;
-            let ini = pasta.join("ReShade.ini");
-            ini_garantir(&ini, "ADDON", "DisabledAddons", "Generic Depth,Effect Runtime Sync");
-            ini_garantir(&ini, "OVERLAY", "TutorialProgress", "4");
-            // O menu do ReShade (onde o RenoDX se ajusta) anda pelo controle.
-            ini_definir(&ini, "INPUT", "GamepadNavigation", "1");
-            nome
-        }
-    };
+    let proxy = por_reshade(exe, pe.x64)?;
 
     // 2. O addon (MZ e tamanho conferidos: página de erro e download cortado não passam).
     let arquivo = url.rsplit('/').next().unwrap_or("renodx.addon64").to_string();
@@ -975,7 +1065,6 @@ pub fn instalar(entrada: &Entrada, exe: &Path) -> Result<String, String> {
 pub fn remover(exe: &Path) -> Result<String, String> {
     let pasta = exe.parent().ok_or("executável sem pasta")?;
     if jogo_aberto(pasta) { return Err("feche o jogo antes de remover".into()); }
-    let estado = na_pasta(pasta);
     let mut tirados = 0;
     for e in std::fs::read_dir(pasta).into_iter().flatten().flatten() {
         let n = e.file_name().to_string_lossy().to_string();
@@ -984,22 +1073,7 @@ pub fn remover(exe: &Path) -> Result<String, String> {
             tirados += 1;
         }
     }
-    let sobrou_addon = std::fs::read_dir(pasta).into_iter().flatten().flatten().any(|e| {
-        let n = e.file_name().to_string_lossy().to_lowercase();
-        n.ends_with(".addon") || n.ends_with(".addon64") || n.ends_with(".addon32")
-    });
-    let mut reshade = "";
-    if let Some(proxy) = estado.reshade.filter(|_| !sobrou_addon) {
-        let caminho = pasta.join(&proxy);
-        let bak = pasta.join(format!("{proxy}.renodx-bak"));
-        if bak.is_file() {
-            std::fs::rename(&bak, &caminho).or_else(|_| std::fs::copy(&bak, &caminho).map(|_| ())).map_err(|e| e.to_string())?;
-            reshade = " · o ReShade de antes voltou";
-        } else if eh_reshade_nosso(&caminho) {
-            std::fs::remove_file(&caminho).map_err(|e| e.to_string())?;
-            reshade = " · ReShade removido";
-        }
-    }
+    let reshade = tirar_reshade(pasta)?;
     Ok(if tirados == 0 { format!("não havia mod RenoDX nesta pasta{reshade}") } else { format!("RenoDX removido{reshade}") })
 }
 
@@ -1129,7 +1203,7 @@ impl Servico {
 }
 
 /// Chamadas HTTP bloqueantes num runtime próprio (o resto do app usa reqwest async).
-mod rede {
+pub(crate) mod rede {
         use std::time::Duration;
         pub struct Cliente { rt: tokio::runtime::Runtime, c: ::reqwest::Client }
         impl Cliente {
@@ -1149,6 +1223,27 @@ mod rede {
             pub fn texto(&self, url: &str, referer: Option<&str>) -> Option<String> {
                 let r = self.pedir(url, referer)?;
                 self.rt.block_on(r.text()).ok()
+            }
+            /// Um arquivo grande, direto para o disco: `passo` recebe o que já veio e o total. Devolve o SHA-256.
+            pub fn baixar(&self, url: &str, destino: &std::path::Path, mut passo: impl FnMut(u64, u64)) -> Result<String, String> {
+                use sha2::Digest;
+                use std::io::Write;
+                self.rt.block_on(async {
+                    let rede = |_| "a internet caiu no meio do download".to_string();
+                    let mut r = self.c.get(url).timeout(Duration::from_secs(3600)).send().await.map_err(rede)?.error_for_status().map_err(|e| format!("o servidor respondeu {}", e.status().map_or(0, |s| s.as_u16())))?;
+                    let total = r.content_length().unwrap_or(0);
+                    let mut f = std::fs::File::create(destino).map_err(|e| format!("gravar o download: {e}"))?;
+                    let (mut soma, mut veio) = (sha2::Sha256::new(), 0u64);
+                    // Meio minuto sem chegar nada é internet caída.
+                    while let Some(b) = tokio::time::timeout(Duration::from_secs(30), r.chunk()).await.map_err(|_| "a internet parou no meio do download".to_string())?.map_err(rede)? {
+                        soma.update(&b);
+                        f.write_all(&b).map_err(|e| format!("gravar o download: {e}"))?;
+                        veio += b.len() as u64;
+                        passo(veio, total);
+                    }
+                    if total != 0 && veio != total { return Err("o download veio cortado".into()); }
+                    Ok(soma.finalize().iter().map(|b| format!("{b:02x}")).collect())
+                })
             }
             pub fn bytes(&self, url: &str, referer: Option<&str>) -> Option<Vec<u8>> {
                 let r = self.pedir(url, referer)?;
@@ -1177,6 +1272,17 @@ mod tests {
 
     use super::*;
     use std::path::PathBuf;
+
+    /// O ajudante do DLSS 5 é de 64 bits, e isso conta a favor: num jogo de 32 ele ganhava.
+    #[test]
+    fn o_ajudante_do_dlss5_nao_e_o_jogo() {
+        let d = std::env::temp_dir().join(format!("matrix-renodx-ajudante-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for (n, tam) in [("g.exe", 64), (crate::dlss5::AJUDANTE, 4096)] { std::fs::write(d.join(n), vec![0u8; tam]).unwrap(); }
+        assert_eq!(executavel_do_jogo(&d, "Outro Nome", None), Some(d.join("g.exe")));
+        assert!(crate::instalador::nao_e_o_jogo(crate::dlss5::AJUDANTE));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     /// Um `.exe` de DOS com lixo no 0x3C (até 4 GB) não vira um pedido de memória desse tamanho.
     #[test]
@@ -1232,6 +1338,12 @@ mod tests {
         assert_eq!(achar(&cat, "Resident Evil 4 Remake", Some(2050650)).unwrap().slug, "re4remake");
         assert!(achar(&cat, "Resident Evil 4", Some(254700)).is_some(), "sem appid casa pelo nome");
         assert_eq!(achar(&cat, "SILENT HILL 2", Some(2124490)).unwrap().url.as_deref(), Some("https://clshortfuse.github.io/renodx/renodx-silenthill2.addon64"));
+    }
+
+    #[test]
+    fn a_versao_do_reshade_e_a_do_instalador_com_addons() {
+        assert_eq!(versao_no_site(r#"<a href="/downloads/ReShade_Setup_6.9.1.exe">x</a> <a href="/downloads/ReShade_Setup_6.9.1_Addon.exe">y</a>"#).as_deref(), Some("6.9.1"));
+        assert_eq!(versao_no_site(r#"<a href="/downloads/ReShade_Setup_6.9.1.exe">x</a>"#), None);
     }
 
     #[test]
@@ -1345,7 +1457,7 @@ mod tests {
     #[test]
     #[ignore = "usa a rede"]
     fn reshade_de_verdade() {
-        let d = reshade_pronto().unwrap();
+        let d = reshade_pronto(&[6, 8]).unwrap();
         println!("{}", d.display());
         assert!(eh_reshade(&d.join("ReShade64.dll")) && eh_reshade(&d.join("ReShade32.dll")));
     }

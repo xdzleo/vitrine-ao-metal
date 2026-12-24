@@ -160,6 +160,8 @@ impl Service {
                             }
                         }
                         guarda=crate::tela_cheia::Guarda::default();
+                        // O submenu do DLSS 5 muda o jogo aberto por uma DLL que só entra na abertura.
+                        crate::dlss5::antes_de_abrir(&game.name,&game.target,game.steam_id);
                         /* OVERLAY DA STEAM DESLIGADO: conferido antes de abrir; se alguém
                          * o religou, a Steam é fechada e o `steam://` a abre já sem ele. */
                         if let Err(e)=crate::steam_overlay::antes_do_jogo(&game.target){let _=events.send(Event::Notice(e));}

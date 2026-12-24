@@ -8,6 +8,8 @@ pub enum Page {
     Performance,
     /// As ventoinhas: a bomba e os fans (linha 0 e 1).
     Fans,
+    /// Os ajustes do DLSS 5 do jogo aberto (ver `dlss5.rs`): uma linha para cada um.
+    Dlss5,
     Confirm(PowerAction),
     /// As conquistas do jogo aberto, por cima dele.
     Achievements,
@@ -111,6 +113,9 @@ pub enum Action {
     FanAdjust { row: u8, delta: i8 },
     /// Ventoinhas: o A de uma linha, entre o automático da BIOS e um % fixo.
     FanToggle(u8),
+    /// DLSS 5: os lados numa linha, e o A nela.
+    Dlss5Mudar { linha: u8, delta: i8 },
+    Dlss5Acionar(u8),
     /// Abriu a página de conquistas: carregar as do jogo aberto.
     Achievements,
     /// Troca de aplicativo: ir para o cartão. 0 é a própria Tungsten; `n` é a janela
@@ -141,6 +146,8 @@ pub enum QuickItem {
     Resume,
     /// O menu do ReShade dentro do jogo (RenoDX, DLSS), pelo controle.
     Overlay,
+    /// O submenu do DLSS 5 do jogo aberto.
+    Dlss5,
     Home,
     Volume,
     Mute,
@@ -155,7 +162,7 @@ pub enum QuickItem {
     Screenshot,
     Record,
 }
-pub const QUICK_ITEMS: [QuickItem; 14] = [
+pub const QUICK_ITEMS: [QuickItem; 15] = [
     QuickItem::Resume,
     QuickItem::Home,
     QuickItem::Volume,
@@ -165,6 +172,7 @@ pub const QUICK_ITEMS: [QuickItem; 14] = [
     QuickItem::Social,
     // Depois dos sete de sempre (o som abre no volume, o EasyFPS e o Social ficam à vista).
     QuickItem::Achievements,
+    QuickItem::Dlss5,
     QuickItem::Overlay,
     QuickItem::Settings,
     QuickItem::CloseGame,
@@ -204,8 +212,10 @@ pub struct Input {
     pub windows: usize,
     /// As duas respostas da confirmação uma embaixo da outra (Xbox 360 Metro).
     pub respostas_em_lista: bool,
-    /// Quantas linhas a lista da página tem (gerenciador de tarefas, apps).
+    /// Quantas linhas a lista da página tem (gerenciador de tarefas, apps, DLSS 5).
     pub linhas: usize,
+    /// O jogo aberto tem DLSS 5: o menu rápido abre o submenu dele.
+    pub dlss5: bool,
 }
 #[derive(Clone, Debug, Default)]
 pub struct State {
@@ -308,6 +318,10 @@ impl State {
                 Page::Fans => {
                     self.open(Page::Quick);
                     self.selected = quick_index(QuickItem::Fans);
+                }
+                Page::Dlss5 => {
+                    self.open(Page::Quick);
+                    self.selected = quick_index(QuickItem::Dlss5);
                 }
                 Page::Achievements => {
                     self.open(Page::Quick);
@@ -419,6 +433,7 @@ impl State {
                             self.energia_do_inicio = false;
                         }
                         QuickItem::Overlay if playing => return Overlay,
+                        QuickItem::Dlss5 if playing && input.dlss5 => self.open(Page::Dlss5),
                         QuickItem::Achievements if playing => {
                             self.open(Page::Achievements);
                             return Achievements;
@@ -445,6 +460,14 @@ impl State {
                     return FanAdjust { row, delta: delta.clamp(-100, 100) as i8 };
                 }
                 if input.accept { return FanToggle(row); }
+            }
+            Page::Dlss5 => {
+                self.selected = self.selected.saturating_add(input.down as usize).saturating_sub(input.up as usize).min(input.linhas.saturating_sub(1));
+                if input.linhas == 0 { return None; }
+                let linha = self.selected as u8;
+                let delta = input.right.min(20) as i8 - input.left.min(20) as i8;
+                if delta != 0 { return Dlss5Mudar { linha, delta }; }
+                if input.accept { return Dlss5Acionar(linha); }
             }
             Page::Power => {
                 self.selected = (self.selected.saturating_add(input.down as usize))
@@ -567,6 +590,29 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    /// O submenu do DLSS 5: só abre com o jogo tendo, os lados mudam a linha, o A a aciona, e o B
+    /// volta para o item do menu.
+    #[test]
+    fn o_submenu_do_dlss5_se_usa_so_pelo_controle() {
+        let mut s = State::default();
+        s.open(Page::Quick);
+        s.selected = quick_index(QuickItem::Dlss5);
+        let a = Input { accept: true, ..Default::default() };
+        assert_eq!((s.step(a, 0, true), s.page), (Action::None, Page::Quick));
+        s.step(Input { dlss5: true, ..a }, 0, true);
+        assert_eq!(s.page, Page::Dlss5);
+        let i = Input { dlss5: true, linhas: 4, ..Default::default() };
+        assert_eq!(s.step(Input { down: 9, ..i }, 0, true), Action::None);
+        assert_eq!(s.selected, 3);
+        assert_eq!(s.step(Input { left: 2, ..i }, 0, true), Action::Dlss5Mudar { linha: 3, delta: -2 });
+        s.step(Input { up: 2, ..i }, 0, true);
+        assert_eq!(s.step(Input { accept: true, ..i }, 0, true), Action::Dlss5Acionar(1));
+        // Sem linhas (o jogo acabou de fechar), nada é pedido.
+        assert_eq!(s.step(Input { accept: true, ..Default::default() }, 0, true), Action::None);
+        s.step(Input { back: true, ..i }, 0, true);
+        assert_eq!((s.page, s.selected), (Page::Quick, quick_index(QuickItem::Dlss5)));
+    }
+
     #[test]
     fn a_barra_da_troca_abre_o_gerenciador_e_os_apps_e_o_b_volta_no_botao() {
         use super::*;

@@ -1324,6 +1324,8 @@ pub enum DetailAction {
     Ajustes,
     /// Instalar ou remover o RenoDX (dos Ajustes).
     RenoDx,
+    /// Instalar ou remover o DLSS 5 (dos Ajustes).
+    Dlss5,
     /// Atualizar o VODKA do GTA VI (dos Ajustes).
     Vodka,
     /// Abrir a tela de mods do Nexus Mods (dos Ajustes).
@@ -1412,6 +1414,8 @@ pub enum AjusteLinha {
     Nuvem,
     /// Instalar ou remover o RenoDX.
     RenoDx,
+    /// Instalar ou remover o DLSS 5, pelo RHI.
+    Dlss5,
     /// Abrir os mods do Nexus Mods para este jogo.
     Mods,
     /// Destrancar no Xbox o que a Steam já tem destrancado.
@@ -1433,6 +1437,7 @@ pub fn ajustes_linhas(ui: &UiState) -> Vec<AjusteLinha> {
     }
     if ui.nuvem.conectado.is_some() { v.push(AjusteLinha::Nuvem); }
     v.push(AjusteLinha::RenoDx);
+    v.push(AjusteLinha::Dlss5);
     v.push(AjusteLinha::Mods);
     if !ui.steam_unlocked.is_empty() { v.push(AjusteLinha::SyncXbox); }
     // Só no jogo que roda pelo VODKA (o serviço responde só para ele).
@@ -1938,6 +1943,8 @@ pub struct UiState {
     pub ps5_folha: Option<crate::ps5ish_folha::Onde>,
     /// O jogo aberto tem ReShade na pasta: o menu rápido oferece o overlay dele.
     pub overlay_jogo: bool,
+    /// O DLSS 5 do jogo aberto, para o submenu dele no menu rápido (`None`: o jogo não tem).
+    pub dlss5: Option<crate::dlss5::Vista>,
     /// O jogo aberto, ao vivo, atrás do menu (ver `jogo_atras.rs`).
     pub jogo_atras: Option<crate::jogo_atras::Quadro>,
     /// O tamanho da pasta do jogo da ficha ("59,3 GB"); vazio enquanto soma.
@@ -1946,6 +1953,9 @@ pub struct UiState {
     pub renodx: crate::renodx::Estado,
     /// Esperando resposta do serviço do RenoDX (consulta, instalar, remover).
     pub renodx_ocupado: bool,
+    /// O DLSS 5 do jogo da ficha, e se o RHI está trabalhando nele agora.
+    pub dlss5_ficha: crate::dlss5_ficha::Estado,
+    pub dlss5_ocupado: bool,
     /// O VODKA do jogo da ficha (só GTA VI pelo emulador; vazio nos outros).
     pub vodka: crate::vodka::Estado,
     /// No menu, baixar pelo Real-Debrid (quando há conta e o link serve).
@@ -1968,6 +1978,8 @@ pub struct UiState {
     pub controle_total: bool,
     /// A zona morta do mouse do controle, em %.
     pub zona_morta: u8,
+    /// A opacidade do teclado da área de trabalho, em %.
+    pub teclado_opacidade: u8,
     pub games_background: bool,
     /// Overlay da Steam desligado (`steam_overlay`).
     pub steam_overlay_off: bool,
@@ -2170,10 +2182,12 @@ impl Default for UiState {
             arte_de: 0,
             home_appid: 0, logo_de: 0, logo_falta: 0, ps5_folha: None, xbox: Default::default(), xbox_grupos: Vec::new(), pacote: Default::default(),
             x360: Default::default(), blades: Default::default(), x360_listas: Vec::new(),
-            overlay_jogo: false, jogo_atras: None,
+            overlay_jogo: false, dlss5: None, jogo_atras: None,
             detail_tamanho: String::new(),
             renodx: Default::default(),
             renodx_ocupado: false,
+            dlss5_ficha: Default::default(),
+            dlss5_ocupado: false,
             vodka: Default::default(),
             download_via_debrid: false,
             monitors: Vec::new(),
@@ -2185,6 +2199,7 @@ impl Default for UiState {
             barras_todas: true,
             controle_total: true,
             zona_morta: 0,
+            teclado_opacidade: crate::teclado_flutuante::OPACIDADE_DE_FABRICA,
             games_background: false,
             steam_overlay_off: false,
             pular_launcher: true,
@@ -2388,7 +2403,7 @@ fn compose(
             use crate::console_model::Page;
             let pagina=match ui.console.page {
                 Page::Switcher=>Some(crate::xboxish::alternar as fn(&mut QuadList,&Atlas,&Fonts,&UiState,f32,f32)),Page::Tarefas=>Some(crate::xboxish::tarefas as _),
-                Page::Apps=>Some(crate::xboxish::apps as _),Page::Fans=>Some(crate::xboxish::ventoinhas as _),Page::Performance=>Some(crate::xboxish::desempenho as _),_=>None,
+                Page::Apps=>Some(crate::xboxish::apps as _),Page::Fans=>Some(crate::xboxish::ventoinhas as _),Page::Performance=>Some(crate::xboxish::desempenho as _),Page::Dlss5=>Some(crate::xboxish::dlss5 as _),_=>None,
             };
             if let Some(pagina)=pagina {pagina(list,atlas,fonts,ui,width,height);return false;}
         }
@@ -3305,6 +3320,18 @@ pub fn ajuste_texto(ui: &UiState, linha: AjusteLinha) -> (String, String, char, 
                 ("RenoDX".into(), if r.aviso.is_empty() { "Indisponível para este jogo".into() } else { r.aviso.clone() }, ic::MONITOR, None)
             }
         }
+        AjusteLinha::Dlss5 => {
+            use crate::dlss5_ficha::Faz;
+            let d = &ui.dlss5_ficha;
+            let (titulo, detalhe) = d.linha(ui.dlss5_ocupado);
+            let glifo = match d.faz() {
+                _ if d.alvo.is_empty() => ic::SEARCH,
+                Faz::Remover if !ui.dlss5_ocupado => ic::CLOSE,
+                Faz::Nada => ic::MONITOR,
+                _ => ic::DOWNLOAD,
+            };
+            (titulo, detalhe, glifo, None)
+        }
         AjusteLinha::Mods => (
             "Nexus Mods".into(),
             "Ver, buscar e instalar mods deste jogo".into(),
@@ -3364,7 +3391,7 @@ fn ajustes_sheet(
 
     let linhas = ajustes_linhas(ui);
     // Uma etiqueta antes de cada grupo (SAVE, RENODX, CONQUISTAS).
-    let grupo = |l: &AjusteLinha| match l { AjusteLinha::Save(_) | AjusteLinha::SemSave | AjusteLinha::AvisoXbox | AjusteLinha::XboxConsultando | AjusteLinha::Nuvem => 0, AjusteLinha::RenoDx => 1, AjusteLinha::Mods => 3, AjusteLinha::SyncXbox => 2, AjusteLinha::Vodka => 4 };
+    let grupo = |l: &AjusteLinha| match l { AjusteLinha::Save(_) | AjusteLinha::SemSave | AjusteLinha::AvisoXbox | AjusteLinha::XboxConsultando | AjusteLinha::Nuvem => 0, AjusteLinha::RenoDx | AjusteLinha::Dlss5 => 1, AjusteLinha::Mods => 3, AjusteLinha::SyncXbox => 2, AjusteLinha::Vodka => 4 };
     let grupos = { let mut g: Vec<u8> = linhas.iter().map(grupo).collect(); g.dedup(); g.len() };
     let pw = s(1000.0).min(width - s(96.0));
     let side = s(36.0);
@@ -3416,7 +3443,7 @@ fn ajustes_sheet(
         let g = grupo(l);
         if g != ultimo_grupo {
             ultimo_grupo = g;
-            let nome = match g { 0 => "Save", 1 => "RenoDX e HDR", 3 => "Mods", 4 => "Emulador", _ => "Conquistas" };
+            let nome = match g { 0 => "Save", 1 => "Imagem", 3 => "Mods", 4 => "Emulador", _ => "Conquistas" };
             list.text(micro, lx, yy + s(6.0), nome, soft);
             yy += label_h + s(10.0);
         }

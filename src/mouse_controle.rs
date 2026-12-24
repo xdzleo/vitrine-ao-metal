@@ -649,6 +649,15 @@ unsafe fn pode_agir_porque() -> (Option<bool>, &'static str) {
 /// uma linha em `mouse.log` com o motivo e a janela da frente. "Às vezes para do nada" só
 /// se resolve com isso na mão. Pequeno: passou de 256 KB, recomeça.
 fn anotar(ligado: bool, motivo: &str) {
+    escrever(if ligado { "LIGOU" } else { "DESLIGOU" }, motivo);
+}
+
+/// O que mais explica o controle parado, no mesmo arquivo (ver `alternar::garantir`).
+pub fn registrar(texto: &str) {
+    escrever("FRENTE", texto);
+}
+
+fn escrever(o_que: &str, motivo: &str) {
     if cfg!(test) {
         return;
     }
@@ -664,7 +673,7 @@ fn anotar(ligado: bool, motivo: &str) {
     let linha = format!(
         "{:02}:{:02}:{:02} {} {} | frente {} [{},{},{},{}] {}\n",
         agora.wHour, agora.wMinute, agora.wSecond,
-        if ligado { "LIGOU" } else { "DESLIGOU" }, motivo,
+        o_que, motivo,
         String::from_utf16_lossy(&classe[..n]), r.left, r.top, r.right, r.bottom, exe
     );
     if caminho.metadata().is_ok_and(|m| m.len() > 256 * 1024) {
@@ -941,7 +950,7 @@ unsafe fn abrir_teclado(e: &mut Estado, b: &Bruto, campo: Option<RECT>) {
 /// digita, B fecha, X apaga, Y é espaço, LT maiúsculas, RT símbolos, LB/RB andam com o
 /// cursor do texto, Menu é Enter (e fecha), View fecha. Como no modo Xbox.
 unsafe fn passo_teclado(e: &mut Estado, b: &Bruto, agora: Instant) {
-    use teclado_flutuante::Saida;
+    use teclado_flutuante::{soar, Saida, Toque};
     let subiu = |m: u32| b.botoes & m != 0 && e.antes.botoes & m == 0;
     let desceu = |m: u32| b.botoes & m == 0 && e.antes.botoes & m != 0;
     let (x, y) = (b.lx, b.ly);
@@ -962,11 +971,13 @@ unsafe fn passo_teclado(e: &mut Estado, b: &Bruto, agora: Instant) {
         (Some(d), Some((antes, proxima))) if d == antes => {
             if agora >= proxima {
                 teclado_flutuante::mexer(|t| t.mover(d.0, d.1));
+                soar(Toque::Andou);
                 e.nav = Some((d, agora + Duration::from_millis(85)));
             }
         }
         (Some(d), _) => {
             teclado_flutuante::mexer(|t| t.mover(d.0, d.1));
+            soar(Toque::Andou);
             e.nav = Some((d, agora + Duration::from_millis(320)));
         }
         (None, _) => e.nav = None,
@@ -978,6 +989,9 @@ unsafe fn passo_teclado(e: &mut Estado, b: &Bruto, agora: Instant) {
             t.apertar(tecla)
         })
         .flatten();
+        if saida.is_none() {
+            soar(Toque::Trocou);
+        }
     }
     if subiu(bit::X) {
         saida = Some(Saida::Apagar);
@@ -988,32 +1002,42 @@ unsafe fn passo_teclado(e: &mut Estado, b: &Bruto, agora: Instant) {
     let lt = b.lt >= if e.lt { 0.35 } else { 0.55 };
     if lt && !e.lt {
         teclado_flutuante::mexer(|t| t.trocar_maiuscula());
+        soar(Toque::Trocou);
     }
     e.lt = lt;
     let rt = b.rt >= if e.rt { 0.35 } else { 0.55 };
     if rt && !e.rt {
         teclado_flutuante::mexer(|t| t.trocar_pagina());
+        soar(Toque::Trocou);
     }
     e.rt = rt;
     if subiu(bit::LB) && b.botoes & bit::RB == 0 {
         tecla(VK_LEFT, None);
+        soar(Toque::Andou);
     }
     if subiu(bit::RB) && b.botoes & bit::LB == 0 {
         tecla(VK_RIGHT, None);
+        soar(Toque::Andou);
+    }
+    if saida.is_some() {
+        soar(teclado_flutuante::toque_de(&saida));
     }
     if let Some(s) = saida {
         teclado_flutuante::enviar(&s);
     }
     if subiu(bit::B) {
         teclado_flutuante::fechar();
+        soar(Toque::Fechou);
     }
     if !e.combo_sujo {
         if desceu(bit::MENU) {
             teclado_flutuante::enviar(&Saida::Enter);
             teclado_flutuante::fechar();
+            soar(Toque::Digitou);
         }
         if desceu(bit::VIEW) {
             teclado_flutuante::fechar();
+            soar(Toque::Fechou);
         }
     }
 }

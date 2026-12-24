@@ -47,7 +47,7 @@ pub struct Quadro {
 /// As telas que o console abre POR CIMA do jogo. As outras são telas inteiras.
 pub fn no_menu(ui: &UiState) -> bool {
     match ui.screen {
-        Screen::Console => matches!(ui.console.page, Page::Quick | Page::Power | Page::Confirm(_) | Page::Achievements | Page::Performance | Page::Fans),
+        Screen::Console => matches!(ui.console.page, Page::Quick | Page::Power | Page::Confirm(_) | Page::Achievements | Page::Performance | Page::Fans | Page::Dlss5),
         // Os amigos e as conversas do guia: painéis dele no Xbox, páginas dele no 360.
         Screen::Social | Screen::Perfil => crate::xboxish::na_pilha(ui) || crate::x360_paginas::aberta(ui),
         _ => false,
@@ -881,7 +881,7 @@ mod tests {
     #[test]
     fn so_o_menu_e_as_paginas_dele_ficam_por_cima_do_jogo() {
         let mut u = UiState { screen: Screen::Console, ..Default::default() };
-        for p in [Page::Quick, Page::Power, Page::Confirm(PowerAction::CloseGame), Page::Achievements, Page::Performance, Page::Fans] {
+        for p in [Page::Quick, Page::Power, Page::Confirm(PowerAction::CloseGame), Page::Achievements, Page::Performance, Page::Fans, Page::Dlss5] {
             u.console.page = p;
             assert!(no_menu(&u) && !largou(&u));
         }

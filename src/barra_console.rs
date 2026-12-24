@@ -34,6 +34,10 @@
 //! O MOUSE: clique traz (no que já está na frente, minimiza), o botão direito manda a janela
 //! para a próxima tela, o do meio fecha.
 //!
+//! O CURSOR EM CIMA (o do controle ou o mouse): o ícone acende, cresce um pouco e o nome dele
+//! aparece à esquerda; apertado, afunda. O relógio da animação só existe enquanto ela anda:
+//! com o cursor parado ou longe, a barra não gasta nada.
+//!
 //! QUEM CHAMA: com a barra do Windows escondida, o programa que pisca pedindo atenção e o
 //! pedido de administrador esperando sumiam junto. Aqui o ícone deles fica aceso até a
 //! pessoa ir lá.
@@ -73,6 +77,12 @@ pub enum Acao {
 }
 
 const ATALHO_FOCO: i32 = 0x5655;
+/// `WM_MOUSELEAVE`: o cursor deixou a janela.
+const SAIU_O_CURSOR: u32 = 0x02A3;
+/// O relógio da animação do cursor em cima de um ícone.
+const RELOGIO_DO_CURSOR: usize = 0x5656;
+/// Quanto leva para o ícone acender ou apagar por inteiro, em segundos.
+const ACENDER: f32 = 0.11;
 /// Quanto tempo a barra espera a frente chegar pela tecla de atalho antes de desistir.
 const FOLGA_FOCO: Duration = Duration::from_millis(1200);
 
@@ -169,6 +179,47 @@ struct Barra {
     altura_fonte: i32,
     icones: HashMap<String, Option<HBITMAP>>,
     minuto: u16,
+    cursor: Cursor,
+}
+
+/// O cursor em cima dos ícones: em qual, se está apertado, e quanto cada um já acendeu (0 a 1).
+#[derive(Default)]
+struct Cursor {
+    sobre: Option<usize>,
+    apertado: bool,
+    luz: Vec<f32>,
+    andou: Option<Instant>,
+}
+
+impl Cursor {
+    /// Para onde a luz do ícone `i` vai: apertado, ele recua.
+    fn alvo(&self, i: usize) -> f32 {
+        match self.sobre {
+            Some(s) if s == i => if self.apertado { 0.4 } else { 1. },
+            _ => 0.,
+        }
+    }
+
+    /// Um passo da animação. Devolve se ainda falta.
+    fn passo(&mut self, dt: f32) -> bool {
+        let anda = (dt / ACENDER).clamp(0., 1.);
+        let mut falta = false;
+        for i in 0..self.luz.len() {
+            let alvo = self.alvo(i);
+            let d = alvo - self.luz[i];
+            // Chega exato: a conta arredondada nunca daria o alvo, e o relógio não pararia.
+            self.luz[i] = if d.abs() <= anda { alvo } else { falta = true; self.luz[i] + anda.copysign(d) };
+        }
+        falta
+    }
+
+    /// A lista de ícones mudou, ou a barra se escondeu: a luz não pode ficar no vizinho, nem
+    /// acesa para a próxima vez.
+    fn refazer(&mut self, n: usize, sobre: Option<usize>) {
+        self.apertado &= sobre.is_some();
+        self.sobre = sobre.filter(|i| *i < n);
+        self.luz = (0..n).map(|i| self.alvo(i)).collect();
+    }
 }
 
 impl Barra {
@@ -194,6 +245,7 @@ impl Barra {
             altura_fonte: 0,
             icones: HashMap::new(),
             minuto: u16::MAX,
+            cursor: Cursor::default(),
         }
     }
 
@@ -319,9 +371,16 @@ fn ler_fixados() -> Vec<(PathBuf, String, String)> {
         .map(|p| {
             let exe = unsafe { destino(&p) }.unwrap_or_default().to_lowercase();
             let nome = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let nome = nome_do_fixado(nome, &exe);
             (p, exe, nome)
         })
         .collect()
+}
+
+/// O atalho fixado antes da 3.0 ainda se chama Tungsten; o app é o Matrix.
+fn nome_do_fixado(nome: String, exe: &str) -> String {
+    let nosso = [r"\vitrine_shell.exe", r"\vitrine.exe"].iter().any(|e| exe.ends_with(e));
+    if nosso && matches!(nome.as_str(), "Tungsten" | "Vitrine") { "Matrix".into() } else { nome }
 }
 
 /// O executável para onde o atalho aponta. Um atalho de app da Loja não aponta para
@@ -553,6 +612,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                 reservar(b, t, passiva);
                 if !(b.passiva || focada) {
                     if IsWindowVisible(b.hwnd).as_bool() {
+                        b.cursor.refazer(b.itens.len(), None);
                         let _ = ShowWindow(b.hwnd, SW_HIDE);
                     }
                     continue;
@@ -579,6 +639,8 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                     }
                     b.foco = b.foco.min(itens.len().saturating_sub(1));
                     b.itens = itens;
+                    let sobre = b.cursor.sobre.and_then(|_| icone_no_cursor(b));
+                    b.cursor.refazer(b.itens.len(), sobre);
                     mudou = true;
                 }
                 let r = faixa(t, b.reservada.map(|r| r.0));
@@ -650,6 +712,7 @@ unsafe fn esconder(b: &mut Barra) {
         crate::encaixe::devolver(b.hwnd);
     }
     if IsWindowVisible(b.hwnd).as_bool() {
+        b.cursor.refazer(b.itens.len(), None);
         let _ = ShowWindow(b.hwnd, SW_HIDE);
     }
 }
@@ -815,8 +878,9 @@ pub fn soltar(devolver: bool) {
                     let _ = SetForegroundWindow(GetShellWindow());
                 }
             }
-            for b in todas.iter() {
+            for b in todas.iter_mut() {
                 if !b.passiva {
+                    b.cursor.refazer(b.itens.len(), None);
                     let _ = ShowWindow(b.hwnd, SW_HIDE);
                 } else {
                     let _ = InvalidateRect(b.hwnd, None, false);
@@ -972,6 +1036,45 @@ fn posicoes(n: usize, largura: i32, altura: i32) -> Vec<(i32, i32)> {
     (0..n).map(|i| (x0 + lado * i as i32, lado)).collect()
 }
 
+/// Em que ícone cai este `x` da barra.
+fn icone_em(b: &Barra, x: i32) -> Option<usize> {
+    let r = b.faixa;
+    posicoes(b.itens.len(), r.right - r.left, r.bottom - r.top).iter().position(|(px, lado)| x >= *px && x < px + lado)
+}
+
+unsafe fn icone_no_cursor(b: &Barra) -> Option<usize> {
+    let mut p = POINT::default();
+    GetCursorPos(&mut p).ok()?;
+    let r = b.faixa;
+    (p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom).then(|| icone_em(b, p.x - r.left)).flatten()
+}
+
+/// O cursor andou, saiu, apertou ou soltou: a animação começa se algo mudou.
+unsafe fn cursor(h: HWND, f: impl FnOnce(&Barra) -> (Option<usize>, bool)) {
+    BARRAS.with(|todas| {
+        let Ok(mut todas) = todas.try_borrow_mut() else { return };
+        let Some(b) = todas.iter_mut().find(|b| b.hwnd == h) else { return };
+        let (sobre, apertado) = f(b);
+        if (sobre, apertado) == (b.cursor.sobre, b.cursor.apertado) {
+            return;
+        }
+        // Só na entrada: o Windows avisa uma vez quando o cursor deixa a janela.
+        if b.cursor.sobre.is_none() && sobre.is_some() {
+            let mut aviso = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+            let _ = TrackMouseEvent(&mut aviso);
+        }
+        (b.cursor.sobre, b.cursor.apertado) = (sobre, apertado);
+        b.cursor.luz.resize(b.itens.len(), 0.);
+        if crate::motion::system_prefers_reduced() || !IsWindowVisible(h).as_bool() {
+            b.cursor.passo(1.);
+        } else if b.cursor.andou.is_none() {
+            b.cursor.andou = Some(Instant::now());
+            SetTimer(h, RELOGIO_DO_CURSOR, 10, None);
+        }
+        let _ = InvalidateRect(h, None, false);
+    });
+}
+
 unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match m {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -983,16 +1086,42 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
             let x = (lp.0 & 0xffff) as i16 as i32;
+            cursor(h, |b| (icone_em(b, x), false));
             let i = BARRAS.with(|b| {
                 let b = b.try_borrow().ok()?;
-                let b = b.iter().find(|b| b.hwnd == h)?;
-                let r = b.faixa;
-                posicoes(b.itens.len(), r.right - r.left, r.bottom - r.top).iter().position(|(px, lado)| x >= *px && x < px + lado)
+                icone_em(b.iter().find(|b| b.hwnd == h)?, x)
             });
             if let Some(i) = i {
                 CLIQUE.set(Some((h.0 as usize, i, m)));
                 crate::wake::notify();
             }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE | WM_LBUTTONDOWN => {
+            let x = (lp.0 & 0xffff) as i16 as i32;
+            // O botão que desceu fora da barra (um arrasto que passa por ela) não aperta nada.
+            cursor(h, |b| {
+                let i = icone_em(b, x);
+                (i, i.is_some() && (m == WM_LBUTTONDOWN || (b.cursor.apertado && wp.0 & 1 != 0 && b.cursor.sobre == i)))
+            });
+            LRESULT(0)
+        }
+        SAIU_O_CURSOR => {
+            cursor(h, |_| (None, false));
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == RELOGIO_DO_CURSOR => {
+            BARRAS.with(|b| {
+                let Ok(mut b) = b.try_borrow_mut() else { return };
+                let Some(b) = b.iter_mut().find(|b| b.hwnd == h) else { return };
+                let agora = Instant::now();
+                let dt = b.cursor.andou.map_or(1., |t| (agora - t).as_secs_f32());
+                b.cursor.andou = b.cursor.passo(dt).then_some(agora);
+                if b.cursor.andou.is_none() {
+                    let _ = KillTimer(h, RELOGIO_DO_CURSOR);
+                }
+                let _ = InvalidateRect(h, None, false);
+            });
             LRESULT(0)
         }
         _ if m == aviso_de_shell() => {
@@ -1026,6 +1155,20 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
 fn cor(r: u8, g: u8, b: u8) -> COLORREF {
     let [r, g, b] = crate::matrix::da_janela([r, g, b]);
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
+}
+
+/// Entre uma cor e outra: 0 é a primeira.
+fn entre(a: COLORREF, b: COLORREF, t: f32) -> COLORREF {
+    let canal = |d: u32| {
+        let (a, b) = ((a.0 >> d & 0xff) as f32, (b.0 >> d & 0xff) as f32);
+        ((a + (b - a) * t).round() as u32) << d
+    };
+    COLORREF(canal(0) | canal(8) | canal(16))
+}
+
+/// O lado do ícone com esta luz: cresce até um oitavo, sempre em pares, para continuar no meio.
+fn lado_com_luz(lado: i32, luz: f32) -> i32 {
+    lado + (lado as f32 * 0.125 * luz * (2. - luz) / 2.).round() as i32 * 2
 }
 
 unsafe fn caixa(dc: HDC, r: RECT, raio: i32, c: COLORREF) {
@@ -1066,7 +1209,8 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
     // No tema Xbox: os cinzas neutros, o verde e os anéis finos do console.
     let xbox = crate::temas::no_xbox();
     let tom = |casa: COLORREF, console: COLORREF| if xbox { console } else { casa };
-    let fundo = CreateSolidBrush(tom(cor(18, 17, 16), cor(24, 24, 24)));
+    let cor_do_fundo = tom(cor(18, 17, 16), cor(24, 24, 24));
+    let fundo = CreateSolidBrush(cor_do_fundo);
     FillRect(mem, &RECT { left: 0, top: 0, right: w, bottom: h }, fundo);
     let _ = DeleteObject(fundo);
     let linha = CreateSolidBrush(tom(cor(52, 49, 46), cor(58, 58, 58)));
@@ -1077,7 +1221,7 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
     let claro = tom(cor(246, 243, 238), cor(255, 255, 255));
     let laranja = tom(cor(255, 160, 46), cor(90, 209, 104));
     let raio = |lado: i32| if xbox { lado / 14 } else { lado / 4 };
-    let lado_icone = ((h as f32) * 0.62) as i32;
+    let lado_parado = ((h as f32) * 0.62) as i32;
 
     /* ---- os ícones ---- */
     let pos = posicoes(b.itens.len(), w, h);
@@ -1087,14 +1231,20 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
         let na_frente = item.janelas.iter().any(|(j, _)| *j == b.frente);
         let margem = (lado as f32 * 0.08) as i32;
         let quadro = RECT { left: x + margem, top: margem, right: x + lado - margem, bottom: h - margem };
+        // O cursor em cima clareia o que houver: o fundo, o cinza do da frente ou o aviso.
+        let luz = b.cursor.luz.get(i).copied().unwrap_or(0.);
+        let aceso = |c: COLORREF| entre(c, tom(cor(84, 79, 73), cor(92, 92, 92)), luz * 0.75);
+        let lado_icone = lado_com_luz(lado_parado, luz);
         if em_foco && xbox {
             crate::teclado_flutuante::foco_do_xbox(mem, quadro, raio(lado), (h / 28).max(2));
         } else if em_foco {
             caixa(mem, quadro, lado / 4, laranja);
         } else if item.chama {
-            caixa(mem, quadro, raio(lado), tom(cor(92, 56, 12), cor(16, 74, 16)));
+            caixa(mem, quadro, raio(lado), aceso(tom(cor(92, 56, 12), cor(16, 74, 16))));
         } else if na_frente {
-            caixa(mem, quadro, raio(lado), tom(cor(46, 43, 40), cor(52, 52, 52)));
+            caixa(mem, quadro, raio(lado), aceso(tom(cor(46, 43, 40), cor(52, 52, 52))));
+        } else if luz > 0. {
+            caixa(mem, quadro, raio(lado), aceso(cor_do_fundo));
         }
         let chave = item.chave_icone();
         let ico = *b.icones.entry(format!("{chave}@{lado_icone}")).or_insert_with(|| icone(&chave, lado_icone));
@@ -1144,8 +1294,8 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
     let nome = if let Some(a) = b.arrumando {
         let titulo = b.itens.iter().flat_map(|i| &i.janelas).find(|(j, _)| *j == a).map_or("", |(_, t)| t.as_str());
         format!("Arrumando: {titulo}")
-    } else if b.focada {
-        b.itens.get(b.foco).map(|i| i.janelas.first().map_or(i.nome.clone(), |(_, t)| t.clone())).unwrap_or_default()
+    } else if let Some(i) = if b.focada { Some(b.foco) } else { b.cursor.sobre } {
+        b.itens.get(i).map(|i| i.janelas.first().map_or(i.nome.clone(), |(_, t)| t.clone())).unwrap_or_default()
     } else {
         b.itens.iter().find_map(|i| i.janelas.iter().find(|(j, _)| *j == b.frente).map(|(_, t)| t.clone())).unwrap_or_default()
     };
@@ -1316,6 +1466,67 @@ mod tests {
     }
 
     #[test]
+    fn o_icone_acende_com_o_cursor_e_apaga_sem_ele() {
+        let mut c = Cursor::default();
+        c.refazer(3, None);
+        assert!(!c.passo(1.), "sem cursor, nada anda");
+        c.sobre = Some(1);
+        assert!(c.passo(ACENDER / 2.));
+        assert!((c.luz[1] - 0.5).abs() < 1e-3 && c.luz[0] == 0.);
+        c.sobre = Some(2);
+        assert!(!c.passo(ACENDER), "um apaga enquanto o outro acende");
+        assert_eq!(c.luz, [0., 0., 1.]);
+        c.apertado = true;
+        assert!(!c.passo(1.));
+        assert_eq!(c.luz[2], 0.4, "apertado, afunda");
+        c.refazer(2, Some(2));
+        assert_eq!((c.sobre, c.luz.as_slice()), (None, &[0., 0.][..]), "o ícone saiu da lista");
+        // Cresce no meio, e cabe no quadrado dele.
+        for lado in [24, 29, 30, 59, 60] {
+            assert_eq!(lado_com_luz(lado, 0.), lado);
+            for l in [0.1, 0.5, 1.] {
+                let maior = lado_com_luz(lado, l);
+                assert!((maior - lado) % 2 == 0 && maior >= lado && maior as f32 <= lado as f32 / 0.62 * 0.80);
+            }
+        }
+    }
+
+    /// As mensagens do cursor na janela de verdade (escondida: nada aparece na tela).
+    #[test]
+    fn a_janela_ouve_o_cursor() {
+        unsafe {
+            let h = criar().expect("janela");
+            let itens = juntar(&[], &[janela(1, "a.exe", "A"), janela(2, "b.exe", "B")]);
+            BARRAS.with(|b| b.borrow_mut().push(Barra { itens, faixa: RECT { left: 0, top: 0, right: 400, bottom: 40 }, ..Barra::nova(h, 0) }));
+            let luz = || BARRAS.with(|b| b.borrow()[0].cursor.luz.clone());
+            let mandar = |m: u32, w: usize, x: isize| SendMessageW(h, m, WPARAM(w), LPARAM(x));
+            mandar(WM_MOUSEMOVE, 0, 170);
+            assert_eq!(luz(), [1., 0.]);
+            mandar(WM_MOUSEMOVE, 0, 210);
+            assert_eq!(luz(), [0., 1.]);
+            mandar(WM_LBUTTONDOWN, 1, 210);
+            assert_eq!(luz(), [0., 0.4]);
+            mandar(WM_LBUTTONUP, 0, 210);
+            assert_eq!(luz(), [0., 1.]);
+            assert_eq!(CLIQUE.take(), Some((h.0 as usize, 1, WM_LBUTTONUP)), "o clique continua valendo");
+            mandar(WM_MOUSEMOVE, 0, 20);
+            assert_eq!(luz(), [0., 0.], "fora dos ícones");
+            mandar(WM_MOUSEMOVE, 0, 170);
+            mandar(SAIU_O_CURSOR, 0, 0);
+            assert_eq!(luz(), [0., 0.]);
+            for b in BARRAS.with(|b| std::mem::take(&mut *b.borrow_mut())) { b.desfazer(); }
+        }
+    }
+
+    #[test]
+    fn o_fixado_antigo_ja_diz_matrix() {
+        let nome = |n: &str, exe: &str| nome_do_fixado(n.into(), exe);
+        assert_eq!(nome("Tungsten", r"c:\program files\vitrine\vitrine_shell.exe"), "Matrix");
+        assert_eq!(nome("Meu console", r"c:\program files\vitrine\vitrine_shell.exe"), "Meu console");
+        assert_eq!(nome("Tungsten", r"c:\outro\tungsten.exe"), "Tungsten");
+    }
+
+    #[test]
     fn icones_no_meio_e_sem_sobrepor() {
         let p = posicoes(3, 1000, 48);
         assert_eq!(p, vec![(428, 48), (476, 48), (524, 48)]);
@@ -1351,13 +1562,17 @@ mod tests {
     fn foto_da_barra() {
         if std::env::var_os("VITRINE_FOTO_XBOX").is_some() { crate::temas::usar(crate::temas::Tema::Xbox); }
         unsafe {
-            let (w, h) = (1600, 48);
+            let (w, h) = if std::env::var_os("VITRINE_FOTO_CURSOR").is_some() { (2400, 96) } else { (1600, 48) };
             let fixados = ler_fixados();
             let janelas = crate::alternar::listar(HWND::default());
             let itens = juntar(&fixados, &janelas);
             let frente = itens.iter().find_map(|i| i.janelas.first()).map_or(0, |j| j.0);
+            let sobre = std::env::var("VITRINE_FOTO_CURSOR").ok().and_then(|v| v.parse().ok());
+            let n = itens.len();
+            let mut cursor = Cursor::default();
+            cursor.refazer(n, sobre);
             let mut b = Barra {
-                itens, foco: 1, focada: true, frente, passiva: true, varias_telas: true,
+                cursor, itens, foco: 1, focada: sobre.is_none(), frente, passiva: true, varias_telas: true,
                 faixa: RECT { left: 0, top: 0, right: w, bottom: h }, fonte: criar_fonte((h as f32 * 0.32) as i32, 500),
                 fonte_peq: criar_fonte((h as f32 * 0.26) as i32, 500), altura_fonte: h, ..Barra::nova(HWND::default(), 0)
             };

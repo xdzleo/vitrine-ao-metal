@@ -615,7 +615,10 @@ fn oficial(f: Falta) -> Option<Oficial> {
 }
 
 /// A versão principal do arquivo (10 no `vcredist` do 2010).
-fn versao_principal(arquivo: &Path) -> Option<u32> {
+fn versao_principal(arquivo: &Path) -> Option<u32> { versao_do_arquivo(arquivo).map(|v| v[0]) }
+
+/// A versão do arquivo, do recurso de versão dele.
+pub(crate) fn versao_do_arquivo(arquivo: &Path) -> Option<[u32; 4]> {
     use windows::core::HSTRING;
     use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
     let nome = HSTRING::from(arquivo.as_os_str());
@@ -632,7 +635,8 @@ fn versao_principal(arquivo: &Path) -> Option<u32> {
             return None;
         }
         let info = &*(ptr as *const VS_FIXEDFILEINFO);
-        Some(info.dwFileVersionMS >> 16)
+        let (a, b) = (info.dwFileVersionMS, info.dwFileVersionLS);
+        Some([a >> 16, a & 0xffff, b >> 16, b & 0xffff])
     }
 }
 

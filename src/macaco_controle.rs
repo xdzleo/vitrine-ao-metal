@@ -79,7 +79,7 @@ fn quadro(p: &Pending, ui: &mut UiState, lib: &mut library::Library, visible: &[
         let entrada = console_model::Input { respostas_em_lista: crate::temas::atual() == crate::temas::Tema::Xbox360,
             up: p.up, down: p.down, left: p.left, right: p.right, accept: p.accept, back: p.back,
             tab_prev: p.tab_prev, tab_next: p.tab_next, alternate: p.favorite, y: p.toggle_search, filter_prev: p.filter_prev, filter_next: p.filter_next, windows: ui.janelas.len(),
-            linhas: crate::painel_pc::linhas(ui),
+            linhas: crate::painel_pc::linhas(ui), dlss5: ui.dlss5.is_some(),
             pagina_cima: p.pagina_cima, pagina_baixo: p.pagina_baixo,
         };
         let mut entrada = entrada;

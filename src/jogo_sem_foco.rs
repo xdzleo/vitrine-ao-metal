@@ -7,7 +7,7 @@ use std::{collections::HashSet, path::{Path, PathBuf}, process::{Child, Command}
     os::windows::process::CommandExt, sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering}, time::Instant};
 use windows::{core::HSTRING, Win32::{Foundation::*, System::{Memory::*, SystemInformation::GetTickCount64, Threading::*}}};
 
-const PROTECTED: &str = include_str!("../native/background/protected.txt");
+pub(crate) const PROTECTED: &str = include_str!("../native/background/protected.txt");
 static PERMITIDO: AtomicBool = AtomicBool::new(false);
 
 pub fn permitir(sim: bool) { PERMITIDO.store(sim, Ordering::Release); }

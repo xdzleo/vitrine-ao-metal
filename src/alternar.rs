@@ -265,18 +265,110 @@ pub unsafe fn trazer(alvo: usize, propria: HWND) -> bool {
         SwitchToThisWindow(alvo, true);
         return true;
     }
+    // A frente trancada (`foco_trava`) também recusa este pedido, e o laço só a soltava depois dele.
+    crate::foco_trava::liberar();
     // A Vitrine pode estar "sempre no topo" (por cima de um jogo em tela cheia): solta.
-    let _ = SetWindowPos(propria, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    let _ = SetWindowPos(propria, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     if IsIconic(alvo).as_bool() {
-        let _ = ShowWindow(alvo, SW_RESTORE);
+        // Sem esperar: um programa travado prenderia a Tungsten junto.
+        let _ = ShowWindowAsync(alvo, SW_RESTORE);
     }
     let _ = SetForegroundWindow(alvo);
     let _ = BringWindowToTop(alvo);
     let veio = || GetAncestor(GetForegroundWindow(), GA_ROOT) == alvo;
+    if !veio() && nossa(GetForegroundWindow()) {
+        entrada_nossa();
+        let _ = SetForegroundWindow(alvo);
+        let _ = BringWindowToTop(alvo);
+    }
     if !veio() && crate::encaixe::AGRESSIVO.load(std::sync::atomic::Ordering::Relaxed) {
         insistir(alvo);
     }
     veio()
+}
+
+unsafe fn nossa(janela: HWND) -> bool {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(janela, Some(&mut pid));
+    pid != 0 && pid == GetCurrentProcessId()
+}
+
+/// O WINDOWS SÓ PASSA A FRENTE A QUEM RECEBEU A ÚLTIMA ENTRADA, e o controle não conta: logo depois
+/// de abrir a Tungsten pelo mouse, a última entrada foi da área de trabalho. Aqui a Tungsten está na
+/// frente, então um F24 (tecla que não existe no teclado) chega só a ela, e a última passa a ser dela.
+unsafe fn entrada_nossa() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    if [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, VK_F24].iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0) {
+        return;
+    }
+    let teclas = [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP].map(|flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_F24, dwFlags: flags, ..Default::default() } } });
+    SendInput(&teclas, std::mem::size_of::<INPUT>() as i32);
+}
+
+/// O que a pessoa escolheu e ainda tem de aparecer.
+pub enum Esperado {
+    Janela(usize),
+    /// Um app que acabou de ser aberto: o executável (vazio num da Loja) e o nome dele.
+    App { exe: String, nome: String },
+}
+
+/// O último pedido vale; o de antes para.
+static VEZ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// O APP ESCOLHIDO CHEGA À FRENTE. Um pedido só não basta: o Windows recusa em silêncio, a janela
+/// nasce atrás da Tungsten, e quem está no controle vê nada acontecer (e fica sem o mouse, que não
+/// age nela). Enquanto a Tungsten continuar na frente, o pedido se repete; para quando o app fica lá,
+/// quando a pessoa volta para a Tungsten ou no fim do prazo. Chamar ANTES de abrir: as janelas de
+/// agora são as que já existiam.
+pub fn garantir(esperado: Esperado, propria: HWND) {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let vez = VEZ.fetch_add(1, Ordering::AcqRel) + 1;
+    let propria = propria.0 as usize;
+    let havia: std::collections::HashSet<usize> = match esperado {
+        Esperado::Janela(_) => Default::default(),
+        Esperado::App { .. } => unsafe { listar(HWND::default()) }.iter().map(|j| j.hwnd).collect(),
+    };
+    let _ = std::thread::Builder::new().name("matrix-trazer".into()).spawn(move || unsafe {
+        let inicio = Instant::now();
+        let prazo = Duration::from_secs(if matches!(esperado, Esperado::Janela(_)) { 4 } else { 20 });
+        let (mut fora_desde, mut pedidos) = (None, 0u32);
+        while inicio.elapsed() < prazo {
+            // De perto no começo, que é quando a pessoa está olhando; o prazo é só para desistir.
+            std::thread::sleep(Duration::from_millis(if inicio.elapsed() < Duration::from_secs(3) { 30 } else { 100 }));
+            if VEZ.load(Ordering::Acquire) != vez || !crate::mouse_controle::LIVRE.load(Ordering::Acquire) { return; }
+            let frente = GetAncestor(GetForegroundWindow(), GA_ROOT);
+            if frente.0 as usize != propria {
+                // Outra janela na frente (a barra do console conta como nossa): se ficar, acabou.
+                if frente.0.is_null() || nossa(frente) { fora_desde = None; continue; }
+                if fora_desde.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(1) { continue; }
+                if pedidos > 0 { crate::mouse_controle::registrar(&format!("o app veio depois de {pedidos} pedido(s) a mais")); }
+                return;
+            }
+            fora_desde = None;
+            let alvo = match &esperado {
+                Esperado::Janela(h) => Some(*h),
+                Esperado::App { exe, nome } => qual_janela(&listar(HWND::default()), exe, nome, &havia, inicio.elapsed()),
+            };
+            if let Some(alvo) = alvo {
+                pedidos += 1;
+                trazer(alvo, HWND(propria as *mut _));
+            }
+        }
+        crate::mouse_controle::registrar(&format!("o app escolhido não apareceu na frente; {pedidos} pedido(s)"));
+    });
+}
+
+/// A janela do app aberto: a que nasceu agora; senão, passado um instante, a que ele já tinha (o
+/// programa que abre uma vez só).
+fn qual_janela(janelas: &[Janela], exe: &str, nome: &str, havia: &std::collections::HashSet<usize>, passou: std::time::Duration) -> Option<usize> {
+    let nome = nome.to_lowercase();
+    let dele = |j: &&Janela| if exe.is_empty() { !nome.is_empty() && j.titulo.to_lowercase().contains(&nome) } else { j.icone.strip_prefix("app-icone:") == Some(exe) };
+    janelas.iter().find(|j| !havia.contains(&j.hwnd) && dele(j))
+        // O app da Loja não diz o executável, nem sempre o nome está no título, e há atalho que abre outro programa.
+        .or_else(|| janelas.iter().find(|j| !havia.contains(&j.hwnd)))
+        .or_else(|| janelas.iter().find(dele).filter(|_| passou >= std::time::Duration::from_millis(500)))
+        .map(|j| j.hwnd)
 }
 
 /// O Windows recusou a frente: o caminho do Alt+Tab e, por fim, emprestar a fila de quem
@@ -413,6 +505,20 @@ mod tests {
             assert!(!pode_forcar(n), "{n}");
         }
         assert!(pode_forcar("firefox.exe"));
+    }
+    #[test]
+    fn o_app_escolhido_e_a_janela_nova_ou_a_que_ele_ja_tinha() {
+        let j = |hwnd, exe: &str, titulo: &str| Janela { hwnd, titulo: titulo.into(), icone: format!("app-icone:{exe}"), slot: -1 };
+        let havia = std::collections::HashSet::from([1, 2]);
+        let (ja, espera) = (std::time::Duration::from_millis(200), std::time::Duration::from_secs(2));
+        let l = [j(1, r"c:\a.exe", "Conta"), j(2, r"c:\b.exe", "Fotos do Windows"), j(3, r"c:\c.exe", "x"), j(4, r"c:\b.exe", "y")];
+        assert_eq!(qual_janela(&l, r"c:\b.exe", "B", &havia, ja), Some(4));
+        assert_eq!(qual_janela(&l[..3], r"c:\b.exe", "B", &havia, ja), Some(3));
+        // Só a de antes: espera um instante pela nova.
+        assert_eq!(qual_janela(&l[..2], r"c:\b.exe", "B", &havia, ja), None);
+        assert_eq!(qual_janela(&l[..2], r"c:\b.exe", "B", &havia, espera), Some(2));
+        assert_eq!(qual_janela(&l[..2], "", "Fotos", &havia, espera), Some(2));
+        assert_eq!(qual_janela(&l[..2], "", "", &havia, espera), None);
     }
     #[test]
     fn a_imagem_cabe_inteira_e_no_meio() {

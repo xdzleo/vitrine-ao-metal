@@ -52,6 +52,7 @@ fn main() {
 
     trophynx(&destination, std::path::Path::new(&out));
     barra(&destination, std::path::Path::new(&out));
+    dlss5(&destination, std::path::Path::new(&out));
 
     println!("cargo:rerun-if-changed=runtime/media");
     for name in ["ffmpeg.exe","ffprobe.exe","avformat-63.dll","avcodec-63.dll","avdevice-63.dll","avfilter-12.dll","avutil-61.dll","swscale-10.dll","swresample-7.dll","LICENSE.txt"] {
@@ -124,6 +125,30 @@ fn barra(destination: &std::path::Path, out: &std::path::Path) {
     let destino = destination.join("media");
     std::fs::create_dir_all(&destino).expect("pasta media");
     std::fs::copy(&dll, destino.join("tungsten_barra.dll")).expect("copiar a guarda da barra");
+}
+
+/// A DLL que ajusta o DLSS 5 com o jogo aberto, carregada pelo mod dele: ver `native/dlss5`.
+fn dlss5(destination: &std::path::Path, out: &std::path::Path) {
+    println!("cargo:rerun-if-changed=native/dlss5");
+    let raiz = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let work = out.join("dlss5");
+    std::fs::create_dir_all(&work).expect("pasta do DLSS 5");
+    let gancho = raiz.join("vendor/minhook/src");
+    let destino = destination.join("media/dlss5");
+    std::fs::create_dir_all(&destino).expect("pasta media/dlss5");
+    for (alvo, nome, hde) in [("x86_64-pc-windows-msvc", "matrix-dlss5.addon64", "hde/hde64.c"), ("i686-pc-windows-msvc", "matrix-dlss5.addon32", "hde/hde32.c")] {
+        let work = work.join(&alvo[..4]);
+        std::fs::create_dir_all(&work).expect("pasta do DLSS 5");
+        let dll = work.join(nome);
+        // Sem data dentro (`/Brepro`): a cópia nas pastas dos jogos só muda quando o código muda.
+        let mut cmd = cc::Build::new().target(alvo).opt_level(2).debug(false).get_compiler().to_command();
+        cmd.current_dir(&work).args(["/nologo", "/O2", "/MT", "/EHsc", "/LD", "/std:c++17", "/utf-8", "/DUNICODE", "/D_UNICODE", "/Brepro"])
+            .arg(format!("/I{}", raiz.join("vendor/minhook/include").display())).arg(raiz.join("native/dlss5/matrix_dlss5.cpp"));
+        for f in ["buffer.c", "hook.c", "trampoline.c", hde] { cmd.arg(gancho.join(f)); }
+        cmd.arg(format!("/Fe:{}", dll.display())).args(["/link", "/DLL", "/Brepro", "/INCREMENTAL:NO", "user32.lib"]);
+        assert!(cmd.status().expect("compilador do DLSS 5").success(), "compilar a DLL do DLSS 5");
+        std::fs::copy(&dll, destino.join(nome)).expect("copiar a DLL do DLSS 5");
+    }
 }
 
 /// O motor do TrophyNX (GPL), num programa à parte: ver `native/trophynx/LEIAME.md`.

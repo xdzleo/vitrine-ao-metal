@@ -318,6 +318,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
             icon::GAME,
             End::Arrow,
         ),
+        (Section::Controle, CONTROLE_TECLADO) => (
+            "Opacidade do teclado",
+            "Quanto o teclado da área de trabalho cobre o que está atrás.",
+            icon::KEY,
+            End::Arrow,
+        ),
         (Section::Controle, 3) => (
             "Jogo da TV sem foco",
             "Jogue na TV com o controle enquanto outra pessoa usa mouse e teclado no monitor.",
@@ -666,8 +672,10 @@ pub const FONTES_ACTIONS: usize = 3;
 
 /// A linha da zona morta do mouse do controle.
 pub const CONTROLE_ZONA: usize = 4;
+/// A linha da opacidade do teclado da área de trabalho.
+pub const CONTROLE_TECLADO: usize = 5;
 /// As linhas fixas de Controle e aparelhos; depois delas, uma por aparelho.
-pub const CONTROLE_FIXAS: usize = 5;
+pub const CONTROLE_FIXAS: usize = 6;
 
 /// Quantas linhas a categoria tem. Fontes cresce com a lista salva.
 /// As linhas fixas da seção Xbox; depois delas, uma por conta da loja e uma por conta Xbox.
@@ -1069,6 +1077,11 @@ fn textos_da_linha<'a>(section: Section, i: usize, ui: &'a UiState, row: &Action
             (Section::Controle, _) if i == CONTROLE_ZONA => {
                 let _ = write!(aparelho_titulo, "Zona morta do mouse do controle: {}%", ui.zona_morta);
                 let _ = write!(screen_detail, "{} · aperte para mudar", if ui.zona_morta == 0 { "O ponteiro responde ao menor toque" } else { "Aumente se o ponteiro andar sozinho" });
+                (aparelho_titulo.text(), screen_detail.text())
+            }
+            (Section::Controle, _) if i == CONTROLE_TECLADO => {
+                let _ = write!(aparelho_titulo, "Opacidade do teclado: {}%", ui.teclado_opacidade);
+                let _ = write!(screen_detail, "Na área de trabalho · {} · aperte para mudar", if ui.teclado_opacidade == 100 { "sólido" } else { "deixa ver o que está atrás" });
                 (aparelho_titulo.text(), screen_detail.text())
             }
             (Section::Controle, _) if i >= CONTROLE_FIXAS && i - CONTROLE_FIXAS < ui.aparelhos.len() => {

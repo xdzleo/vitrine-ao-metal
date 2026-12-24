@@ -2488,7 +2488,7 @@ const PASTAS_REDIST: [&str; 14] = ["_commonredist", "commonredist", "steamworks 
     "directx", "dotnet", "dotnetfx", "vcredist", "openal", "physx", "prerequisites", "prereq"];
 const EXE_REDIST: [&str; 11] = ["vcredist", "vc_redist", "dotnetfx", "dxsetup", "dxwebsetup", "directx", "oalinst",
     "xnafx", "physx", "ue4prereqsetup", "uninstall"];
-const EXE_AUXILIAR: [&str; 10] = ["quicksfv.exe", "unitycrashhandler32.exe", "unitycrashhandler64.exe", "crashreportclient.exe",
+const EXE_AUXILIAR: [&str; 11] = [crate::dlss5::AJUDANTE, "quicksfv.exe", "unitycrashhandler32.exe", "unitycrashhandler64.exe", "crashreportclient.exe",
     "crashpad_handler.exe", "unrealcefsubprocess.exe", "epicwebhelper.exe", "dotnet.exe", "javaw.exe", "java.exe"];
 /// Pastas que nunca têm o jogo: anti-cheat (o crack roda o jogo sem ele), os cracks
 /// alternativos que a FitGirl deixa ao lado (`NoDVD`) e as ferramentas do motor.

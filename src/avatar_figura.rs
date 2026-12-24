@@ -40,10 +40,10 @@ pub struct Camera { pub giro: f32, pub centro: [f32; 3], pub longe: f32, /** a t
 
 /// Uma imagem BGRA com o alfa já multiplicado, e o rascunho de quem aparece em cada ponto dela.
 #[derive(Default)]
-pub struct Imagem { pub l: usize, pub a: usize, pub px: Vec<u8>, tela: Visivel }
+pub struct Imagem { pub l: usize, pub a: usize, pub px: Vec<u8>, telas: Vec<Visivel> }
 
 impl Imagem {
-    pub fn nova(l: usize, a: usize) -> Imagem { Imagem { l, a, px: vec![0; l * a * 4], tela: Visivel::default() } }
+    pub fn nova(l: usize, a: usize) -> Imagem { Imagem { l, a, px: vec![0; l * a * 4], telas: Vec::new() } }
     pub fn limpa(&mut self) { self.px.clear(); self.px.resize(self.l * self.a * 4, 0); }
 }
 
@@ -231,6 +231,11 @@ impl Figura {
 
     /// Pinta a pose por cima do que já está na imagem. `sombra` é a força da sombra no chão.
     pub fn pinta(&self, pose: &Pose, rosto: Rosto, cam: &Camera, sombra: f32, img: &mut Imagem) {
+        self.pinta_em(32, pose, rosto, cam, sombra, img);
+    }
+
+    /// `alta`: quantas linhas da imagem cada faixa tem.
+    pub(crate) fn pinta_em(&self, alta: usize, pose: &Pose, rosto: Rosto, cam: &Camera, sombra: f32, img: &mut Imagem) {
         let (l, a) = (img.l, img.a);
         if l == 0 || a == 0 || img.px.len() != l * a * 4 { return; }
         let matrizes = self.ossos.matrizes(pose);
@@ -266,10 +271,29 @@ impl Figura {
             }).collect());
         }
 
-        // Primeiro só quem está na frente, em quatro amostras por ponto; a cor é calculada uma
-        // vez por triângulo visível em cada ponto.
-        let mut tela = std::mem::take(&mut img.tela);
-        tela.prepara(l, a);
+        /* EM FAIXAS, CADA UMA NUMA LINHA DO PROCESSADOR: é o que cabe em sessenta quadros por
+         * segundo. O corpo não enche a imagem por igual, então são mais faixas do que linhas, e quem
+         * acaba pega a próxima. */
+        img.telas.resize_with(a.div_ceil(alta), Visivel::default);
+        let faixas = std::sync::Mutex::new(img.px.chunks_mut(l * 4 * alta).zip(&mut img.telas).enumerate());
+        let trabalha = || loop {
+            // A trava só guarda a vez de pegar; o desenho é fora dela.
+            let Some((k, (px, tela))) = faixas.lock().unwrap_or_else(|e| e.into_inner()).next() else { break };
+            self.pinta_faixa(&pontos, rosto, tela, px, l, k * alta);
+        };
+        std::thread::scope(|s| {
+            for _ in 1..linhas() {
+                // Sem poder abrir outra linha, esta faz tudo.
+                let _ = std::thread::Builder::new().name("avatar-faixa".into()).spawn_scoped(s, || { crate::prioridade::abaixo_da_tela(); trabalha() });
+            }
+            trabalha();
+        });
+    }
+
+    /// Primeiro só quem está na frente, em quatro amostras por ponto; a cor é calculada uma
+    /// vez por triângulo visível em cada ponto. `topo` é a linha da imagem onde a faixa começa.
+    fn pinta_faixa(&self, pontos: &[Vec<([f32; 3], [f32; 3])>], rosto: Rosto, tela: &mut Visivel, px: &mut [u8], l: usize, topo: usize) {
+        tela.prepara(l, px.len() / (l * 4), topo);
         for vidro in [false, true] {
             if vidro && !self.partes.iter().any(|p| p.vidro) { break; }
             if vidro { tela.esquece(); }
@@ -278,21 +302,20 @@ impl Figura {
                     tela.triangulo(t.map(|i| pontos[np][i as usize].0), ((np as u32 + 1) << 16) | nt as u32);
                 }
             }
-            self.colore(&tela, &pontos, rosto, vidro, img);
+            self.colore(tela, pontos, rosto, vidro, px);
         }
-        img.tela = tela;
     }
 
-    fn colore(&self, tela: &Visivel, pontos: &[Vec<([f32; 3], [f32; 3])>], rosto: Rosto, vidro: bool, img: &mut Imagem) {
+    fn colore(&self, tela: &Visivel, pontos: &[Vec<([f32; 3], [f32; 3])>], rosto: Rosto, vidro: bool, img: &mut [u8]) {
         const LUZ: [f32; 3] = [-0.451_335, 0.551_632, 0.702_077];
         const COR_DA_LUZ: [f32; 3] = [0.80, 0.78, 0.74];
         const CEU: [f32; 3] = [0.46, 0.47, 0.50];
         const CHAO: [f32; 3] = [0.22, 0.20, 0.19];
         const ABRACA: f32 = 0.35;
-        for y in 0..img.a {
+        for y in 0..tela.a {
             let (x0, x1) = tela.faixa[y];
             for x in x0..x1 {
-                let q: [u32; AMOSTRAS] = std::array::from_fn(|k| tela.quem[(y * img.l + x) * AMOSTRAS + k]);
+                let q: [u32; AMOSTRAS] = std::array::from_fn(|k| tela.quem[(y * tela.l + x) * AMOSTRAS + k]);
                 if q == [0; AMOSTRAS] { continue; }
                 let mut soma = [0f32; 4];
                 for k in 0..AMOSTRAS {
@@ -305,7 +328,7 @@ impl Figura {
                     let p = &self.partes[np];
                     let t = p.tri[nt].map(|i| i as usize);
                     let v = t.map(|i| pontos[np][i]);
-                    let Some(w) = baricentro(v.map(|v| v.0), x as f32 + cx / n, y as f32 + cy / n) else { continue };
+                    let Some(w) = baricentro(v.map(|v| v.0), x as f32 + cx / n, (tela.topo + y) as f32 + cy / n) else { continue };
                     let normal = normaliza(std::array::from_fn(|c| w[0] * v[0].1[c] + w[1] * v[1].1[c] + w[2] * v[2].1[c]));
                     let (mut cor, mut alfa) = (p.fundo, 1.0);
                     for (nc, c) in p.camadas.iter().enumerate() {
@@ -327,7 +350,7 @@ impl Figura {
                     }
                     soma[3] += parte;
                 }
-                let px = &mut img.px[(y * img.l + x) * 4..][..4];
+                let px = &mut img[(y * tela.l + x) * 4..][..4];
                 let fica = 1.0 - soma[3].min(1.0);
                 for (i, c) in [(0, 2), (1, 1), (2, 0), (3, 3)] { px[i] = (px[i] as f32 * fica + soma[c] * 255.0 + 0.5).min(255.0) as u8; }
             }
@@ -359,15 +382,21 @@ const AMOSTRAS: usize = 4;
 /// Onde cada amostra cai dentro do ponto.
 const LUGAR: [(f32, f32); AMOSTRAS] = [(0.375, 0.125), (0.875, 0.375), (0.125, 0.625), (0.625, 0.875)];
 
-/// Quem aparece em cada amostra da tela.
+/// Quantas linhas do processador desenham juntas: metade delas, para o resto do PC não sentir.
+fn linhas() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 4)))
+}
+
+/// Quem aparece em cada amostra de uma faixa da tela, que começa na linha `topo`.
 #[derive(Default)]
-struct Visivel { l: usize, a: usize, z: Vec<f32>, quem: Vec<u32>, /** onde cada linha foi tocada */ faixa: Vec<(usize, usize)> }
+struct Visivel { l: usize, a: usize, topo: usize, z: Vec<f32>, quem: Vec<u32>, /** onde cada linha foi tocada */ faixa: Vec<(usize, usize)> }
 
 impl Visivel {
     /// Limpa só o que o desenho anterior sujou.
-    fn prepara(&mut self, l: usize, a: usize) {
-        if (self.l, self.a) != (l, a) {
-            *self = Visivel { l, a, z: vec![0.0; l * a * AMOSTRAS], quem: vec![0; l * a * AMOSTRAS], faixa: vec![(l, 0); a] };
+    fn prepara(&mut self, l: usize, a: usize, topo: usize) {
+        if (self.l, self.a, self.topo) != (l, a, topo) {
+            *self = Visivel { l, a, topo, z: vec![0.0; l * a * AMOSTRAS], quem: vec![0; l * a * AMOSTRAS], faixa: vec![(l, 0); a] };
             return;
         }
         self.esquece();
@@ -388,10 +417,11 @@ impl Visivel {
         let (bx, by) = (p[2][0] - p[0][0], p[2][1] - p[0][1]);
         let area = ax * by - bx * ay;
         if !(area.abs() > 1e-6) { return; }
+        let (de, ate) = (self.topo, self.topo + self.a);
         let menor = |k: usize| p[0][k].min(p[1][k]).min(p[2][k]).max(0.0) as usize;
         let maior = |k: usize, fim: usize| (p[0][k].max(p[1][k]).max(p[2][k]).max(0.0).ceil() as usize).min(fim);
-        let (x0, x1, y0, y1) = (menor(0), maior(0, self.l), menor(1), maior(1, self.a));
-        if x0 >= x1 { return; }
+        let (x0, x1, y0, y1) = (menor(0), maior(0, self.l), menor(1).max(de), maior(1, ate));
+        if x0 >= x1 || y0 >= y1 { return; }
         let inv = 1.0 / area;
         // Os pesos do segundo e do terceiro canto andam em linha reta pela tela.
         let (ux, uy) = (by * inv, -bx * inv);
@@ -406,7 +436,7 @@ impl Visivel {
                 (u, v, p[0][2] + u * dz1 + v * dz2)
             });
             let passo_z = ux * dz1 + vx * dz2;
-            let i = (y * self.l + x0) * AMOSTRAS;
+            let i = ((y - de) * self.l + x0) * AMOSTRAS;
             let n = (x1 - x0) * AMOSTRAS;
             let (zs, qs) = (&mut self.z[i..i + n], &mut self.quem[i..i + n]);
             for (x, (z, q)) in zs.chunks_exact_mut(AMOSTRAS).zip(qs.chunks_exact_mut(AMOSTRAS)).enumerate() {
@@ -418,7 +448,7 @@ impl Visivel {
                     if (u >= 0.0) & (v >= 0.0) & (u + v <= 1.0) & (novo > z[k]) { z[k] = novo; q[k] = id; tocou = true; }
                 }
             }
-            if tocou { let f = &mut self.faixa[y]; *f = (f.0.min(x0), f.1.max(x1)); }
+            if tocou { let f = &mut self.faixa[y - de]; *f = (f.0.min(x0), f.1.max(x1)); }
         }
     }
 }

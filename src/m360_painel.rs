@@ -72,7 +72,7 @@ const TRILHO: Color = argb(0xffb9c0c1);
 /* ------------------------------------------------------------------ */
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Qual { Categorias = 1, Opcoes, Sistema, Pergunta, Energia, Confirma, Ventoinhas, Desempenho, Tarefas, Apps, Downloads, Janela, Seletor, Recomp, Ajustes, Baixar, Conquistas }
+enum Qual { Categorias = 1, Opcoes, Sistema, Pergunta, Energia, Confirma, Ventoinhas, Desempenho, Tarefas, Apps, Downloads, Janela, Seletor, Recomp, Ajustes, Baixar, Conquistas, Dlss5 }
 
 fn qual(ui: &UiState) -> Option<Qual> {
     if ui.tema != Tema::Xbox360 { return None; }
@@ -94,6 +94,7 @@ fn qual(ui: &UiState) -> Option<Qual> {
             Page::Confirm(_) => Qual::Confirma,
             Page::Fans => Qual::Ventoinhas,
             Page::Performance => Qual::Desempenho,
+            Page::Dlss5 => Qual::Dlss5,
             Page::Tarefas => Qual::Tarefas,
             Page::Apps => Qual::Apps,
             _ => return None,
@@ -122,6 +123,7 @@ fn onde(ui: &UiState, q: Qual) -> (usize, usize) {
         Qual::Confirma => (c.confirm_yes as usize, 2),
         Qual::Ventoinhas => (c.selected, 2),
         Qual::Desempenho => (0, 1),
+        Qual::Dlss5 => (c.selected, ui.dlss5.as_ref().map_or(0, |d| d.linhas.len())),
         Qual::Tarefas => (c.selected, ui.pc.resumo.programas.len()),
         Qual::Apps => (c.selected, ui.pc.apps.len()),
         Qual::Downloads => (ui.download_sel, ui.downloads.len()),
@@ -193,7 +195,7 @@ type Ir = fn(&mut UiState, usize);
 /// O fundo da dash (ou o jogo escurecido), o nome da página e o painel vazio.
 fn moldura(p: &mut Pano, titulo: &str, w: f32, h: f32) {
     let ui = p.ui();
-    if crate::jogo_atras::desenhar(p.t.list, ui, w, h) { p.tudo(argb(0xa6000000)); } else { papel(p, dashx::Tela::Inicio); }
+    if crate::jogo_atras::desenhar(p.t.list, ui, w, h) { p.tudo(argb(if ui.console.page == Page::Dlss5 && ui.screen == Screen::Console { 0x40000000 } else { 0xa6000000 })); } else { papel(p, dashx::Tela::Inicio); }
     layout::alvos_cobrir();
     let nome = p.corta_dash(TITULO, titulo, 1090.0);
     p.dash(TITULO, 94.0, 91.2, &nome, CLARO);
@@ -364,6 +366,7 @@ pub fn desenha(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, lib: &Library,
             Qual::Confirma => confirma(p, sel, w, h),
             Qual::Ventoinhas => ventoinhas(p, sel, n, w, h),
             Qual::Desempenho => desempenho(p, w, h),
+            Qual::Dlss5 => dlss5(p, sel, n, w, h),
             Qual::Tarefas => tarefas(p, sel, n, w, h),
             Qual::Apps => apps(p, sel, n, w, h),
             Qual::Downloads => downloads(p, lib, sel, n, w, h),
@@ -573,6 +576,28 @@ fn ventoinhas(p: &mut Pano, sel: usize, n: usize, w: f32, h: f32) {
     }
     acende(p, de);
     dicas(p, &[(Button::Accept, "Automático ou fixo"), (Button::Back, "Voltar"), (Button::Dpad, "Mudar")]);
+}
+
+fn dlss5(p: &mut Pano, sel: usize, n: usize, w: f32, h: f32) {
+    let ui = p.ui();
+    let vazia = crate::dlss5::Vista::default();
+    let d = ui.dlss5.as_ref().unwrap_or(&vazia);
+    moldura(p, "DLSS 5", w, h);
+    let de = p.marca();
+    lista(p, n, sel, false, |ui, i| ui.console.selected = i, |i| {
+        let l = &d.linhas[i];
+        match l.ligada { Some(on) => Linha::nova(l.id.nome()).com(Ponta::Liga(on)), None => Linha::nova(l.id.nome()).vale(l.valor.clone()) }
+    });
+    let topo = no_pe(p, &d.aviso, 4, CINZA);
+    let Some(l) = d.linhas.get(sel) else { return dicas(p, &[(Button::Back, "Voltar")]) };
+    let mut lado = Lado::novo();
+    lado.cabeca(p, l.id.nome(), CINZA);
+    if let Some(f) = l.fracao { lado.dado(p, "Agora", &l.valor); lado.barra(p, f, VERDE_TEXTO); }
+    lado.ate(p, l.id.explica(), TINTA, topo - 60.0);
+    lado.ate(p, l.quando(), if l.na_hora { VERDE_TEXTO } else { CINZA }, topo - 20.0);
+    acende(p, de);
+    if l.quando().is_empty() { return dicas(p, &[(Button::Accept, l.no_a()), (Button::Back, "Voltar")]); }
+    dicas(p, &[(Button::Accept, l.no_a()), (Button::Back, "Voltar"), (Button::Dpad, "Mudar")]);
 }
 
 fn desempenho(p: &mut Pano, w: f32, h: f32) {
@@ -1053,8 +1078,9 @@ mod tests {
                     telas.push(ui);
                 }
             }
-            for pg in [Page::Power, Page::Confirm(PowerAction::Shutdown), Page::Fans, Page::Performance, Page::Tarefas, Page::Apps] {
+            for pg in [Page::Power, Page::Confirm(PowerAction::Shutdown), Page::Fans, Page::Performance, Page::Tarefas, Page::Apps, Page::Dlss5] {
                 let mut ui = tela(Screen::Console);
+                ui.dlss5 = Some(crate::dlss5::Vista::exemplo());
                 ui.console.open(pg);
                 telas.push(ui);
             }

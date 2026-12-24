@@ -231,7 +231,10 @@ mod xbox_session;
 mod xbox_conta;
 mod xbox_loja;
 mod saves;
+mod dlss5;
+mod dlss5_ficha;
 mod renodx;
+mod camada_vulkan;
 mod ficha_local;
 mod aviso;
 mod xbox_social;
@@ -453,6 +456,7 @@ fn save_prefs(ui: &layout::UiState) {
         barras_todas: ui.barras_todas,
         controle_total: ui.controle_total,
         zona_morta: ui.zona_morta,
+        teclado_opacidade: ui.teclado_opacidade,
         ps5_video: ui.ps5_video.chave().into(),
         ps5_video_som: ui.ps5_video_som,
         ps5_barra: ui.ps5_barra.texto(),
@@ -691,6 +695,43 @@ fn som_do_tema(engine: &sound::Sound, ui: &layout::UiState, som: sons_xbox::Som,
 
 fn tocar_no_360(engine: &sound::Sound, ui: &layout::UiState, t: dashx::Toque) {
     if let Some((amostras, volume)) = dashx::amostras(ui.tema, t) { engine.tocar_amostras(amostras, volume); }
+}
+
+/// O som do teclado da área de trabalho, com os do tema: os mesmos do teclado de dentro do app.
+/// `vez`: as três teclas do 360 se revezam.
+fn som_do_teclado(engine: &sound::Sound, ui: &layout::UiState, toque: teclado_flutuante::Toque, vez: &mut usize) {
+    use teclado_flutuante::Toque;
+    if no_360(ui, Some(engine)) {
+        let t = match toque {
+            Toque::Abriu => dashx::Toque::Abrir,
+            Toque::Fechou => dashx::Toque::Fechar,
+            Toque::Andou => dashx::Toque::Foco,
+            Toque::Trocou => dashx::Toque::Confirmar,
+            Toque::Apagou => dashx::Toque::Apagar,
+            Toque::Digitou => { *vez += 1; dashx::tecla(*vez - 1) }
+        };
+        return tocar_no_360(engine, ui, t);
+    }
+    if no_console(ui, Some(engine)) {
+        use sons_xbox::Som;
+        engine.tocar_console(match toque {
+            Toque::Abriu => Som::Abrir,
+            Toque::Fechou => Som::Fechar,
+            Toque::Andou => Som::Foco,
+            Toque::Digitou | Toque::Trocou => Som::Confirmar,
+            Toque::Apagou => Som::Voltar,
+        });
+        return;
+    }
+    if ui.tema == temas::Tema::Ps5ish && !engine.tem_proprios() {
+        engine.tocar_tema(if toque == Toque::Andou { sound::DoTema::Navegar } else { sound::DoTema::Ativar });
+        return;
+    }
+    engine.play(match toque {
+        Toque::Andou => sound::Cue::Move,
+        Toque::Abriu | Toque::Digitou | Toque::Trocou => sound::Cue::Accept,
+        Toque::Fechou | Toque::Apagou => sound::Cue::Back,
+    });
 }
 
 /// Um aviso da casa (um download pronto, o do Firewall): no tema Xbox, o som de notificação.
@@ -3735,6 +3776,16 @@ unsafe fn run() -> windows::core::Result<()> {
     }
     // Captura do menu rápido com um jogo de ReShade aberto (`--shot ... --quick-menu --overlay-exemplo`).
     if open_quick && shot.is_some() && std::env::args().any(|a| a == "--overlay-exemplo") { ui.running_name="Sekiro™: Shadows Die Twice".into(); ui.overlay_jogo=true; ui.console_clock="15:10".into(); ui.home_running=0; ui.controle_bateria=Some(bateria_controle::Bateria{porcento:60,carregando:false}); ui.console.selected=console_model::quick_index(console_model::QuickItem::Overlay); }
+    // Captura do submenu do DLSS 5 (`--shot ... --dlss5-exemplo [--dlss5-sel n]`), e do item dele com `--quick-menu`.
+    if shot.is_some() && std::env::args().any(|a| a == "--dlss5-exemplo") {
+        ui.running_name="Sekiro: Shadows Die Twice".into(); ui.home_running=0; ui.console_clock="15:10".into(); ui.overlay_jogo=true; ui.dlss5=Some(dlss5::Vista::exemplo());
+        ui.screen = layout::Screen::Console;
+        if open_quick { ui.console.selected=console_model::quick_index(console_model::QuickItem::Dlss5); }
+        else {
+            ui.console.open(console_model::Page::Dlss5);
+            ui.console.selected = std::env::args().skip_while(|a| a != "--dlss5-sel").nth(1).and_then(|v| v.parse().ok()).unwrap_or(1);
+        }
+    }
     ui.console_art = console_ready;
     ui.controller_art = controller_art_ready;
     /* Sem movimento quando a pessoa desligou animacoes no Windows, e nas
@@ -3780,6 +3831,8 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.barras_todas = preferences.barras_todas;
     ui.controle_total = preferences.controle_total;
     ui.zona_morta = preferences.zona_morta;
+    ui.teclado_opacidade = preferences.teclado_opacidade;
+    teclado_flutuante::OPACIDADE.store(ui.teclado_opacidade, std::sync::atomic::Ordering::Relaxed);
     mouse_controle::ZONA_MORTA.store(ui.zona_morta, std::sync::atomic::Ordering::Relaxed);
     encaixe::AGRESSIVO.store(ui.controle_total, std::sync::atomic::Ordering::Relaxed);
     ui.ps5_video = temas::VideoFundo::de_chave(&preferences.ps5_video);
@@ -3903,6 +3956,10 @@ unsafe fn run() -> windows::core::Result<()> {
     // O RenoDX do jogo da ficha (ver `renodx.rs`): consultado ao abrir, junto com os saves.
     let renodx = renodx::Servico::start();
     let vodka_srv = vodka::Servico::start();
+    // Os ajustes do DLSS 5 do jogo aberto (o submenu do menu rápido).
+    let dlss5_srv = dlss5::Servico::start();
+    let dlss5_ficha_srv = dlss5_ficha::Servico::start();
+    let mut dlss5_na_tela = false;
     // A API gráfica e o tamanho da pasta do jogo da ficha, lidos do disco fora do quadro.
     let ficha_local = ficha_local::Servico::start();
     /* O AVISO DO WINDOWS POR CIMA DA TELA (ver `aviso.rs`): o que está à vista agora, quando
@@ -5071,6 +5128,11 @@ unsafe fn run() -> windows::core::Result<()> {
         } else {
             (som_retrato, som_gestos) = (None, Default::default());
         }
+        // O teclado da área de trabalho pede os sons da thread do controle; o motor é daqui.
+        for toque in teclado_flutuante::toques() {
+            if background_test { eprintln!("som do teclado: {toque:?}"); }
+            else if let Some(engine) = sound.as_ref() { som_do_teclado(engine, &ui, toque, &mut som_teclas); }
+        }
         // A Vitrine roda elevada e o teste não: sem isto o Windows barra a mensagem dele.
         if frame == 0 && tortura() { let _ = ChangeWindowMessageFilterEx(hwnd, WM_APP + 10, MSGFLT_ALLOW, None); }
         if let Some(inbox) = cli_inbox.as_mut() {
@@ -5727,6 +5789,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     if active_game.as_ref().map(|g| &g.target) != Some(&game.target) {
                         ui.overlay_jogo = false;
                         overlay_tecla = None;
+                        dlss5_srv.send(dlss5::Comando::Abriu { nome: game.name.clone(), alvo: game.target.clone(), steam: game.steam_id });
                         let (nome, alvo, steam, tx) = (game.name.clone(), game.target.clone(), game.steam_id, overlay_tx.clone());
                         let _ = std::thread::Builder::new().name("vitrine-overlay".into()).spawn(move || {
                             let (pasta, exe) = if steam != 0 {
@@ -5820,6 +5883,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
                 game_session::Event::Ended => {
                     saves::fechou();
+                    dlss5_srv.send(dlss5::Comando::Fechou);
                     // O fim da sessão anterior não apaga a tela do jogo que acabou de ser pedido.
                     if let Some(a)=abrindo.as_mut().filter(|a|a.confirmada){a.sair();}
                     // Sincroniza sozinho: o save da versão jogada vai para as outras origens.
@@ -7576,8 +7640,11 @@ unsafe fn run() -> windows::core::Result<()> {
                     } else {
                         jogo_sem_foco::menu(false);
                         mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
-                        if !alternar::trazer(alvo,hwnd){ui.status="O Windows não deixou trazer o app para a frente".into();}
-                        else if barra_console::pelo_controle()&&!dividida{encaixe::cursor_junto(alvo);}
+                        mouse_controle::abrindo();
+                        let veio=alternar::trazer(alvo,hwnd);
+                        // O Windows pode recusar, ou desfazer a troca um instante depois: o pedido segue até o app ficar lá.
+                        alternar::garantir(alternar::Esperado::Janela(alvo),hwnd);
+                        if veio&&barra_console::pelo_controle()&&!dividida{encaixe::cursor_junto(alvo);}
                     }
                 }
                 barra_console::Acao::Minimizar(alvo)=>{let _=ShowWindowAsync(HWND(alvo as *mut _),SW_MINIMIZE);}
@@ -7585,7 +7652,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     barra_console::soltar(false);
                     mouse_controle::abrindo();
                     mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
-                    encaixe::nascer_em(exe,tela,barra_console::pelo_controle()&&!dividida);
+                    encaixe::nascer_em(exe.clone(),tela,barra_console::pelo_controle()&&!dividida);
+                    alternar::garantir(alternar::Esperado::App{exe,nome:atalho.file_stem().map(|n|n.to_string_lossy().into_owned()).unwrap_or_default()},hwnd);
                     launch::abrir_sem_admin(&atalho.to_string_lossy());
                 }
                 barra_console::Acao::Fechar(alvo)=>alternar::fechar(alvo),
@@ -7790,6 +7858,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     up:pending.up,down:pending.down,left:pending.left,right:pending.right,accept:pending.accept,back:pending.back,
                     tab_prev:pending.tab_prev,tab_next:pending.tab_next,alternate:pending.favorite,y:pending.toggle_search,filter_prev:pending.filter_prev,filter_next:pending.filter_next,pagina_cima:pending.pagina_cima,pagina_baixo:pending.pagina_baixo,windows:ui.janelas.len(),
                     linhas:painel_pc::linhas(&ui),
+                    dlss5:ui.dlss5.is_some(),
                     respostas_em_lista:temas::atual()==temas::Tema::Xbox360,
                 };
                 xboxish::entrada_da_pagina(&ui,&mut entrada);
@@ -7823,7 +7892,11 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             if console_test {eprintln!("console: page={:?} row={} selected={} action={:?}",ui.console.page,ui.console.row,ui.console.selected,console_action);}
             use console_model::Action;
+            // No submenu do DLSS 5, a linha do menu do mod é o overlay do jogo.
+            if matches!(console_action,Action::Dlss5Acionar(l) if ui.dlss5.as_ref().is_some_and(|d|d.e_menu(l as usize))) { console_action=Action::Overlay; }
             match console_action {
+                Action::Dlss5Mudar{linha,delta}=>dlss5_srv.send(dlss5::Comando::Mudar(linha as usize,delta as i32)),
+                Action::Dlss5Acionar(linha)=>dlss5_srv.send(dlss5::Comando::Acionar(linha as usize)),
                 Action::Screenshot|Action::Record=>{
                     if console_action==Action::Record&&ui.capture.recording{capture.send(game_capture::Command::Stop);}
                     else if active_game.is_some()&&!ui.capture.busy{sessions.send(game_session::Command::Capture(if console_action==Action::Screenshot{game_capture::Kind::Screenshot}else{game_capture::Kind::Record}));}
@@ -7960,7 +8033,9 @@ unsafe fn run() -> windows::core::Result<()> {
                         } else {
                             jogo_sem_foco::menu(false);
                             mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
-                            if !alternar::trazer(janela.hwnd,hwnd){ui.status=format!("O Windows não deixou trazer \"{}\" para a frente",janela.titulo);}
+                            mouse_controle::abrindo();
+                            alternar::trazer(janela.hwnd,hwnd);
+                            alternar::garantir(alternar::Esperado::Janela(janela.hwnd),hwnd);
                         }
                     }
                 }
@@ -8002,6 +8077,8 @@ unsafe fn run() -> windows::core::Result<()> {
                         // Nasce na tela do console, como o da barra: o Windows o abre onde ele
                         // estava da última vez, às vezes no monitor que ninguém está olhando.
                         encaixe::nascer_em(app.exe(),monitors::of_window(hwnd).0 as isize,!dividida);
+                        mouse_controle::abrindo();
+                        alternar::garantir(alternar::Esperado::App{exe:app.exe(),nome:app.nome.clone()},hwnd);
                         launch::abrir_sem_admin(&app.endereco());
                         ui.status=format!("Abrindo {}",app.nome);
                     }
@@ -8081,6 +8158,8 @@ unsafe fn run() -> windows::core::Result<()> {
                             mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
                             let _=SetWindowPos(hwnd,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
                             encaixe::nascer_em(String::new(),monitors::of_window(hwnd).0 as isize,!dividida);
+                            mouse_controle::abrindo();
+                            alternar::garantir(alternar::Esperado::App{exe:String::new(),nome:String::new()},hwnd);
                             launch::abrir_sem_admin(&f.caminho);
                         },
                         _=>{
@@ -8732,7 +8811,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         }
                     }
                     layout::DetailAction::RenoDx => {
-                        if !ui.renodx_ocupado && !ui.renodx.alvo.is_empty() {
+                        if !ui.renodx_ocupado && !ui.dlss5_ocupado && !ui.renodx.alvo.is_empty() {
                             let jogo = jogo_de_renodx(&lib, game);
                             if ui.renodx.instalado {
                                 ui.status = format!("removendo o RenoDX de {}…", lib.title(game));
@@ -8742,6 +8821,22 @@ unsafe fn run() -> windows::core::Result<()> {
                                 ui.status = format!("instalando o RenoDX em {}…", lib.title(game));
                                 renodx.send(renodx::Comando::Instalar(jogo));
                                 ui.renodx_ocupado = true;
+                            }
+                        }
+                    }
+                    /* PÔR OU TIRAR O DLSS 5. Uma coisa por vez, como o RenoDX: os dois
+                     * mexem no mesmo ReShade. */
+                    layout::DetailAction::Dlss5 => {
+                        let faz = ui.dlss5_ficha.faz();
+                        if !ui.dlss5_ocupado && !ui.renodx_ocupado && faz != dlss5_ficha::Faz::Nada {
+                            let jogo = jogo_de_renodx(&lib, game);
+                            if active_game.as_ref().is_some_and(|g| g.target == jogo.alvo) {
+                                ui.status = "DLSS 5: feche o jogo antes".into();
+                            } else {
+                                let poe = faz == dlss5_ficha::Faz::Instalar;
+                                ui.status = format!("{} o DLSS 5 de {}…", if poe { "instalando" } else { "removendo" }, lib.title(game));
+                                dlss5_ficha_srv.send(if poe { dlss5_ficha::Comando::Instalar(jogo) } else { dlss5_ficha::Comando::Remover(jogo) });
+                                ui.dlss5_ocupado = true;
                             }
                         }
                     }
@@ -9832,6 +9927,11 @@ unsafe fn run() -> windows::core::Result<()> {
                     (layout::SettingsSection::Controle, settings_screen::CONTROLE_ZONA) => {
                         ui.zona_morta = mouse_controle::proxima_zona(ui.zona_morta);
                         mouse_controle::ZONA_MORTA.store(ui.zona_morta, std::sync::atomic::Ordering::Relaxed);
+                        save_prefs(&ui);
+                    }
+                    (layout::SettingsSection::Controle, settings_screen::CONTROLE_TECLADO) => {
+                        ui.teclado_opacidade = teclado_flutuante::proxima_opacidade(ui.teclado_opacidade);
+                        teclado_flutuante::OPACIDADE.store(ui.teclado_opacidade, std::sync::atomic::Ordering::Relaxed);
                         save_prefs(&ui);
                     }
                     (layout::SettingsSection::Controle, 3) => {
@@ -11411,6 +11511,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 if midia::MediaTexture::subir(&mut avatar_textura, &device, avatar_srv, &cmd_list, &q, avatar::L as u32, avatar::A as u32) && !ui.x360.avatar_pronto {
                     (ui.x360.avatar_pronto, dirty) = (true, true);
                 }
+                avatar::devolve(q);
             }
         }
         if video_da_chamada {
@@ -11628,12 +11729,26 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.detail_api.clear();
                     ui.detail_tamanho.clear();
                     ficha_local.send(jogo.clone());
-                    renodx.send(renodx::Comando::Consultar(jogo));
+                    renodx.send(renodx::Comando::Consultar(jogo.clone()));
+                    // Um pedido ao RHI que ainda corre, de outra ficha, termina antes desta resposta.
+                    ui.dlss5_ficha = Default::default();
+                    ui.dlss5_ocupado = false;
+                    dlss5_ficha_srv.send(dlss5_ficha::Comando::Consultar(jogo));
                     ui.vodka = Default::default();
                     vodka_srv.send(vodka::Comando::Consultar(save_pedido.clone()));
                     }
                 }
             }
+        }
+        while let Some(vista) = dlss5_srv.poll() {
+            ui.dlss5 = vista;
+            // O jogo fechou com o submenu aberto: volta para o menu.
+            if ui.dlss5.is_none() && ui.console.page == console_model::Page::Dlss5 { ui.console.open(console_model::Page::Quick); }
+            dirty = true;
+        }
+        if dlss5_na_tela != (ui.screen == layout::Screen::Console && ui.console.page == console_model::Page::Dlss5 && VISIVEL.with(std::cell::Cell::get)) {
+            dlss5_na_tela = !dlss5_na_tela;
+            dlss5_srv.send(dlss5::Comando::NaTela(dlss5_na_tela));
         }
         while let Ok((alvo, tecla)) = overlay_rx.try_recv() {
             if active_game.as_ref().is_some_and(|g| g.target == alvo) {
@@ -11662,6 +11777,14 @@ unsafe fn run() -> windows::core::Result<()> {
                 if !estado.mensagem.is_empty() { ui.status = estado.mensagem.clone(); }
                 ui.renodx = estado;
                 ui.renodx_ocupado = false;
+            }
+        }
+        while let Some(estado) = dlss5_ficha_srv.poll() {
+            dirty = true;
+            if !estado.mensagem.is_empty() { ui.status = estado.mensagem.clone(); }
+            if estado.alvo == save_pedido {
+                ui.dlss5_ficha = estado;
+                ui.dlss5_ocupado = false;
             }
         }
         if nuvem_vista != nuvem::versao() {
@@ -11715,7 +11838,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             let linhas = layout::ajustes_linhas(&ui);
                             // Quem estava no RenoDX ou nas conquistas continua lá; quem estava num save vai para o marcado.
                             ui.ajuste_linha = foco_antes
-                                .filter(|f| matches!(f, layout::AjusteLinha::RenoDx | layout::AjusteLinha::SyncXbox | layout::AjusteLinha::Nuvem))
+                                .filter(|f| matches!(f, layout::AjusteLinha::RenoDx | layout::AjusteLinha::Dlss5 | layout::AjusteLinha::SyncXbox | layout::AjusteLinha::Nuvem))
                                 .and_then(|f| linhas.iter().position(|l| *l == f))
                                 .or_else(|| linhas.iter().position(|l| *l == layout::AjusteLinha::Save(ui.save_escolha)))
                                 .unwrap_or(0)
@@ -13344,6 +13467,7 @@ fn apply_input(
                         if ui.save_conflito { ui.save_conflito = false; ui.save_aviso.clear(); }
                     }
                     Some(layout::AjusteLinha::RenoDx) => *detail_action = Some(layout::DetailAction::RenoDx),
+                    Some(layout::AjusteLinha::Dlss5) => *detail_action = Some(layout::DetailAction::Dlss5),
                     Some(layout::AjusteLinha::Mods) => *detail_action = Some(layout::DetailAction::Mods),
                     Some(layout::AjusteLinha::SyncXbox) => *detail_action = Some(layout::DetailAction::SyncXbox),
                     Some(layout::AjusteLinha::Nuvem) => *detail_action = Some(layout::DetailAction::SyncNuvem),
@@ -15641,11 +15765,11 @@ mod ficha {
         }
         let mut ui = layout::UiState::default();
         // Sem save: uma linha que avisa, e o RenoDX.
-        assert_eq!(layout::ajustes_linhas(&ui), vec![layout::AjusteLinha::SemSave, layout::AjusteLinha::RenoDx, layout::AjusteLinha::Mods]);
+        assert_eq!(layout::ajustes_linhas(&ui), vec![layout::AjusteLinha::SemSave, layout::AjusteLinha::RenoDx, layout::AjusteLinha::Dlss5, layout::AjusteLinha::Mods]);
         ui.save_opcoes = vec!["Xbox · hoje".into(), "Steam · ontem".into()];
         ui.steam_unlocked = vec!["A".into()];
         assert_eq!(layout::ajustes_linhas(&ui), vec![
-            layout::AjusteLinha::Save(0), layout::AjusteLinha::Save(1), layout::AjusteLinha::RenoDx, layout::AjusteLinha::Mods, layout::AjusteLinha::SyncXbox,
+            layout::AjusteLinha::Save(0), layout::AjusteLinha::Save(1), layout::AjusteLinha::RenoDx, layout::AjusteLinha::Dlss5, layout::AjusteLinha::Mods, layout::AjusteLinha::SyncXbox,
         ]);
     }
 }

@@ -20,6 +20,7 @@ fn glifo(item: QuickItem, ui: &UiState) -> char {
     match item {
         QuickItem::Resume => icon::PLAY,
         QuickItem::Overlay => icon::MONITOR,
+        QuickItem::Dlss5 => icon::VIDEO,
         QuickItem::Home => icon::HOME,
         QuickItem::Volume => icon::VOLUME,
         QuickItem::Mute => if ui.audio.muted { icon::VOLUME } else { icon::MUTE },
@@ -177,6 +178,11 @@ pub fn desenha(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, ui:
     let label_of = |item: QuickItem| match item {
         QuickItem::Resume => "Retomar jogo",
         QuickItem::Overlay => "Overlay do jogo · RenoDX e DLSS",
+        QuickItem::Dlss5 => match ui.dlss5.as_ref().map(crate::dlss5::Vista::resumo) {
+            Some("Ligado") => "DLSS 5 · ligado",
+            Some("Desligado") => "DLSS 5 · desligado",
+            _ => "DLSS 5",
+        },
         QuickItem::Home => "Ir para Home",
         QuickItem::Volume => "Volume",
         QuickItem::Mute => if ui.audio.muted { "Reativar áudio" } else { "Silenciar áudio" },
@@ -195,6 +201,7 @@ pub fn desenha(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, ui:
         QuickItem::Volume | QuickItem::Mute => ui.audio.available,
         // Só com o jogo aberto e o ReShade na pasta dele.
         QuickItem::Overlay => !sem_jogo && ui.overlay_jogo,
+        QuickItem::Dlss5 => !sem_jogo && ui.dlss5.is_some(),
         QuickItem::Achievements => !sem_jogo && matches!(ui.conquistas_estado, Some(Ok(()))),
         _ => true,
     };

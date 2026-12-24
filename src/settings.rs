@@ -16,6 +16,16 @@
 
 use std::path::PathBuf;
 
+/* A opacidade do teclado flutuante, em %. Mora aqui, e não nele, porque o `vitrine_shell` também
+ * lê as preferências e não tem o teclado. */
+pub const OPACIDADE_DE_FABRICA: u8 = 85;
+pub const OPACIDADES: [u8; 9] = [100, 95, 90, 85, 80, 75, 70, 60, 50];
+
+/// O que veio do arquivo: fora da faixa vai para a ponta, e o que não é número é o de fábrica.
+pub fn opacidade_de(texto: &str) -> u8 {
+    texto.trim().parse::<u8>().map_or(OPACIDADE_DE_FABRICA, |o| o.clamp(OPACIDADES[OPACIDADES.len() - 1], OPACIDADES[0]))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// Se a navegação faz som.
@@ -45,6 +55,8 @@ pub struct Settings {
     pub controle_total: bool,
     /// A zona morta do analógico quando o controle é o mouse, em % ("mouse_zona_morta=0"). Ver `mouse_controle`.
     pub zona_morta: u8,
+    /// Quanto o teclado da área de trabalho cobre o que está atrás, em % ("teclado_opacidade=85").
+    pub teclado_opacidade: u8,
     /// Manter jogos com perfil no controle enquanto outra tela usa o foco.
     pub games_background: bool,
     /// Overlay da Steam desligado em todas as contas ("overlay_steam=0"). Ver `steam_overlay`.
@@ -100,7 +112,7 @@ impl Default for Settings {
     fn default() -> Self {
         // O som vem ligado porque é o que um console faz. Quem não quiser
         // desliga uma vez e a escolha fica.
-        Self { bridge_auto:true, pular_launcher: true, sound: true, controller_icons: Default::default(), monitor: String::new(), games_follow: true, animations_always: false, easyfps: false, notificacao: String::new(), fullscreen_always: true, esconder_barra: true, barras_todas: true, controle_total: true, zona_morta: 0, games_background: false, steam_overlay_off: false, steam_bridge: false, aparelhos: Default::default(), abertura: true, celular: true, ordem_catalogo: Default::default(), ordem_biblioteca: String::new(), tema: String::new(), ps5_video: String::new(), ps5_video_som: false, ps5_barra: String::new(), ps5_revelar: false }
+        Self { bridge_auto:true, pular_launcher: true, sound: true, controller_icons: Default::default(), monitor: String::new(), games_follow: true, animations_always: false, easyfps: false, notificacao: String::new(), fullscreen_always: true, esconder_barra: true, barras_todas: true, controle_total: true, zona_morta: 0, teclado_opacidade: OPACIDADE_DE_FABRICA, games_background: false, steam_overlay_off: false, steam_bridge: false, aparelhos: Default::default(), abertura: true, celular: true, ordem_catalogo: Default::default(), ordem_biblioteca: String::new(), tema: String::new(), ps5_video: String::new(), ps5_video_som: false, ps5_barra: String::new(), ps5_revelar: false }
     }
 }
 
@@ -156,6 +168,7 @@ fn parse(text: &str) -> Settings {
         if key.trim() == "barras_todas" { out.barras_todas = !matches!(value.trim(), "0" | "false" | "nao"); }
         if key.trim() == "controle_total" { out.controle_total = !matches!(value.trim(), "0" | "false" | "nao"); }
         if key.trim() == "mouse_zona_morta" { out.zona_morta = value.trim().parse::<u8>().unwrap_or(0).min(30); }
+        if key.trim() == "teclado_opacidade" { out.teclado_opacidade = opacidade_de(value); }
         if key.trim() == "tela_cheia" { out.fullscreen_always = !matches!(value.trim(), "0" | "false" | "nao"); }
         if key.trim() == "jogos_na_tela" { out.games_follow = !matches!(value.trim(), "0" | "false" | "nao"); }
         if key.trim() == "icones_controle" {
@@ -180,7 +193,7 @@ pub fn save(settings: &Settings) {
 }
 
 fn serialize(settings: &Settings) -> String {
-    serialize_base(settings) + &format!("jogo_sem_foco={}\noverlay_steam={}\nconquistas_steam={}\nabertura={}\ncelular={}\ncatalogo={}\nbiblioteca={}\ntema={}\nps5_video={}\nps5_video_som={}\nps5_barra={}\nps5_revelar={}\nbarra_tarefas={}\nbarras_todas={}\ncontrole_total={}\nmouse_zona_morta={}\npular_launcher={}\n", u8::from(settings.games_background), u8::from(!settings.steam_overlay_off), u8::from(settings.steam_bridge), u8::from(settings.abertura), u8::from(settings.celular), settings.ordem_catalogo, settings.ordem_biblioteca, settings.tema, settings.ps5_video, u8::from(settings.ps5_video_som), settings.ps5_barra, u8::from(settings.ps5_revelar), u8::from(settings.esconder_barra), u8::from(settings.barras_todas), u8::from(settings.controle_total), settings.zona_morta, u8::from(settings.pular_launcher)) + &settings.aparelhos.linhas()
+    serialize_base(settings) + &format!("jogo_sem_foco={}\noverlay_steam={}\nconquistas_steam={}\nabertura={}\ncelular={}\ncatalogo={}\nbiblioteca={}\ntema={}\nps5_video={}\nps5_video_som={}\nps5_barra={}\nps5_revelar={}\nbarra_tarefas={}\nbarras_todas={}\ncontrole_total={}\nmouse_zona_morta={}\nteclado_opacidade={}\npular_launcher={}\n", u8::from(settings.games_background), u8::from(!settings.steam_overlay_off), u8::from(settings.steam_bridge), u8::from(settings.abertura), u8::from(settings.celular), settings.ordem_catalogo, settings.ordem_biblioteca, settings.tema, settings.ps5_video, u8::from(settings.ps5_video_som), settings.ps5_barra, u8::from(settings.ps5_revelar), u8::from(settings.esconder_barra), u8::from(settings.barras_todas), u8::from(settings.controle_total), settings.zona_morta, settings.teclado_opacidade, u8::from(settings.pular_launcher)) + &settings.aparelhos.linhas()
 }
 
 fn serialize_base(settings: &Settings) -> String {
@@ -226,7 +239,7 @@ mod tests {
     #[test]
     fn a_volta_preserva_a_escolha() {
         for (n, preference) in [crate::controller_glyphs::Preference::Auto,crate::controller_glyphs::Preference::Xbox,crate::controller_glyphs::Preference::PlayStation].into_iter().enumerate() {
-            let original=Settings { sound:false,pular_launcher:n % 2 == 0,controller_icons:preference,bridge_auto:false,monitor:r"\\?\DISPLAY#SAM75CB#5&31df0dc&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),games_follow:false,animations_always:n % 2 == 0,easyfps:n % 2 == 1,notificacao:if n % 2 == 0 { "rune-neon".into() } else { "aurora".into() }, fullscreen_always: n % 2 == 1, esconder_barra: n % 2 == 0, barras_todas: n % 2 == 1, controle_total: n % 2 == 0, zona_morta: n as u8 * 15, games_background: n % 2 == 1, steam_overlay_off: n % 2 == 0, steam_bridge: n % 2 == 1, abertura: n % 2 == 1, celular: n % 2 == 0, ordem_catalogo: if n % 2 == 0 { "metacritic".into() } else { String::new() }, ordem_biblioteca: if n % 2 == 0 { "recentes".into() } else { String::new() }, tema: if n % 2 == 1 { "ps5ish".into() } else { String::new() }, ps5_video: if n % 2 == 1 { "micro".into() } else { "trailer".into() }, ps5_video_som: n % 2 == 0, ps5_barra: if n % 2 == 0 { "som,inicio;captura".into() } else { String::new() }, ps5_revelar: n % 2 == 1, aparelhos: { let mut e = Escolhas::default(); if n % 2 == 0 { e.0.insert("gi:ab".into(), "tv".into()); } e } };
+            let original=Settings { sound:false,pular_launcher:n % 2 == 0,controller_icons:preference,bridge_auto:false,monitor:r"\\?\DISPLAY#SAM75CB#5&31df0dc&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),games_follow:false,animations_always:n % 2 == 0,easyfps:n % 2 == 1,notificacao:if n % 2 == 0 { "rune-neon".into() } else { "aurora".into() }, fullscreen_always: n % 2 == 1, esconder_barra: n % 2 == 0, barras_todas: n % 2 == 1, controle_total: n % 2 == 0, zona_morta: n as u8 * 15, teclado_opacidade: 100 - n as u8 * 25, games_background: n % 2 == 1, steam_overlay_off: n % 2 == 0, steam_bridge: n % 2 == 1, abertura: n % 2 == 1, celular: n % 2 == 0, ordem_catalogo: if n % 2 == 0 { "metacritic".into() } else { String::new() }, ordem_biblioteca: if n % 2 == 0 { "recentes".into() } else { String::new() }, tema: if n % 2 == 1 { "ps5ish".into() } else { String::new() }, ps5_video: if n % 2 == 1 { "micro".into() } else { "trailer".into() }, ps5_video_som: n % 2 == 0, ps5_barra: if n % 2 == 0 { "som,inicio;captura".into() } else { String::new() }, ps5_revelar: n % 2 == 1, aparelhos: { let mut e = Escolhas::default(); if n % 2 == 0 { e.0.insert("gi:ab".into(), "tv".into()); } e } };
             assert_eq!(parse(&serialize(&original)),original);
         }
         assert!(!parse("som=1\n").animations_always, "sem a linha, segue o Windows");

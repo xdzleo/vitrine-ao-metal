@@ -37,7 +37,7 @@ mod avisos;
 pub use avisos::{aviso_do_windows, codigo_do_login, entrada_da_pergunta, perguntando, por_cima, responder, seletor, Tecla};
 #[path = "xbox_troca.rs"]
 mod troca;
-pub use troca::{alternar, apps, desempenho, ponte, previas, tarefas, ventoinhas};
+pub use troca::{alternar, apps, desempenho, dlss5, ponte, previas, tarefas, ventoinhas};
 #[path = "xbox_listas.rs"]
 mod listas;
 pub use listas::os_mods;
@@ -995,6 +995,7 @@ mod tests {
         u.running_name = "Jogo".into();
         u.home_running = 2;
         u.overlay_jogo = true;
+        u.dlss5 = Some(crate::dlss5::Vista::exemplo());
         u.conquistas_estado = Some(Ok(()));
         let mut acoes = Vec::new();
         let mut paginas = Vec::new();
@@ -1009,7 +1010,7 @@ mod tests {
         for a in [Action::Resume, Action::Library, Action::Mute, Action::Friends, Action::Achievements, Action::Overlay, Action::Settings, Action::Screenshot, Action::Record, Action::Profile, Action::Downloads, Action::Catalogue, Action::Buscar] {
             assert!(acoes.contains(&a), "{a:?} sumiu do guia");
         }
-        for p in [Page::Home, Page::Performance, Page::Fans, Page::Power, Page::Achievements, Page::Confirm(PowerAction::CloseGame)] {
+        for p in [Page::Home, Page::Performance, Page::Fans, Page::Power, Page::Achievements, Page::Confirm(PowerAction::CloseGame), Page::Dlss5] {
             assert!(paginas.contains(&p), "{p:?} sumiu do guia");
         }
         // O jogo aberto não aparece de novo entre os recentes.

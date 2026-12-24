@@ -212,7 +212,71 @@ pub fn medidas(t: &Teclado, largura: f32) -> Medidas {
     Medidas { altura: margem * 2. + cabecalho + LINHAS as f32 * alt + (LINHAS - 1) as f32 * vao, cabecalho, margem, teclas }
 }
 
+/* ---------------- os sons ---------------- */
+
+/// O que se ouve do teclado. Quem toca é o laço da Tungsten, com os sons do tema (`som_do_teclado`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Toque {
+    Abriu,
+    Fechou,
+    Andou,
+    Digitou,
+    Apagou,
+    /// Maiúsculas ou a página de símbolos.
+    Trocou,
+}
+
+static TOQUES: std::sync::Mutex<Vec<(Toque, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+
+/// Pede o som e acorda o laço.
+pub fn soar(t: Toque) {
+    if let Ok(mut v) = TOQUES.lock() {
+        v.push((t, std::time::Instant::now()));
+    }
+    crate::wake::notify();
+}
+
+/// Os sons pedidos desde a última volta. O som acompanha o dedo: com o laço ocupado, os
+/// atrasados ficam mudos em vez de saírem todos juntos.
+pub fn toques() -> Vec<Toque> {
+    let mut v = match TOQUES.lock() {
+        Ok(v) if v.is_empty() => return Vec::new(),
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    v.drain(..).filter(|(_, quando)| quando.elapsed().as_millis() < 250).map(|(t, _)| t).collect()
+}
+
+/// O som de uma tecla apertada: `saida` é o que ela mandou ao aplicativo.
+pub fn toque_de(saida: &Option<Saida>) -> Toque {
+    match saida {
+        Some(Saida::Apagar) => Toque::Apagou,
+        Some(_) => Toque::Digitou,
+        None => Toque::Trocou,
+    }
+}
+
 /* ---------------- a janela ---------------- */
+
+/// Quanto o teclado cobre o que está atrás, em % (Configurações > Controle e aparelhos): 100 é
+/// sólido. De fábrica deixa ver um pouco, e as letras ainda se leem por cima de uma página branca.
+pub static OPACIDADE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(OPACIDADE_DE_FABRICA);
+pub use crate::settings::OPACIDADE_DE_FABRICA;
+/// Os passos do ajuste. Abaixo do último, as letras já se perdem.
+pub use crate::settings::OPACIDADES;
+
+/// O passo seguinte, cada vez mais transparente; do último volta ao sólido.
+pub fn proxima_opacidade(atual: u8) -> u8 {
+    OPACIDADES.iter().copied().find(|o| *o < atual).unwrap_or(OPACIDADES[0])
+}
+
+fn alfa(porcento: u8) -> u8 {
+    (porcento.min(100) as u32 * 255 / 100) as u8
+}
+
+unsafe fn aplicar_opacidade(hwnd: HWND) {
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alfa(OPACIDADE.load(std::sync::atomic::Ordering::Relaxed)), LWA_ALPHA);
+}
 
 struct Janela {
     hwnd: HWND,
@@ -284,8 +348,11 @@ pub unsafe fn abrir(alvo: HWND, campo: Option<RECT>) {
             *j = Some(Janela { hwnd, alvo, teclado, largura: lw, altura: lh, fonte, fonte_peq });
         }
     });
+    // A janela é a mesma da outra vez: o ajuste pode ter mudado.
+    aplicar_opacidade(hwnd);
     let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, lw, lh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     let _ = InvalidateRect(hwnd, None, false);
+    soar(Toque::Abriu);
 }
 
 pub unsafe fn fechar() {
@@ -363,7 +430,7 @@ unsafe fn criar() -> Option<HWND> {
         None,
     )
     .ok()?;
-    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+    aplicar_opacidade(hwnd);
     let canto = DWMWCP_ROUND;
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &canto as *const _ as *const _, std::mem::size_of_val(&canto) as u32);
     let escuro = BOOL(1);
@@ -406,7 +473,9 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 j.teclado.linha = l;
                 j.teclado.coluna = c;
                 let t = j.teclado.tecla();
-                j.teclado.apertar(t)
+                let saida = j.teclado.apertar(t);
+                soar(toque_de(&saida));
+                saida
             });
             let _ = InvalidateRect(h, None, false);
             if let Some(s) = saida {
@@ -617,6 +686,31 @@ mod tests {
             t.mover(1, 1);
             assert!(t.coluna < t.linha(t.linha).len());
         }
+    }
+    #[test]
+    fn a_opacidade_passa_por_todos_os_passos_e_volta_ao_solido() {
+        let mut vistos = vec![100];
+        while proxima_opacidade(*vistos.last().unwrap()) != 100 {
+            vistos.push(proxima_opacidade(*vistos.last().unwrap()));
+        }
+        assert_eq!(vistos, OPACIDADES);
+        assert!(OPACIDADES.contains(&OPACIDADE_DE_FABRICA));
+        assert_eq!((alfa(100), alfa(85), alfa(50)), (255, 216, 127));
+        assert_eq!(["85", " 60 ", "3", "200", "x", ""].map(crate::settings::opacidade_de), [85, 60, 50, 100, 85, 85]);
+    }
+    #[test]
+    fn cada_tecla_tem_o_seu_som_e_os_atrasados_calam() {
+        let mut t = Teclado::default();
+        assert_eq!(toque_de(&t.apertar(Tecla::Letra('a'))), Toque::Digitou);
+        assert_eq!(toque_de(&t.apertar(Tecla::Espaco)), Toque::Digitou);
+        assert_eq!(toque_de(&t.apertar(Tecla::Apagar)), Toque::Apagou);
+        assert_eq!(toque_de(&t.apertar(Tecla::Shift)), Toque::Trocou);
+        if let Some(velho) = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1)) {
+            TOQUES.lock().unwrap().push((Toque::Fechou, velho));
+        }
+        soar(Toque::Andou);
+        assert_eq!(toques(), [Toque::Andou]);
+        assert!(toques().is_empty());
     }
     #[test]
     fn maiuscula_uma_vez_trava_e_paginas() {

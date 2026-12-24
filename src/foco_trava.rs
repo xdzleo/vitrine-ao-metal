@@ -16,7 +16,7 @@
 //! Tungsten nem pode trancar (só quem está na frente tranca).
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows::Win32::System::SystemInformation::GetTickCount64;
-use windows::Win32::UI::WindowsAndMessaging::{LockSetForegroundWindow, LSFW_LOCK, LSFW_UNLOCK};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, LockSetForegroundWindow, ASFW_ANY, LSFW_LOCK, LSFW_UNLOCK};
 
 /// Quanto tempo a frente fica aberta depois de o Tungsten abrir alguma coisa.
 const FOLGA_MS: u64 = 15_000;
@@ -34,6 +34,9 @@ pub fn liberar() {
             let _ = LockSetForegroundWindow(LSFW_UNLOCK);
         }
     }
+    // Destrancada não basta: sem licença, o Windows só deixa vir para a frente quem recebeu a última
+    // entrada, e o prazo em que isso caduca pode ser de dias (há programa que o muda).
+    unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
 }
 
 /// Chamada pelo laço: `quer` é a dashboard na frente, sem jogo nem janela apresentada.

@@ -838,7 +838,7 @@ fn passo(ui: &mut UiState, dt: f32) -> bool {
                 _ => console_selected as f32,
             };
             let list_start = match console_page {
-                Page::Quick => console_selected.saturating_sub(6) as f32,
+                Page::Quick | Page::Dlss5 => console_selected.saturating_sub(6) as f32,
                 _ => 0.0,
             };
             if console_row == 0 && console_page == Page::Home {
