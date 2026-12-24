@@ -837,7 +837,7 @@ async fn janela() -> Result<bool, String> {
     match s.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
-        Some(3) => Err("o Tungsten precisa do Chrome ou do Edge para mostrar a página da Ubisoft".into()),
+        Some(3) => Err("o Matrix precisa do Chrome ou do Edge para mostrar a página da Ubisoft".into()),
         _ => Err("não consegui abrir a página da Ubisoft".into()),
     }
 }

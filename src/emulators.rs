@@ -1453,7 +1453,7 @@ impl Browser {
                 rows.push(row(
                     "scan".into(),
                     "Atualizar biblioteca".into(),
-                    "Os jogos baixados pelo Tungsten aparecem sozinhos".into(),
+                    "Os jogos baixados pelo Matrix aparecem sozinhos".into(),
                     Work::Scan,
                 ));
                 let mut faltas = Vec::new();
@@ -1543,7 +1543,7 @@ impl Browser {
                     bios
                 } else if message.is_empty() {
                     format!(
-                        "{} · Os jogos baixados pelo Tungsten aparecem sozinhos nos Clássicos.",
+                        "{} · Os jogos baixados pelo Matrix aparecem sozinhos nos Clássicos.",
                         system.label()
                     )
                 } else {

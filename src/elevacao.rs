@@ -204,7 +204,7 @@ pub fn xml_da_tarefa(sid: &str, shell: &Path) -> String {
 /// A tarefa do login: a mesma conta e o mesmo supervisor, com `--login` e um
 /// gatilho de logon só desta conta, sem atraso.
 pub fn xml_do_login(sid: &str, shell: &Path) -> String {
-    xml(sid, shell, &format!("{ARG_ELEVADO} --login"), "Abre a Tungsten escondida no login (Iniciar com o Windows).",
+    xml(sid, shell, &format!("{ARG_ELEVADO} --login"), "Abre o Matrix escondido no login (Iniciar com o Windows).",
         &format!("<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger></Triggers>"))
 }
 

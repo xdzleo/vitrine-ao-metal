@@ -209,7 +209,7 @@ fn vazio(t: &mut Tela) {
     let ui = t.ui;
     let p = &ui.perfil;
     let (titulo, msg) = match (p.aba, p.pct.is_some(), p.dados.as_ref()) {
-        (ABA_RECENTES, ..) => ("Nenhuma conquista ainda", "As conquistas que você desbloquear jogando pelo Tungsten aparecem aqui, da mais nova para a mais antiga."),
+        (ABA_RECENTES, ..) => ("Nenhuma conquista ainda", "As conquistas que você desbloquear jogando pelo Matrix aparecem aqui, da mais nova para a mais antiga."),
         (_, true, _) => ("Baixando o seu perfil", "Os jogos aparecem aqui quando terminar."),
         (1, _, Some(d)) if d.retro_usuario.is_empty() => ("Nada para mostrar ainda", "Entre no RetroAchievements (Configurações, Emuladores) e aperte X para trazer seus jogos retrô."),
         (1, ..) => ("Nada para mostrar ainda", "Nenhum jogo com conquista no RetroAchievements ainda."),

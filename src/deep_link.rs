@@ -255,7 +255,7 @@ pub fn registrar(supervisor: &Path) -> bool {
             let _ = RegCloseKey(chave);
             certo
         };
-        grava(ESQUEMA, "", "URL:Fontes do Hydra (Tungsten)")
+        grava(ESQUEMA, "", "URL:Fontes do Hydra (Matrix)")
             && grava(ESQUEMA, "URL Protocol", "")
             && grava(&chave_comando, "", &comando)
     }
@@ -314,7 +314,7 @@ mod testes_link {
             if vigia.chegou() { avisou = true; break; }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(avisou, "o link novo acorda a Tungsten");
+        assert!(avisou, "o link novo acorda o Matrix");
         assert_eq!(recolher(&raiz), ["https://exemplo.com/fonte.json"]);
         drop(vigia);
         let _ = std::fs::remove_dir_all(&raiz);

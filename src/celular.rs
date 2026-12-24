@@ -324,13 +324,13 @@ fn mesma_chave(a: &str, b: &str) -> bool {
 /// A página que pede o código, com o aviso de erro quando houver.
 fn pagina_codigo(aviso: &str) -> String {
     let aviso = if aviso.is_empty() { String::new() } else { format!(r#"<p class="e">{aviso}</p>"#) };
-    format!(r##"<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0b0d12"><title>Tungsten</title><style>
-body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0d12;color:#eef0f5;font:16px system-ui,-apple-system,sans-serif;padding:24px;box-sizing:border-box}}
-form{{width:100%;max-width:340px;text-align:center}}h1{{font-size:24px;margin:0 0 8px}}p{{color:#a3abbb;line-height:1.5;margin:0 0 22px}}
-input{{width:100%;box-sizing:border-box;height:64px;border-radius:16px;border:1px solid #262c3a;background:#171b24;color:#eef0f5;font:700 30px ui-monospace,monospace;letter-spacing:10px;text-align:center;outline:0}}
-input:focus{{border-color:#7aa7ff}}button{{margin-top:14px;width:100%;height:52px;border:0;border-radius:14px;background:#7aa7ff;color:#0b0d12;font:700 16px system-ui,sans-serif}}
+    format!(r##"<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#060a08"><title>Matrix</title><style>
+body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#060a08;color:#f1faf4;font:16px system-ui,-apple-system,sans-serif;padding:24px;box-sizing:border-box}}
+form{{width:100%;max-width:340px;text-align:center}}h1{{font-size:24px;margin:0 0 8px}}p{{color:#a9bdb1;line-height:1.5;margin:0 0 22px}}
+input{{width:100%;box-sizing:border-box;height:64px;border-radius:16px;border:1px solid #22342a;background:#101a15;color:#f1faf4;font:700 30px ui-monospace,monospace;letter-spacing:10px;text-align:center;outline:0}}
+input:focus{{border-color:#2cf085}}button{{margin-top:14px;width:100%;height:52px;border:0;border-radius:14px;background:#2cf085;color:#060a08;font:700 16px system-ui,sans-serif}}
 .e{{color:#ff6b6b;margin:14px 0 0}}</style></head><body><form method="get" action="/">
-<h1>Tungsten</h1><p>Digite o código de 6 dígitos que aparece no Tungsten, na TV ou no PC.</p>
+<h1>Matrix</h1><p>Digite o código de 6 dígitos que aparece no Matrix, na TV ou no PC.</p>
 <input name="codigo" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" autofocus required>
 <button>Entrar</button>{aviso}</form></body></html>"##)
 }
@@ -349,8 +349,8 @@ fn atender(conexao: TcpStream, chave: &str, envia: &mpsc::Sender<(Pedido, mpsc::
     match (req.metodo.as_str(), req.caminho.as_str()) {
         ("GET", "/manifest.webmanifest") => {
             let m = serde_json::json!({
-                "name": "Tungsten", "short_name": "Tungsten", "start_url": "/", "display": "standalone",
-                "background_color": "#0b0d12", "theme_color": "#0b0d12",
+                "name": "Matrix", "short_name": "Matrix", "start_url": "/", "display": "standalone",
+                "background_color": "#060a08", "theme_color": "#060a08",
                 "icons": [{ "src": "/icone.svg", "sizes": "any", "type": "image/svg+xml" }]
             });
             return responder(&conexao, "200 OK", "application/manifest+json", "", m.to_string().as_bytes());
@@ -372,7 +372,7 @@ fn atender(conexao: TcpStream, chave: &str, envia: &mpsc::Sender<(Pedido, mpsc::
         let aviso = if digitado.is_empty() { String::new() } else {
             match conferir_codigo(&digitado, &codigo(chave)) {
                 Ok(true) => return entrar(&conexao),
-                Ok(false) => "Código errado. Confira na tela do Tungsten.".to_string(),
+                Ok(false) => "Código errado. Confira na tela do Matrix.".to_string(),
                 Err(s) => format!("Muitas tentativas. Espere {s} s."),
             }
         };
@@ -433,12 +433,12 @@ fn atender(conexao: TcpStream, chave: &str, envia: &mpsc::Sender<(Pedido, mpsc::
     };
     let (resposta, recebe) = mpsc::channel();
     if envia.send((pedido, resposta)).is_err() {
-        return json(&conexao, "503 Service Unavailable", &serde_json::json!({ "erro": "o Tungsten está fechando" }));
+        return json(&conexao, "503 Service Unavailable", &serde_json::json!({ "erro": "o Matrix está fechando" }));
     }
     crate::wake::notify();
     match recebe.recv_timeout(Duration::from_secs(8)) {
         Ok(v) => json(&conexao, if v.get("erro").is_some() { "422 Unprocessable Entity" } else { "200 OK" }, &v),
-        Err(_) => json(&conexao, "503 Service Unavailable", &serde_json::json!({ "erro": "o Tungsten não respondeu (está ocupado?)" })),
+        Err(_) => json(&conexao, "503 Service Unavailable", &serde_json::json!({ "erro": "o Matrix não respondeu (está ocupado?)" })),
     }
 }
 
@@ -667,10 +667,13 @@ fn pasta_conhecida(imagens: bool) -> Option<std::path::PathBuf> {
     }
 }
 
-/// Só `Tungsten-<números>.png` ou `.mkv`: o nome vem do celular e não sai da pasta.
+/// O começo do nome das capturas: o de agora e o do nome antigo do app, que continua valendo.
+const CAPTURAS: [&str; 2] = ["Matrix-", "Tungsten-"];
+
+/// Só `Matrix-<números>.png` ou `.mkv` (ou o nome antigo): o nome vem do celular e não sai da pasta.
 fn nome_de_captura(nome: &str) -> Option<(&str, bool)> {
     let (base, ext) = nome.rsplit_once('.')?;
-    let numeros = base.strip_prefix("Tungsten-")?;
+    let numeros = CAPTURAS.iter().find_map(|c| base.strip_prefix(c))?;
     if numeros.is_empty() || numeros.len() > 24 || !numeros.chars().all(|c| c.is_ascii_digit()) { return None; }
     match ext { "png" => Some((nome, true)), "mkv" => Some((nome, false)), _ => None }
 }
@@ -685,7 +688,7 @@ fn capturas_json() -> serde_json::Value {
             let tamanho = e.metadata().map(|m| m.len()).unwrap_or(0);
             // Gravação ainda aberta (ou vazia) não entra.
             if tamanho == 0 { continue; }
-            let nanos: u128 = nome.trim_start_matches("Tungsten-").split('.').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            let nanos: u128 = nome.split(['-', '.']).nth(1).and_then(|n| n.parse().ok()).unwrap_or(0);
             todas.push((nanos, serde_json::json!({
                 "nome": nome, "tipo": if imagem { "imagem" } else { "video" }, "tamanho": tamanho,
                 "quando": (nanos / 1_000_000) as u64,
@@ -736,7 +739,7 @@ fn servir_miniatura(conexao: &TcpStream, nome: &str) -> std::io::Result<()> {
     }
 }
 
-const ICONE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><rect width="96" height="96" rx="22" fill="#0b0d12"/><path d="M22 28h52M48 28v44" stroke="#7aa7ff" stroke-width="10" stroke-linecap="round"/></svg>"##;
+const ICONE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><rect width="96" height="96" rx="22" fill="#0a110d"/><rect x="18" y="18" width="10" height="10" rx="2.4" fill="#b9ffd6"/><rect x="68" y="18" width="10" height="10" rx="2.4" fill="#b9ffd6"/><rect x="18" y="30.5" width="10" height="10" rx="2.4" fill="#7dfcb6"/><rect x="30.5" y="30.5" width="10" height="10" rx="2.4" fill="#7dfcb6"/><rect x="55.5" y="30.5" width="10" height="10" rx="2.4" fill="#7dfcb6"/><rect x="68" y="30.5" width="10" height="10" rx="2.4" fill="#7dfcb6"/><rect x="18" y="43" width="10" height="10" rx="2.4" fill="#37ea84"/><rect x="43" y="43" width="10" height="10" rx="2.4" fill="#37ea84"/><rect x="68" y="43" width="10" height="10" rx="2.4" fill="#37ea84"/><rect x="18" y="55.5" width="10" height="10" rx="2.4" fill="#1ccb6c"/><rect x="68" y="55.5" width="10" height="10" rx="2.4" fill="#1ccb6c"/><rect x="18" y="68" width="10" height="10" rx="2.4" fill="#0c9550"/><rect x="68" y="68" width="10" height="10" rx="2.4" fill="#0c9550"/></svg>"##;
 
 #[cfg(test)]
 mod tests {
@@ -918,10 +921,11 @@ mod tests {
     }
 
     #[test]
-    fn so_capturas_do_tungsten_saem_da_pasta() {
-        assert_eq!(nome_de_captura("Tungsten-1794619066389362800.png"), Some(("Tungsten-1794619066389362800.png", true)));
-        assert_eq!(nome_de_captura("Tungsten-17.mkv").map(|n| n.1), Some(false));
-        for ruim in ["..\\..\\x.png", "Tungsten-12.capture.log", "Tungsten-.png", "Tungsten-1a.png", "outro-1.png", "Tungsten-1.png/..", "Tungsten-1.exe"] {
+    fn so_as_nossas_capturas_saem_da_pasta() {
+        assert_eq!(nome_de_captura("Matrix-1794619066389362800.png"), Some(("Matrix-1794619066389362800.png", true)));
+        assert_eq!(nome_de_captura("Matrix-17.mkv").map(|n| n.1), Some(false));
+        assert_eq!(nome_de_captura("Tungsten-17.mkv").map(|n| n.1), Some(false), "as feitas com o nome antigo continuam na lista");
+        for ruim in ["..\\..\\x.png", "Matrix-12.capture.log", "Matrix-.png", "Matrix-1a.png", "outro-1.png", "Matrix-1.png/..", "Matrix-1.exe"] {
             assert_eq!(nome_de_captura(ruim), None, "{ruim}");
         }
     }

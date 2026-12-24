@@ -1,4 +1,4 @@
-# Tungsten
+# Matrix
 
 ## O que é
 Uma dashboard de console para Windows: a pessoa liga a TV, pega o controle e tudo (jogos da Steam, Xbox e locais, clássicos, downloads, conquistas, Discord, WhatsApp, energia, áudio) é alcançável sem mouse nem teclado. App nativo em Rust, Win32 e DirectX 12.
@@ -21,7 +21,8 @@ Quem joga no PC ligado à TV, sentado a uns três metros da tela, com a luz baix
 Continuar o último jogo. Achar um jogo na biblioteca. Baixar e acompanhar. Ajustar som, energia e ventoinhas sem sair do jogo. Trocar de janela segurando o botão Xbox.
 
 ## Compromissos da marca
-Nome: Tungsten. Símbolo: um W de metal com brasa laranja.
+Nome: Matrix. Símbolo: um M de treze células acesas numa grade de cinco por cinco, verde sobre preto.
+O nome interno (pasta de dados, executáveis, repositório) continua Vitrine.
 
 ## Limites
 - Um desenho por quadro (uma chamada só no DirectX 12), sem desfoque de tela inteira e sem animação parada.
@@ -29,4 +30,4 @@ Nome: Tungsten. Símbolo: um W de metal com brasa laranja.
 - O foco nunca depende só de cor: muda o preenchimento, o contorno ou o tamanho.
 
 ## Antirreferências
-Vidro e neon decorativos, arco-íris de cores por categoria, rótulo em caixa alta sobre cada título, tudo em forma de pílula.
+Vidro e neon decorativos, chuva de código, símbolos ou letras de filme, arco-íris de cores por categoria, rótulo em caixa alta sobre cada título, tudo em forma de pílula.

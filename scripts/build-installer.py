@@ -157,6 +157,8 @@ def main():
     add(ROOT/'assets/console/icones/PHOSPHOR-LICENSE.txt', 'licenses/icons/PHOSPHOR-LICENSE.txt')
     # A letra vai embutida no vitrine.exe; a OFL pede a licença junto.
     add(ROOT/'assets/console/fontes/OFL.txt', 'licenses/fonts/TungstenSans-OFL.txt')
+    # A letra dos títulos do tema Matrix (Chakra Petch), também embutida e também OFL.
+    add(ROOT/'assets/console/fontes/CHAKRAPETCH-OFL.txt', 'licenses/fonts/ChakraPetch-OFL.txt')
     # O tema PS5ish (MIT) e a Lato (OFL): imagens e letra vão embutidas no vitrine.exe.
     add(ROOT/'assets/temas/ps5ish/LICENSE', 'licenses/ps5ish/LICENSE')
     add(ROOT/'assets/temas/ps5ish/imagens/ORIGEM.md', 'licenses/ps5ish/ORIGEM.md')

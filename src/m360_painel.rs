@@ -519,8 +519,8 @@ fn pergunta(p: &mut Pano, sel: usize, w: f32, h: f32) {
 const ENERGIA: [(PowerAction, &str); 4] = [
     (PowerAction::Shutdown, "Desliga o PC. Salve o que estiver aberto antes."),
     (PowerAction::Restart, "Reinicia o PC. Salve o que estiver aberto antes."),
-    (PowerAction::Exit, "Fecha o Tungsten. O jogo aberto continua rodando."),
-    (PowerAction::Hide, "Esconde o Tungsten. O botão do meio do controle o traz de volta."),
+    (PowerAction::Exit, "Fecha o Matrix. O jogo aberto continua rodando."),
+    (PowerAction::Hide, "Esconde o Matrix. O botão do meio do controle o traz de volta."),
 ];
 
 fn energia(p: &mut Pano, sel: usize, n: usize, w: f32, h: f32) {
@@ -562,7 +562,7 @@ fn ventoinhas(p: &mut Pano, sel: usize, n: usize, w: f32, h: f32) {
     l.cabeca(p, nome, CINZA);
     l.dado(p, o_que, &crate::fans::label(valor));
     l.barra(p, valor.min(100) as f32 / 100.0, VERDE_TEXTO);
-    let nota = if v.note.is_empty() { "Os lados mudam de 5 em 5%. Ao fechar o Tungsten, tudo volta ao automático." } else { v.note.as_str() };
+    let nota = if v.note.is_empty() { "Os lados mudam de 5 em 5%. Ao fechar o Matrix, tudo volta ao automático." } else { v.note.as_str() };
     let topo = no_pe(p, nota, 3, if v.note.is_empty() { CINZA } else { VERDE_TEXTO });
     // Cada canal do chip, com a rotação e o quanto ele gira agora.
     l.y += 10.0;

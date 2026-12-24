@@ -434,7 +434,7 @@ const PARADO_FECHA: Duration = Duration::from_secs(600);
 fn laco(entrada: mpsc::Receiver<Comando>, retrato: Arc<Mutex<(u64, Retrato)>>, avisa: mpsc::Sender<Aviso>) {
     let Some(cli) = crate::xbox_loja::ferramenta() else {
         let mut r = retrato.lock().unwrap_or_else(|e| e.into_inner());
-        r.1.aviso = "falta o media\\xodus-cli.exe; reinstale o Tungsten".into();
+        r.1.aviso = "falta o media\\xodus-cli.exe; reinstale o Matrix".into();
         r.0 += 1;
         return;
     };
@@ -757,7 +757,7 @@ fn ler_conversa(comum: &Comum, canal: &mut Canal, cache: &mut HashMap<String, Ve
     let mensagens: Option<Vec<Mensagem>> = resposta.as_ref().ok().map(|v| {
         v["items"].as_array().into_iter().flatten().filter(|m| !m["hidden"].as_bool().unwrap_or(false)).map(|m| Mensagem {
             texto: Some(m["text"].as_str().unwrap_or("").trim()).filter(|t| !t.is_empty())
-                .unwrap_or("(conteúdo que o Tungsten ainda não mostra)").to_string(),
+                .unwrap_or("(conteúdo que o Matrix ainda não mostra)").to_string(),
             minha: m["mine"].as_bool().unwrap_or(false),
             hora: m["timestamp"].as_str().map(hora_local).unwrap_or_default(),
             autor: String::new(),
@@ -927,7 +927,7 @@ pub fn convida(aba: usize) -> Convida {
         ABA_WHATSAPP => Convida {
             nome: "WhatsApp",
             frase: "Suas conversas e grupos, ao lado dos amigos do Xbox. Este PC entra como um aparelho conectado, lendo um QR code com o WhatsApp do celular.",
-            nota: "O Tungsten é um cliente não oficial: usar um pode ir contra os termos do WhatsApp e levar à suspensão da conta.",
+            nota: "O Matrix é um cliente não oficial: usar um pode ir contra os termos do WhatsApp e levar à suspensão da conta.",
             botao: "Mostrar o QR code",
             passos: ["1. Abra o WhatsApp no celular.", "2. Toque em Mais opções (ou Configurações) e em Dispositivos conectados.", "3. Toque em Conectar dispositivo e aponte para o código ao lado."],
             espera: "Toque em Entrar no celular para terminar.",
@@ -935,7 +935,7 @@ pub fn convida(aba: usize) -> Convida {
         ABA_STEAM => Convida {
             nome: "Steam",
             frase: "Seus amigos da Steam junto dos do Xbox: quem está online, as conversas e os convites para jogar. Você entra lendo um QR code com o app da Steam.",
-            nota: "Sua senha não passa pelo Tungsten. Quem está invisível na Steam continua invisível.",
+            nota: "Sua senha não passa pelo Matrix. Quem está invisível na Steam continua invisível.",
             botao: "Mostrar o QR code",
             passos: ["1. Abra o app da Steam no celular.", "2. Toque no escudo do Steam Guard, embaixo, e em \"Ler código QR\".", "3. Aponte para o código ao lado e aprove a entrada."],
             espera: "Aprove a entrada no app da Steam para terminar.",
@@ -943,7 +943,7 @@ pub fn convida(aba: usize) -> Convida {
         ABA_UBISOFT => Convida {
             nome: "Ubisoft",
             frase: "Seus amigos da Ubisoft junto dos do Xbox: quem está online, as conversas e os convites. Você entra na página da própria Ubisoft, numa janela.",
-            nota: "Sua senha não passa pelo Tungsten, e ninguém vê você online por causa dele. Não é um programa oficial da Ubisoft.",
+            nota: "Sua senha não passa pelo Matrix, e ninguém vê você online por causa dele. Não é um programa oficial da Ubisoft.",
             botao: "Abrir a página da Ubisoft",
             passos: ["", "", ""],
             espera: "Entre com a sua conta na janela da Ubisoft, com \"Continuar conectado\" marcado.",
@@ -951,7 +951,7 @@ pub fn convida(aba: usize) -> Convida {
         _ => Convida {
             nome: "Discord",
             frase: "Suas conversas, grupos e servidores, ao lado dos amigos do Xbox. Você entra lendo um QR code com o app do celular.",
-            nota: "Sua senha não passa pelo Tungsten.",
+            nota: "Sua senha não passa pelo Matrix.",
             botao: "Mostrar o QR code",
             passos: ["1. Abra o Discord no celular.", "2. Toque na sua foto e em \"Escanear código QR\".", "3. Aponte para o código ao lado e toque em Entrar."],
             espera: "Toque em Entrar no celular para terminar.",

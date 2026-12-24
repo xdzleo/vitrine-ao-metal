@@ -647,7 +647,7 @@ pub fn conquistas_funcionam(alvo: &str, nome: &str, steam_id: u32, xbox: bool) -
     let gse = ["configs.main.ini", "configs.user.ini", "configs.app.ini"].iter().any(|n| settings.join(n).is_file()) || is_goldberg(&dll);
     let lista = settings.join("achievements.json").metadata().is_ok_and(|m| m.len() > 2);
     if gse && !lista {
-        return Err("falta a lista do emulador; abra o jogo pelo Tungsten".into());
+        return Err("falta a lista do emulador; abra o jogo pelo Matrix".into());
     }
     Ok(())
 }

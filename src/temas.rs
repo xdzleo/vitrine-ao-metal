@@ -52,7 +52,7 @@ impl Tema {
 
     pub fn nome(self) -> &'static str {
         match self {
-            Tema::Tungsten => "Tungsten",
+            Tema::Tungsten => "Matrix",
             Tema::Ps5ish => "PS5ish",
             Tema::Xbox => "Xbox Series",
             Tema::Xbox360 => "Xbox 360 Metro",
@@ -62,7 +62,7 @@ impl Tema {
 
     pub fn frase(self) -> &'static str {
         match self {
-            Tema::Tungsten => "A dash original: grafite, a brasa no foco e a prateleira de capas.",
+            Tema::Tungsten => "O tema da casa: preto esverdeado, a luz verde no foco e a prateleira de capas.",
             Tema::Ps5ish => "A tela do PS5 de hoje: boas-vindas, centro de controle, troféus e ajustes. Artes do tema de davidkgriggs para o Playnite.",
             Tema::Xbox => "A dash do Xbox Series X|S: os jogos embaixo da arte, e o guia do botão Xbox.",
             Tema::Xbox360 => "Os blocos e as abas do Xbox 360 de 2012. Do DashX360, de zivvoz.",
@@ -112,12 +112,16 @@ pub fn usar(tema: Tema) {
     }
     ATUAL.with(|t| t.set(tema));
     NO_XBOX.store(tema == Tema::Xbox, std::sync::atomic::Ordering::Relaxed);
+    NO_MATRIX.store(tema == Tema::Tungsten, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// O tema Xbox está valendo, para as janelas próprias (o teclado e a barra por cima de outros
 /// programas), que se pintam pelo GDI.
 static NO_XBOX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn no_xbox() -> bool { NO_XBOX.load(std::sync::atomic::Ordering::Relaxed) }
+/// O mesmo para o Matrix.
+static NO_MATRIX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub fn no_matrix() -> bool { NO_MATRIX.load(std::sync::atomic::Ordering::Relaxed) }
 
 /// A cor da casa traduzida para o tema. Estado (verde, amarelo, vermelho) e marcas de fora
 /// passam como estão; só o grafite e a brasa mudam.

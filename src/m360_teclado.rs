@@ -82,7 +82,7 @@ pub fn codigo_do_login(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &U
         let largo = p.mede_dash(CODIGO, &ui.xbox_codigo) + 56.0;
         p.ret(X, Y + 118.0, largo, 84.0, 0.0, VERDE);
         p.dash(CODIGO, X + 28.0, Y + 177.0, &ui.xbox_codigo, BRANCO);
-        p.dash(MENOR, X, Y + 240.0, "Uma vez só: depois o Tungsten entra sozinho.", CINZA);
+        p.dash(MENOR, X, Y + 240.0, "Uma vez só: depois o Matrix entra sozinho.", CINZA);
     });
 }
 

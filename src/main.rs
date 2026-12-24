@@ -215,6 +215,15 @@ mod steam;
 mod steam_account;
 mod tela_abrindo;
 mod temas;
+mod matrix;
+mod matrix_inicio;
+mod matrix_intro;
+mod matrix_menu;
+mod matrix_som;
+
+/// O nome do app, como a pessoa o vê. O repositório, os executáveis, a pasta de dados e as
+/// chaves do Windows guardam o nome interno (Vitrine), e o tema da casa, o identificador antigo.
+pub const NOME: &str = "Matrix";
 mod text;
 mod theme;
 mod xbox;
@@ -867,7 +876,7 @@ thread_local! {
 /// Quanto tempo o foco fica parado numa capa da grade antes de o trailer entrar nela.
 const PREVIEW_DEPOIS: std::time::Duration = std::time::Duration::from_secs(3);
 
-const SHADER: &str = r#"
+const SHADER: &str = concat!(r#"
 cbuffer Frame : register(b0) { float2 viewport; float2 grid_clip_y; float2 grid_feather; float2 casa_origem; float2 casa_passo; float2 casa_tamanho; };
 
 Texture2D<float> atlas : register(t0);
@@ -1131,8 +1140,10 @@ float3 cartao_de_trofeu(float2 p, float tx, int taca) {
     return max(cor, 0.0) / 255.0;
 }
 
+"#, include_str!("matrix_luz.hlsl"), r#"
 float4 shade(VSOut i) {
     float mode = i.params.z;
+    if (abs(mode) < 0.5 && i.params.w > 6.5) { return mx_peca(i); }
     if (mode < -2.5) { return laminas(i); }
     // A abertura (modo -1). fill = (progresso do filamento, metal, reflexo, opacidade);
     // border = (vagas das três camadas, calor). O metal cobre o que está atrás; a luz soma.
@@ -1199,6 +1210,7 @@ float4 shade(VSOut i) {
     // O fundo: grafite liso, um nada mais claro no alto, com meio nível de ruído para a
     // passagem não virar faixa numa TV grande.
     if (mode > 13.5 && mode < 14.5) {
+        if (i.params.w > 4.5) { return mx_fundo(i); }
         // Tema PS5ish: o degradê do canto de cima à direita ao de baixo à esquerda...
         if (i.params.w > 0.5 && i.params.w < 1.5) {
             float q = saturate(((1.0 - i.t.x) + i.t.y) * 0.5 / 0.9);
@@ -1305,6 +1317,7 @@ float4 shade(VSOut i) {
     // Brilho: luz difusa elíptica, sem borda. O fundo ambiente e o halo do
     // foco são isto — o efeito de desfoque sem passo de desfoque.
     if (mode > 11.5 && mode < 12.5) {
+        if (i.params.w > 0.5) { return mx_halo(i); }
         float2 q = i.local / max(i.half_size, 1.0);
         float fall = saturate(1.0 - dot(q, q));
         float a = fall * fall * i.fill.a;
@@ -1454,7 +1467,7 @@ float4 ps(VSOut i) : SV_TARGET {
     }
     return color;
 }
-"#;
+"#);
 
 /// A repetição do teclado do Windows chega a trinta por segundo, três vezes a do
 /// direcional: segurar a seta jogava o foco para fora da tela antes de a câmera chegar.
@@ -2640,7 +2653,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 let fechar = args.next().as_deref() == Some("fechar");
                 unsafe {
                     let dashboard = FindWindowW(windows::core::w!("vitrine"), None).unwrap_or_default();
-                    if dashboard.0.is_null() { println!("o Tungsten não está aberto"); return Ok(()); }
+                    if dashboard.0.is_null() { println!("o Matrix não está aberto"); return Ok(()); }
                     match aviso::por_cima(dashboard, &[]) {
                         Some(a) => {
                             println!("aviso: {:?}", a);
@@ -2760,7 +2773,7 @@ unsafe fn run() -> windows::core::Result<()> {
      * precisa dele — janela, telas, configurações, caches. O D3D12 é livre
      * de thread: o dispositivo e a fila criados lá servem igual aqui. */
     // O som da abertura (alguns milissegundos de síntese) fica pronto em paralelo.
-    let mut abertura_som = std::thread::Builder::new().name("vitrine-abertura-som".into()).spawn(|| [sound::render_abertura(), sound::render_abertura_xbox()]).ok();
+    let mut abertura_som = std::thread::Builder::new().name("vitrine-abertura-som".into()).spawn(|| [matrix_som::intro(), sound::render_abertura_xbox()]).ok();
     let device_thread = std::thread::Builder::new()
         .name("vitrine-d3d".into())
         .spawn(move || -> windows::core::Result<(IDXGIFactory6, ID3D12Device)> {
@@ -2849,7 +2862,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let hwnd = CreateWindowExW(
         WINDOW_EX_STYLE::default(),
         class_name,
-        windows::core::w!("Tungsten"),
+        windows::core::w!("Matrix"),
         if background_test || escondida {WS_POPUP} else {WS_POPUP | WS_VISIBLE},
         left,
         top,
@@ -4265,7 +4278,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     msg("Bora jogar hoje à noite?", false, "Ana", "21:02"),
                     msg("Bora! Que horas?", true, "props", "21:03"),
                     msg("Umas 22h, eu monto a party no Xbox", false, "Bruno", "21:04"),
-                    msg("Fechou. Vou deixar o jogo baixando pelo Tungsten.", true, "props", "21:05"),
+                    msg("Fechou. Vou deixar o jogo baixando pelo Matrix.", true, "props", "21:05"),
                     msg("Chego às 22h15, tô terminando de jantar", false, "Carla", "21:07"),
                 ],
                 ..Default::default()
@@ -4315,7 +4328,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     msg("Hoje tem partida?", false, "Ana", "20:41"),
                     msg("Tem sim, 22h no Xbox", true, "", "20:43"),
                     msg("[Foto] Olha o setup novo", false, "Bruno", "20:50"),
-                    msg("Ficou top! Vou deixar o jogo baixando pelo Tungsten.", true, "", "20:52"),
+                    msg("Ficou top! Vou deixar o jogo baixando pelo Matrix.", true, "", "20:52"),
                     msg("Bora!", false, "Carla", "20:53"),
                 ],
                 ..Default::default()
@@ -4402,8 +4415,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 w.mensagens = vec![
                     m("Oi! Vai jogar hoje?", false, "20:30", 0, "a1"),
                     m("Vou sim, lá pelas 22h", true, "20:31", 3, "a2"),
-                    m("Instalei o jogo novo pelo Tungsten", true, "20:32", 3, "a3"),
-                    Mensagem { texto: "Qual? O de corrida?".into(), hora: "20:40".into(), id: "a4".into(), cita_autor: "Você".into(), cita_texto: "Instalei o jogo novo pelo Tungsten".into(), ..Default::default() },
+                    m("Instalei o jogo novo pelo Matrix", true, "20:32", 3, "a3"),
+                    Mensagem { texto: "Qual? O de corrida?".into(), hora: "20:40".into(), id: "a4".into(), cita_autor: "Você".into(), cita_texto: "Instalei o jogo novo pelo Matrix".into(), ..Default::default() },
                     m("Esse mesmo, chama o pessoal", true, "20:41", 2, "a5"),
                     m("Fechou, até mais tarde", true, "20:42", 1, "a6"),
                 ];
@@ -6205,7 +6218,7 @@ unsafe fn run() -> windows::core::Result<()> {
             // Um ícone de verdade quando a ficha aberta tem conquistas; senão, o troféu.
             let icone = ui.achievements.iter().find(|a| !a.icon_url.is_empty() && !a.icon_url.starts_with("exemplo:")).map(|a| a.icon_url.clone()).unwrap_or_default();
             earned_events.push(achievement_watch::Earned { key: format!("teste-{testes_feitos}"), title: "Primeira vitória".into(),
-                description: "Assim o Tungsten avisa uma conquista nova.".into(), icon_url: icone, xbox_title: None,
+                description: "Assim o Matrix avisa uma conquista nova.".into(), icon_url: icone, xbox_title: None,
                 xbox_account: String::new(), xbox_confirmed: true, gamerscore: 25 });
         }
         // A sequência gravada usa as figuras, que sobem com a camada; ela mesma não aparece.
@@ -7972,7 +7985,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 Action::ListaDeApps=>{ui.pc.carregando=ui.pc.apps.is_empty();painel_pc_srv.apps();}
                 Action::Encerrar(i)=>{
                     if let Some(p)=ui.pc.resumo.programas.get(i){
-                        if p.protegido{ui.pc.mensagem=format!("{} é do Windows ou do Tungsten e não pode ser encerrado",p.nome);}
+                        if p.protegido{ui.pc.mensagem=format!("{} é do Windows ou do Matrix e não pode ser encerrado",p.nome);}
                         else{ui.pc.mensagem=format!("Encerrando {}…",p.nome);painel_pc_srv.encerrar(p);}
                     }
                 }
@@ -8663,7 +8676,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         }
                         Some(i) if lib.instalado(i) => serde_json::json!({ "erro": format!("{} já está instalado", lib.title(i)) }),
                         Some(i) if lib.baixando[i] <= 100 => serde_json::json!({ "erro": format!("{} já está baixando", lib.title(i)) }),
-                        Some(i) => serde_json::json!({ "erro": format!("{} não tem por onde baixar pelo Tungsten", lib.title(i)) }),
+                        Some(i) => serde_json::json!({ "erro": format!("{} não tem por onde baixar pelo Matrix", lib.title(i)) }),
                     }
                 }
                 celular::Pedido::Download { id, cancelar } => {
@@ -9497,7 +9510,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         let helper=update_store::helper();
                         match std::process::Command::new(helper).arg("--recovery").creation_flags(0x08000000).spawn() {
                             Ok(_) => if supervisor.is_none(){running=false;},
-                            Err(_) => ui.catalogue_status="Não foi possível abrir a recuperação. Repare a instalação do Tungsten.".into(),
+                            Err(_) => ui.catalogue_status="Não foi possível abrir a recuperação. Repare a instalação do Matrix.".into(),
                         }
                     }
                     (layout::SettingsSection::Xbox, 2) => {
@@ -12271,8 +12284,15 @@ fn build_atlas_tela(width: f32, height: f32) -> windows::core::Result<(text::Atl
         keys.push(FontKey { px: (px as f32 * 0.90).round() as u32, weight: Weight::Normal, family: Some(family) });
     }
 
+    // Os títulos do tema Matrix, na letra de cantos cortados dele.
+    let matrix = keys.len();
+    for i in layout::TITULOS {
+        let family = if matches!(i, 13 | 19) { text::TITULO_FORTE } else { text::TITULO };
+        keys.push(FontKey { px: keys[i].px, weight: Weight::Normal, family: Some(family) });
+    }
+
     let fonts = Fonts {
-        ps5, ps5_escala, xbox, ps5_casa,
+        ps5, ps5_escala, xbox, ps5_casa, matrix,
         settings_title: 17, system_icons: 18,
         notification:15, notification_bold:16,
         spacing_scale: theme::metrics::spacing_scale(width),

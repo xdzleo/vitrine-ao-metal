@@ -43,18 +43,21 @@ Os 2.916.352 bytes acima não incluem alinhamento da GPU nem buffers de upload.
 ## Marca e ícone do aplicativo
 
 `brand.png` e `app.ico` são desenhados por código, sem imagem de terceiros:
-`fonte-icone/icone_tungsten.py`. É um W grosso em brasa (do quase branco no
-alto ao vermelho no pé) sobre uma placa quase preta, chapado: sem metal, sem
-relevo, sem fio fino. Os tamanhos 16, 24 e 32 do `.ico` são desenhados à parte,
-com o W maior e mais grosso, para ler na barra de tarefas. A geometria do W
-mora em `fonte-icone/marca.py` e é a mesma da abertura
-(`fonte-icone/abertura_camadas.py`, que imprime o `CAMINHO` de `abertura.rs`).
+`fonte-icone/icone_matrix.py`. É um M aceso numa grade de cinco por cinco células: treze
+acesas (do quase branco no alto ao verde fundo no pé) e doze apagadas, sobre uma placa
+preta esverdeada. Nos tamanhos 16, 24 e 32 do `.ico` as hastes são cheias e as células
+apagadas saem, para ler na barra de tarefas. A grade mora em `fonte-icone/marca.py`; é a
+mesma de `src/matrix.rs`, que a desenha dentro do app, e da intro (`src/matrix_intro.rs`).
+As três camadas `boot-*.png` são a marca gravada na esfera da abertura do tema Xbox.
 
 ```
-python assets/console/fonte-icone/icone_tungsten.py <pasta>      (copiar brand.png e app.ico)
+python assets/console/fonte-icone/icone_matrix.py <pasta>        (copiar brand.png e app.ico)
 python assets/console/fonte-icone/abertura_camadas.py <pasta>    (copiar boot-*.png)
 vitrine.exe --prepare-console-art assets/console
 ```
+
+Os títulos do tema Matrix usam a Chakra Petch (OFL 1.1, `fontes/CHAKRAPETCH-OFL.txt`),
+reduzida e renomeada por `fontes/montar_titulo.py`.
 
 ## Pictogramas da interface
 

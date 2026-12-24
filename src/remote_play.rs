@@ -57,7 +57,7 @@ struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            name: format!("Tungsten · {}", std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into())),
+            name: format!("Matrix · {}", std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into())),
             device_id: String::new(), bitrate: 20, fps: 60, hevc: false,
             audio: true, keyboard: true, mouse: true, gamepad: true,
             output: None, port: 9000, guests: 4,
@@ -71,7 +71,9 @@ impl Config {
         self.port = self.port.clamp(1024, 65531);
         self.guests = self.guests.clamp(1, 4);
         self.name = self.name.chars().filter(|c| !c.is_control()).take(64).collect();
-        if self.name.trim().is_empty() { self.name = "Tungsten".into(); }
+        // O nome que o app dava antes de se chamar Matrix; o que a pessoa escreveu fica.
+        if let Some(pc) = self.name.strip_prefix("Tungsten · ") { self.name = format!("Matrix · {pc}"); }
+        if self.name.trim().is_empty() { self.name = "Matrix".into(); }
         if self.device_id.len() != 32 || !self.device_id.bytes().all(|c| c.is_ascii_hexdigit()) {
             use rand::RngCore;
             let mut bytes = [0u8; 16]; rand::thread_rng().fill_bytes(&mut bytes);
@@ -315,12 +317,12 @@ impl Manager {
                 if active { Action::Stop } else { Action::Start }, signed && !conta && !self.stopping && self.client.is_none()),
             row("connect-copied", "Conectar ao ID copiado", "Copie o ID que o seu amigo mandou e escolha esta opção.", Action::PasteId, signed && !conta && self.client.is_none() && !active),
             row("computers", "Computadores da conta", "Atualiza a lista de PCs disponíveis no Parsec.", Action::Computers, signed && livre && self.client.is_none()),
-            row("connect", "Conectar pelo ID do computador", "Digite o peer ID do outro PC. A sessão abre em uma janela nativa do Tungsten.", Action::ConnectId, signed && !conta && self.client.is_none() && !active),
+            row("connect", "Conectar pelo ID do computador", "Digite o peer ID do outro PC. A sessão abre em uma janela nativa do Matrix.", Action::ConnectId, signed && !conta && self.client.is_none() && !active),
         ];
         if let Some(peer) = self.account.as_ref().and_then(|a| a.peer.clone()) {
             rows.insert(2, row("my-id", format!("ID deste PC: {peer}"), "Copia o ID. Mande para quem vai se conectar; você aprova cada pedido aqui.", Action::CopyId(peer), true));
         }
-        if self.client.is_some() { rows.insert(0, row("disconnect", "Desconectar do outro PC", "Fecha somente a sessão remota aberta pelo Tungsten.", Action::Disconnect, true)); }
+        if self.client.is_some() { rows.insert(0, row("disconnect", "Desconectar do outro PC", "Fecha somente a sessão remota aberta pelo Matrix.", Action::Disconnect, true)); }
         for pending in self.pending.iter().take(4) {
             rows.insert(0, row(format!("reject:{}", pending.id), format!("Recusar {}", pending.name), "A pessoa não terá acesso a este PC.", Action::Reject(pending.id.clone()), true));
             rows.insert(0, row(format!("approve:{}", pending.id), format!("Permitir {}", pending.name), "Compartilha tela, som e as entradas habilitadas abaixo durante esta sessão.", Action::Approve(pending.id.clone()), true));

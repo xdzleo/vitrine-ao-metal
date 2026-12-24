@@ -51,7 +51,7 @@ fn binary() -> Result<PathBuf, String> {
     if path.is_file() {
         Ok(path)
     } else {
-        Err("O componente de captura não está instalado. Repare o Tungsten pelo Setup.".into())
+        Err("O componente de captura não está instalado. Repare o Matrix pelo Setup.".into())
     }
 }
 /// A pasta das capturas de imagem, exista ou não.
@@ -83,7 +83,7 @@ fn path(kind: Kind) -> Result<PathBuf, String> {
         .unwrap_or_default()
         .as_nanos();
     Ok(root.join(format!(
-        "Tungsten-{time}.{}",
+        "Matrix-{time}.{}",
         if matches!(kind, Kind::Screenshot) {
             "png"
         } else {
@@ -611,13 +611,13 @@ mod tests {
     fn o_log_vazio_da_captura_nao_fica_na_pasta() {
         let dir = std::env::temp_dir().join(format!("vitrine-captura-log-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (foto, video) = (dir.join("Tungsten-1.png"), dir.join("Tungsten-2.mkv"));
-        std::fs::write(dir.join("Tungsten-1.capture.log"), b"").unwrap();
-        std::fs::write(dir.join("Tungsten-2.capture.log"), b"[gfxcapture] erro").unwrap();
+        let (foto, video) = (dir.join("Matrix-1.png"), dir.join("Matrix-2.mkv"));
+        std::fs::write(dir.join("Matrix-1.capture.log"), b"").unwrap();
+        std::fs::write(dir.join("Matrix-2.capture.log"), b"[gfxcapture] erro").unwrap();
         sem_log_vazio(&foto);
         sem_log_vazio(&video);
-        assert!(!dir.join("Tungsten-1.capture.log").exists());
-        assert!(dir.join("Tungsten-2.capture.log").exists());
+        assert!(!dir.join("Matrix-1.capture.log").exists());
+        assert!(dir.join("Matrix-2.capture.log").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

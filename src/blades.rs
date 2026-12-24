@@ -402,15 +402,15 @@ fn menu(ui: &UiState, b: usize) -> Vec<Linha> {
             Linha { ico: None, glifo: icon::VOLUME, ..linha_de(Ico::Imagens, "Som do PC", "Volume, sons e movimento da dash.", Faz::Dela(A::Secao(S::Som))) },
         ],
         _ => vec![
-            linha_de(Ico::Console, "Configurações do console", "Desempenho, inicialização e atualização do Tungsten.", Faz::Dela(A::Secao(S::Sistema))),
+            linha_de(Ico::Console, "Configurações do console", "Desempenho, inicialização e atualização do Matrix.", Faz::Dela(A::Secao(S::Sistema))),
             linha_de(Ico::Inicial, "Tela", "Em qual tela o console aparece e onde os jogos abrem.", Faz::Dela(A::Secao(S::Tela))),
             linha_de(Ico::Familia, "Segurança", "As proteções do Windows que os jogos pedem.", Faz::Dela(A::Secao(S::Seguranca))),
             linha_de(Ico::Memoria, "Downloads e discos", "Onde os jogos ficam e quanto da rede eles usam.", Faz::Dela(A::Secao(S::Downloads))),
             linha_de(Ico::Rede, "Celular", "A biblioteca no celular, pela rede de casa.", Faz::Dela(A::Secao(S::Celular))),
             linha_de(Ico::Camera, "Controle", "Os botões, a vibração e o mouse pelo controle.", Faz::Dela(A::Secao(S::Controle))),
             Linha { ico: None, glifo: icon::MONITOR, ..linha_de(Ico::Console, "Gerenciador de tarefas", "O que está aberto e quanto cada coisa usa.", Faz::Tarefas) },
-            Linha { ico: None, glifo: '\u{e790}', ..linha_de(Ico::Console, "Temas e aparência", "Troque a dash do Tungsten.", Faz::Dela(A::Secao(S::Temas))) },
-            Linha { ico: None, glifo: icon::POWER, ..linha_de(Ico::Console, "Desligar", "Desligar, reiniciar, suspender ou sair do Tungsten.", Faz::Dela(A::Desligar)) },
+            Linha { ico: None, glifo: '\u{e790}', ..linha_de(Ico::Console, "Temas e aparência", "Troque a dash do Matrix.", Faz::Dela(A::Secao(S::Temas))) },
+            Linha { ico: None, glifo: icon::POWER, ..linha_de(Ico::Console, "Desligar", "Desligar, reiniciar, suspender ou sair do Matrix.", Faz::Dela(A::Desligar)) },
         ],
     }
 }
@@ -1523,7 +1523,7 @@ fn explica(item: Item) -> &'static str {
         Item::Volume | Item::Mudo => "O som do PC.",
         Item::EasyFps => "Mais quadros por segundo, com um botão.",
         Item::Ventoinhas => "Deixe o PC mais frio ou mais quieto.",
-        Item::Ajustes => "Todas as configurações do Tungsten.",
+        Item::Ajustes => "Todas as configurações do Matrix.",
         Item::Temas => "Troque a dash.",
         Item::Energia => "Desligar, reiniciar, suspender ou sair.",
         Item::Apps => "Os programas deste PC.",
@@ -1668,7 +1668,7 @@ fn painel(p: &mut Pano) {
     p.ret(0.0, 573.0, reto, 2.0, 0.0, argb(0xffe3e7c7));
     if let Some(l) = imagens(ui).and_then(|m| m.um(DE_GUIA)) { p.folha(l.dentro(), reto, topo, BEIRA, pe - topo, 1.0); }
     p.na_direita((Normal, 21.0), larg - 87.0, 79.0, &ui.console_clock, G_CLARO);
-    let nome = ui.gamertag.clone().unwrap_or_else(|| "Tungsten".into());
+    let nome = ui.gamertag.clone().unwrap_or_else(|| "Matrix".into());
     let nome = p.corta((Normal, 23.0), &nome, 245.0);
     let meio = 249.0 + p.mede((Normal, 23.0), &nome) * 0.5;
     p.de_pe((Normal, 23.0), larg - 42.0, meio, &nome, argb(0xff1a1a12));

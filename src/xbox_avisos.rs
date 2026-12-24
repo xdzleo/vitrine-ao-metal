@@ -250,7 +250,7 @@ pub fn codigo_do_login(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &U
         let cw = t.mede(D80, &ui.xbox_codigo);
         t.ret(MX, y + 246.0, cw + 96.0, 140.0, 4.0, argb(0xff1a1a1a));
         t.menor(D80, 1.0, MX + 48.0, y + 317.0, &ui.xbox_codigo, cw + 10.0, BRANCO);
-        t.fala(R26, MX, y + alto - 104.0, "Uma vez só: depois o Tungsten entra sozinho.", CINZA);
+        t.fala(R26, MX, y + alto - 104.0, "Uma vez só: depois o Matrix entra sozinho.", CINZA);
     });
 }
 
@@ -366,7 +366,7 @@ pub fn por_cima(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState,
             let servico = if c.discord { "Discord" } else { "WhatsApp" };
             let tipo = if c.grupo { format!("Chamada de voz em grupo no {servico}") } else { format!("Chamada de voz no {servico}") };
             let sub = if c.grupo && !c.participantes.is_empty() { format!("{} chamou o grupo.", c.participantes[0]) }
-                else if c.video { "É uma chamada de vídeo: o Tungsten atende só com voz.".to_string() } else { String::new() };
+                else if c.video { "É uma chamada de vídeo: o Matrix atende só com voz.".to_string() } else { String::new() };
             pergunta(t, w, h, &format!("{} está chamando", c.com), &[tipo, sub]);
         }
     });

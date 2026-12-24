@@ -213,7 +213,7 @@ pub fn top_bar(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts,
         });
     }
     let brand = atlas.font(fonts.brand);
-    list.text(brand, f.x + 66.0 * s, y + (h - brand.line_height) * 0.5, "Tungsten", glass::TEXT);
+    list.text(brand, f.x + 66.0 * s, y + (h - brand.line_height) * 0.5, "Matrix", glass::TEXT);
 
     /* DA DIREITA PARA A ESQUERDA: a hora, e os botões redondos só com o ícone. Sem a
      * conta: o nome e o gamerscore ocupavam o alto inteiro e a conta já está na Home. */
@@ -396,6 +396,11 @@ pub fn draw_library(
         "[A] Abrir   [Y] Buscar   [LB] [RB] Abas   [LT] [RT] Página   [MENU] Ajustes"
     };
     footer(list, atlas, fonts, ui, f, height, light, legendas);
+    if list.no_matrix() && ui.focus == Focus::Grid {
+        if let Some(&game) = visible.get(ui.selected) {
+            crate::matrix::legenda_da_capa(list, atlas, fonts, library, game as usize, f.x, g.y + g.height - 8.0 * s, f.w - GUTTER * s, m.card_focus.ease(0.0, motion::CARD_FOCUS), s);
+        }
+    }
 }
 
 /// A lista de consoles da aba Clássicos (ou a das ordens, no Catálogo), por cima da grade: o console e quantos jogos
@@ -480,7 +485,7 @@ pub fn login_xbox(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiStat
     list.chapa(x + w * 0.5 - (code.measure(&ui.xbox_codigo) * 0.5 + 34.0 * s), cy - 10.0 * s,
         code.measure(&ui.xbox_codigo) + 68.0 * s, code.line_height + 20.0 * s, glass::INK, glass::INK_CLEAR, 0.0, 18.0 * s);
     centro(list, code, cy, &ui.xbox_codigo, glass::BRASA);
-    centro(list, atlas.font(fonts.micro), y + h - 34.0 * s, "Uma vez só: depois o Tungsten entra sozinho.", glass::FAINT);
+    centro(list, atlas.font(fonts.micro), y + h - 34.0 * s, "Uma vez só: depois o Matrix entra sozinho.", glass::FAINT);
 }
 
 /// As abas: só os nomes, à esquerda. A aberta tem o filamento embaixo, que corre de uma

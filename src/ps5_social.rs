@@ -687,7 +687,7 @@ fn entrar(t: &mut Tela) {
             bloco(t, F30, c.espera, 44.0, 1400.0, alpha(TEXTO, 0.85), &mut y);
         }
         Conexao::Desconectado => {
-            bloco(t, F38, &format!("{} no Tungsten", c.nome), 74.0, 1400.0, TEXTO, &mut y);
+            bloco(t, F38, &format!("{} no Matrix", c.nome), 74.0, 1400.0, TEXTO, &mut y);
             bloco(t, F30, c.frase, 44.0, 1300.0, alpha(TEXTO, 0.85), &mut y);
             y += 16.0;
             bloco(t, F24, c.nota, 36.0, 1300.0, alpha(TEXTO, 0.60), &mut y);

@@ -1316,7 +1316,7 @@ fn jogos(p: &mut Pano) {
     let de = p.marca();
     if n == 0 {
         recado(p, Y + 26.0, match aba {
-            ABA_RECENTES => "Nenhuma conquista ainda. As que o Tungsten desbloquear aparecem aqui, a mais nova primeiro.",
+            ABA_RECENTES => "Nenhuma conquista ainda. As que o Matrix desbloquear aparecem aqui, a mais nova primeiro.",
             _ if !estado.is_empty() => &estado,
             _ if ui.gamertag.is_none() => "Entre com a sua conta do Xbox para ver as conquistas.",
             _ => "Nenhum jogo com conquistas ainda.",

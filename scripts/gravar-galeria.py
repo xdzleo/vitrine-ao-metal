@@ -48,7 +48,7 @@ def main():
     for nome in nomes:
         (pasta / nome).mkdir(exist_ok=True)
         subprocess.run([exe, "--estilo", nome, "--titulo", "Primeira vitória",
-                        "--descricao", "Assim o Tungsten avisa uma conquista nova.",
+                        "--descricao", "Assim o Matrix avisa uma conquista nova.",
                         "--pontos", "25", "--xbox", "1", "--fundo", pasta / "fundo.png",
                         "--frames", str(total), "--fps", str(FPS), "--start", "0",
                         "--scale", str(ESCALA), "--out", pasta / nome], check=True, stderr=subprocess.DEVNULL,

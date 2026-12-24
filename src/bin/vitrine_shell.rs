@@ -482,7 +482,7 @@ unsafe fn render(hwnd: HWND, target: HDC, size: Option<(i32, i32)>) {
     let old = SelectObject(dc, bitmap);
     let s = (r.right as f32 / 1280.).min(r.bottom as f32 / 720.);
     let p = |v: f32| (v * s) as i32;
-    fill(dc, r, color(8, 12, 21));
+    fill(dc, r, color(5, 9, 7));
     fill(
         dc,
         RECT {
@@ -491,13 +491,13 @@ unsafe fn render(hwnd: HWND, target: HDC, size: Option<(i32, i32)>) {
             right: p(5.),
             bottom: r.bottom,
         },
-        color(107, 230, 191),
+        color(44, 240, 133),
     );
     let instance = GetModuleHandleW(None).unwrap_or_default();
     draw_icon(dc, instance, 101, p(62.), p(47.), p(40.));
-    let white = color(237, 242, 251);
-    let muted = color(161, 175, 197);
-    let mint = color(124, 239, 203);
+    let white = color(240, 248, 243);
+    let muted = color(160, 184, 171);
+    let mint = color(125, 252, 182);
     let rect = |x: f32, y: f32, w: f32, h: f32| RECT {
         left: p(x),
         top: p(y),
@@ -510,7 +510,7 @@ unsafe fn render(hwnd: HWND, target: HDC, size: Option<(i32, i32)>) {
         p(24.),
         600,
         white,
-        "VITRINE  /  RECUPERAÇÃO",
+        "MATRIX  /  RECUPERAÇÃO",
         DT_SINGLELINE,
     );
     UI.with(|v|{let mut v=v.borrow_mut();v.paints+=1;
@@ -522,11 +522,11 @@ unsafe fn render(hwnd: HWND, target: HDC, size: Option<(i32, i32)>) {
         text(dc,rect(64.,535.,510.,68.),p(17.),400,mint,if v.diagnostics{&v.report}else{&v.reason},DT_WORDBREAK);
         let buttons:&[(&str,&str)]=if v.busy{&[("Aguarde um instante","Concluindo a troca de processo do painel")]}else if v.system_confirm.is_some(){&[("Cancelar","Manter o console como está"),("Confirmar ação","Executar a opção escolhida")]}
         else if v.system_menu{&[("Reiniciar console","Reiniciar o Windows com encerramento normal"),("Desligar console","Desligar com encerramento normal"),("Restaurar desktop","Restaurar interface anterior no próximo login"),("Voltar","Retornar à recuperação"),("Versão anterior","Restaurar a versão anterior do painel")]}
-        else if v.confirm_exit{&[("Encerrar Tungsten","O jogo aberto continuará em execução")]}else if v.diagnostics{&[("Salvar relatório","Guardar diagnóstico neste computador")]}else if v.console_mode{&[("Reiniciar painel","Tentar a abertura normal novamente"),("Modo de compatibilidade","Diagnosticar problemas com o driver gráfico"),("Diagnóstico","Ver e salvar informações desta falha"),("Sistema","Energia e restauração da interface")]}
-        else{&[("Reiniciar painel","Tentar a abertura normal novamente"),("Modo de compatibilidade","Diagnosticar problemas com o driver gráfico"),("Diagnóstico","Ver e salvar informações desta falha"),("Encerrar Tungsten","Sair do painel com confirmação"),("Sistema","Energia e restauração da interface")]};
+        else if v.confirm_exit{&[("Encerrar Matrix","O jogo aberto continuará em execução")]}else if v.diagnostics{&[("Salvar relatório","Guardar diagnóstico neste computador")]}else if v.console_mode{&[("Reiniciar painel","Tentar a abertura normal novamente"),("Modo de compatibilidade","Diagnosticar problemas com o driver gráfico"),("Diagnóstico","Ver e salvar informações desta falha"),("Sistema","Energia e restauração da interface")]}
+        else{&[("Reiniciar painel","Tentar a abertura normal novamente"),("Modo de compatibilidade","Diagnosticar problemas com o driver gráfico"),("Diagnóstico","Ver e salvar informações desta falha"),("Encerrar Matrix","Sair do painel com confirmação"),("Sistema","Energia e restauração da interface")]};
         for (i,(title,subtitle)) in buttons.iter().enumerate(){
             let b=button_rect(r,s,i);let selected=i==v.selected;
-            let brush=CreateSolidBrush(if selected{color(27,52,58)}else{color(18,26,40)});let pen=CreatePen(PS_SOLID,if selected{p(2.).max(1)}else{1},if selected{mint}else{color(41,52,69)});
+            let brush=CreateSolidBrush(if selected{color(14,58,36)}else{color(14,23,18)});let pen=CreatePen(PS_SOLID,if selected{p(2.).max(1)}else{1},if selected{mint}else{color(32,52,41)});
             let ob=SelectObject(dc,brush);let op=SelectObject(dc,pen);let _=RoundRect(dc,b.left,b.top,b.right,b.bottom,p(16.),p(16.));SelectObject(dc,op);SelectObject(dc,ob);let _=DeleteObject(pen);let _=DeleteObject(brush);
             let t=RECT{left:b.left+p(24.),top:b.top+p(12.),right:b.right-p(20.),bottom:b.bottom};
             text(dc,t,p(23.),600,white,title,DT_SINGLELINE);
@@ -537,7 +537,7 @@ unsafe fn render(hwnd: HWND, target: HDC, size: Option<(i32, i32)>) {
             draw_icon(dc,instance,id,p(x),r.bottom-p(62.),p(28.));
             text(dc,RECT{left:p(x+38.),top:r.bottom-p(60.),right:p(x+160.),bottom:r.bottom-p(22.)},p(17.),400,muted,label,DT_SINGLELINE);
         }
-        text(dc,RECT{left:r.right-p(365.),top:r.bottom-p(57.),right:r.right-p(64.),bottom:r.bottom-p(22.)},p(14.),400,muted,concat!("VITRINE ",env!("CARGO_PKG_VERSION"),"  ·  RECOVERY"),DT_RIGHT|DT_SINGLELINE);
+        text(dc,RECT{left:r.right-p(365.),top:r.bottom-p(57.),right:r.right-p(64.),bottom:r.bottom-p(22.)},p(14.),400,muted,concat!("MATRIX ",env!("CARGO_PKG_VERSION"),"  ·  RECUPERAÇÃO"),DT_RIGHT|DT_SINGLELINE);
     });
     let _ = BitBlt(target, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old);
@@ -827,7 +827,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let hwnd = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         CLASS,
-        w!("Tungsten Recovery"),
+        w!("Matrix Recovery"),
         WS_POPUP,
         0,
         0,
@@ -1140,7 +1140,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     Err(e) => {
                         if chosen.trial&&update_store::failed(&update_store::root()).unwrap_or(false){restart=Some((Instant::now(),false));record(&data,"update-spawn-rollback",0,e.raw_os_error());}
-                        show(hwnd,"ARQUIVO INDISPONÍVEL","Não foi possível iniciar o painel. Tente novamente ou repare a instalação do Tungsten.");
+                        show(hwnd,"ARQUIVO INDISPONÍVEL","Não foi possível iniciar o painel. Tente novamente ou repare a instalação do Matrix.");
                         record(&data, "spawn-error", 0, e.raw_os_error());
                     }
                 }

@@ -676,7 +676,7 @@ fn abrir(pacote: &Path, para: &Path, v: &Versao) -> Result<Vec<(String, PathBuf)
     let mut texto = Vec::new();
     z.by_name(INDICE).map_err(|_| ruim())?.take(16 * 1024 * 1024).read_to_end(&mut texto).map_err(|_| ruim())?;
     let id: Indice = serde_json::from_slice(&texto).map_err(|_| ruim())?;
-    if id.versao != 1 { return Err(fica("esse save foi guardado por um Tungsten mais novo: atualize este")); }
+    if id.versao != 1 { return Err(fica("esse save foi guardado por um Matrix mais novo: atualize este")); }
     if id.arquivos.is_empty() || id.arquivos.len() > MUITOS { return Err(ruim()); }
     if identidade(id.arquivos.iter().map(|i| (i.m.as_str(), i.sha256.as_str()))) != v.id { return Err(ruim()); }
     let mut out = Vec::new();

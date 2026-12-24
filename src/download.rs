@@ -928,7 +928,7 @@ fn publicar(mundo: &Mundo, worker: &Arc<Shared>, forcado: bool) {
     let status = if mundo.dona_da_fila {
         mundo.status.clone()
     } else {
-        "outro Tungsten está com a fila".to_string()
+        "outro Matrix está com a fila".to_string()
     };
     let debrid_ok = mundo.rd_checked && mundo
         .rd
@@ -1256,7 +1256,7 @@ fn linha_da_instalacao(i: &Instalacao) -> Linha {
         falta: String::new(),
         motivo,
         caminho: match modo {
-            1 => "assistente respondido pelo Tungsten".into(),
+            1 => "assistente respondido pelo Matrix".into(),
             2 => "instalador na tela".into(),
             _ => "instalação silenciosa".into(),
         },
@@ -1284,7 +1284,7 @@ async fn tratar(
                     if let Err(error) = pending.request.validate() {
                         serde_json::json!({"ok":false,"error":error})
                     } else if !mundo.dona_da_fila {
-                        serde_json::json!({"ok":false,"error":"Outro Tungsten está com a fila."})
+                        serde_json::json!({"ok":false,"error":"Outro Matrix está com a fila."})
                     } else {
                         let id = queue::identidade(uri).0;
                         let existing = mundo.fila.get(id).is_some();
@@ -1445,7 +1445,7 @@ async fn tratar(
 /// fila decidir (Real-Debrid se houver conta, senão torrent ou direto).
 fn enfileirar(mundo: &mut Mundo, titulo: &str, uri: &str, pelo_debrid: Option<bool>, agora: u64) {
     if !mundo.dona_da_fila {
-        mundo.status = "outro Tungsten está com a fila".into();
+        mundo.status = "outro Matrix está com a fila".into();
         return;
     }
     let tem_debrid = mundo
@@ -3384,7 +3384,7 @@ fn retomar_instalacoes(mundo: &mut Mundo) {
          * Tungsten nunca tivesse fechado. */
         if !sucesso && crate::instalador::em_uso(&setup) == Some(true) {
             if let Ok(mut v) = progresso.vendo.lock() {
-                *v = "o instalador continuou com o Tungsten fechado; esperando ele terminar".into();
+                *v = "o instalador continuou com o Matrix fechado; esperando ele terminar".into();
             }
             let n = registrar_instalacao(mundo, &valor("titulo"), &setup, tarefa, &valor("uri"), &destino, progresso.clone());
             let eu = mundo.eu.clone();
@@ -3396,7 +3396,7 @@ fn retomar_instalacoes(mundo: &mut Mundo) {
                     &log,
                     &destino,
                     codigo,
-                    "o instalador que continuou com o Tungsten fechado saiu sem terminar",
+                    "o instalador que continuou com o Matrix fechado saiu sem terminar",
                 );
                 if resultado.ok {
                     crate::instalador::depois_de_instalar(&mut resultado, &setup, &progresso);
@@ -3410,7 +3410,7 @@ fn retomar_instalacoes(mundo: &mut Mundo) {
             &log,
             &destino,
             None,
-            "a instalação não terminou enquanto o Tungsten estava fechado",
+            "a instalação não terminou enquanto o Matrix estava fechado",
         );
         instalacao_terminou(mundo, n, resultado);
     }

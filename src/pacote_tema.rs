@@ -270,7 +270,7 @@ fn instalar_em(tema: Tema, destino: &Path, arquivos: &[PathBuf]) -> Result<Strin
     let _ = std::fs::remove_file(destino.join("desligado"));
     match (intro, sons) {
         (false, 0) => Err("O Windows não conseguiu ler os arquivos.".into()),
-        (true, 0) => Ok("Intro pronta. Ela toca na próxima vez que o Tungsten abrir.".into()),
+        (true, 0) => Ok("Intro pronta. Ela toca na próxima vez que o Matrix abrir.".into()),
         (false, n) => Ok(format!("{n} sons prontos.")),
         (true, n) => Ok(format!("Intro e {n} sons prontos. A intro toca na próxima abertura.")),
     }

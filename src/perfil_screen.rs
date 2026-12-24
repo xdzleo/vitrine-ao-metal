@@ -447,7 +447,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let resumo = if recentes {
         let n = t.recentes.len() as u64;
         let jogos_n = t.recentes.iter().map(|r| r.jogo.as_str()).filter(|j| !j.is_empty()).collect::<HashSet<_>>().len() as u64;
-        format!("{}   ·   {} jogos   ·   desbloqueadas pelo Tungsten", milhar(n), milhar(jogos_n))
+        format!("{}   ·   {} jogos   ·   desbloqueadas pelo Matrix", milhar(n), milhar(jogos_n))
     } else {
         format!("{}   ·   {} jogos   ·   {} completos", milhar(obtidas), milhar(jogos.len() as u64), milhar(completos as u64))
     };
@@ -754,7 +754,7 @@ fn lista_recentes(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fon
     let lista = &t.recentes;
     if lista.is_empty() {
         list.text(big, x, y0 + 24.0 * s, "Nenhuma conquista ainda", glass::TEXT);
-        text(list, body, x, y0 + 24.0 * s + big.line_height + 10.0 * s, "As conquistas que você desbloquear jogando pelo Tungsten aparecem aqui, da mais nova para a mais antiga.", w, glass::SOFT);
+        text(list, body, x, y0 + 24.0 * s + big.line_height + 10.0 * s, "As conquistas que você desbloquear jogando pelo Matrix aparecem aqui, da mais nova para a mais antiga.", w, glass::SOFT);
         return;
     }
     let row_h = 104.0 * s;

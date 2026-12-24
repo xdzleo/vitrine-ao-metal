@@ -375,8 +375,8 @@ const ENERGIA: [(PowerAction, &str, char, &str); 5] = [
     (PowerAction::Repouso, "Entrar no modo de repouso", ic::ENERGIA, "Suspende o PC e gasta pouca energia. O jogo e os apps continuam de onde estavam."),
     (PowerAction::Shutdown, "Desligar o PC", ic::DESLIGAR, "Fecha todos os jogos e apps e desliga o PC. Escolha esta antes de tirar da tomada."),
     (PowerAction::Restart, "Reiniciar o PC", ic::REINICIO, "Fecha todos os jogos e apps e liga o PC de novo."),
-    (PowerAction::Exit, "Encerrar o Tungsten", ic::SAIR, "Fecha só o Tungsten. O jogo aberto continua aberto."),
-    (PowerAction::Hide, "Minimizar o Tungsten", ic::TELA, "O botão PS traz ele de volta."),
+    (PowerAction::Exit, "Encerrar o Matrix", ic::SAIR, "Fecha só o Matrix. O jogo aberto continua aberto."),
+    (PowerAction::Hide, "Minimizar o Matrix", ic::TELA, "O botão PS traz ele de volta."),
 ];
 
 fn ops_do_aberto(ui: &UiState) -> Vec<(Op, String)> {
@@ -1250,8 +1250,8 @@ fn confirmar(t: &mut Tela, acao: PowerAction, w: f32, h: f32) {
         PowerAction::CloseGame => (format!("Fechar {}?", if jogando(ui) { ui.running_name.as_str() } else { "o jogo" }), "O que não foi salvo vai ser perdido."),
         PowerAction::Shutdown => ("Desligar o PC?".into(), "Salve o seu progresso antes. Os aplicativos vão receber o pedido para fechar."),
         PowerAction::Restart => ("Reiniciar o PC?".into(), "Salve o seu progresso antes. Os aplicativos vão receber o pedido para fechar."),
-        PowerAction::Exit => ("Encerrar o Tungsten?".into(), "O jogo aberto continua aberto."),
-        PowerAction::Hide => ("Minimizar o Tungsten?".into(), "O botão PS traz ele de volta."),
+        PowerAction::Exit => ("Encerrar o Matrix?".into(), "O jogo aberto continua aberto."),
+        PowerAction::Hide => ("Minimizar o Matrix?".into(), "O botão PS traz ele de volta."),
         PowerAction::Repouso => ("Entrar no modo de repouso?".into(), "O jogo e os apps continuam de onde estavam."),
     };
     let mut y = rh * 0.40;

@@ -43,7 +43,7 @@ def app_window(pid):
     def visit(hwnd,_):
         owner=w.DWORD();user.GetWindowThreadProcessId(hwnd,c.byref(owner))
         text=c.create_unicode_buffer(128);user.GetWindowTextW(hwnd,text,128)
-        if owner.value==pid and text.value=='Tungsten':found.append(hwnd)
+        if owner.value==pid and text.value=='Matrix':found.append(hwnd)
         return True
     user.EnumWindows(visit,0)
     return next((h for h in found if user.IsWindowVisible(h)),None)

@@ -134,7 +134,7 @@ def vigiar():
         if gravando.is_set():
             v = []
             for h, pid, t in janelas():
-                if t in ('Tungsten', 'Jogo falso') and U.IsWindowVisible(W.HWND(h)):
+                if t in ('Matrix', 'Jogo falso') and U.IsWindowVisible(W.HWND(h)):
                     q = W.RECT(); U.GetWindowRect(W.HWND(h), C.byref(q))
                     v.append(f"{t[0]}{'T' if U.GetWindowLongW(W.HWND(h), -20) & 8 else ''}{'min' if U.IsIconic(W.HWND(h)) else ''} {q.left},{q.top},{q.right},{q.bottom}")
             if not ordem or ordem[-1][1] != v: ordem.append((time.perf_counter(), v))
@@ -153,7 +153,7 @@ def faixa(im):
     x = [i for i in range(480) if (lambda p: p[0] > p[1] * 1.8 and p[2] > p[1] * 1.8)(im.getpixel((i, 135)))]
     return sum(x) / len(x) if x else None
 try:
-    painel = esperar(lambda: next((w[0] for w in janelas() if w[1] == app.pid and w[2] == 'Tungsten'), None), 90, 'a dashboard')
+    painel = esperar(lambda: next((w[0] for w in janelas() if w[1] == app.pid and w[2] == 'Matrix'), None), 90, 'a dashboard')
     jogo = esperar(lambda: next((w[0] for w in janelas() if w[2] == 'Jogo falso'), None), 60, 'o jogo falso'); visto = time.perf_counter()
     try: esperar(lambda: frente() == jogo, 4, 'o jogo na frente')
     except AssertionError:
@@ -201,7 +201,7 @@ finally:
         if w[2] == 'Jogo falso': U.PostMessageW(w[0], 0x10, 0, 0)
     time.sleep(0.5)
     for w in janelas():
-        if w[1] == app.pid and w[2] == 'Tungsten': U.PostMessageW(w[0], 0x10, 0, 0)
+        if w[1] == app.pid and w[2] == 'Matrix': U.PostMessageW(w[0], 0x10, 0, 0)
     # O jogo falso é deste teste: não sobra nenhum para o próximo.
     subprocess.run(['taskkill', '/F', '/IM', 'JogoFalso.exe'], capture_output=True)
     try: app.wait(timeout=10)

@@ -40,7 +40,7 @@ fn caminho_permitido(dir: &Path) -> bool {
 
 pub(super) fn preparar(dir: &Path, caminho: &str) -> Result<Option<PathBuf>, String> {
     if !caminho_permitido(dir) {
-        return Err("O instalador do Ocarina precisa de uma pasta local sem espaços, acentos ou os sinais [ ] % &. Altere a pasta de downloads nas configurações do Tungsten e tente de novo.".into());
+        return Err("O instalador do Ocarina precisa de uma pasta local sem espaços, acentos ou os sinais [ ] % &. Altere a pasta de downloads nas configurações do Matrix e tente de novo.".into());
     }
     let pronta = preparado(dir);
     if !pronta && crate::download::livre_no_volume(dir).is_some_and(|n| n < 40 * 1_073_741_824) {

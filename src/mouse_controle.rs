@@ -634,13 +634,13 @@ unsafe fn pode_agir_porque() -> (Option<bool>, &'static str) {
     let mut pid = 0u32;
     GetWindowThreadProcessId(frente, Some(&mut pid));
     if pid == std::process::id() || frente.0 as usize == TUNGSTEN.load(Ordering::Acquire) {
-        return (None, "janela do Tungsten na frente");
+        return (None, "janela do Matrix na frente");
     }
     // O "jogo" aberto pela Tungsten às vezes é o launcher dele: uma interface de
     // aplicativo (web, WPF, Qt) é para mouse, mesmo sendo o processo do jogo.
     let jogo = JOGO_PID.load(Ordering::Acquire);
     if jogo != 0 && pid == jogo && !interface_de_app(frente) {
-        return (None, "jogo aberto pela Tungsten na frente");
+        return (None, "jogo aberto pelo Matrix na frente");
     }
     if parece_jogo(frente) { (None, "janela da frente parece jogo") } else { (Some(false), "") }
 }

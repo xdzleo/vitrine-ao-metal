@@ -1,4 +1,4 @@
-# Vitrine
+# Matrix
 
 Um menu de console para PC, pensado para sofá, televisão e controle como
 interface principal. O roadmap inclui os recursos de sistema ainda pendentes.
@@ -19,7 +19,7 @@ Detalhes e limites: [menu do console](docs/CONSOLE-MENU.md).
 
 ## Visual e movimento
 
-Grafite liso, e a brasa do W só onde a pessoa está: o foco muda o preenchimento
+Preto esverdeado, e a luz verde só onde a pessoa está: o foco muda o preenchimento
 inteiro, para se ler do sofá. Cor, letra e forma: [DESIGN.md](DESIGN.md).
 O movimento nunca atrasa a entrada — o estado muda no quadro do toque, o primeiro
 quadro já é o maior passo, e tudo encaixa exatamente e devolve o laço ao repouso.
@@ -78,7 +78,7 @@ três vezes mais lenta.
 
 ### Terminal
 
-Com a Vitrine aberta, `vitrine_cli.exe` envia downloads para a mesma fila e
+Com o Matrix aberto, `vitrine_cli.exe` envia downloads para a mesma fila e
 consulta o progresso em JSON:
 
 ```powershell
@@ -90,12 +90,12 @@ consulta o progresso em JSON:
 `--match` precisa encontrar exatamente uma entrada utilizável da fonte; em caso
 de ambiguidade, o comando mostra os títulos encontrados. Magnets também são
 aceitos. Repetir um endereço usa a identidade da tarefa existente. A confirmação
-inclui o ID e a pasta, depois de a Vitrine gravar a tarefa no disco. Se estiver
-fechada ou numa versão anterior sem CLI, o pedido fica salvo e o comando informa
+inclui o ID e a pasta, depois de o Matrix gravar a tarefa no disco. Se estiver
+fechado ou numa versão anterior sem CLI, o pedido fica salvo e o comando informa
 a falta de confirmação. Ele será processado ao abrir a versão atualizada.
 
 Para instalar, execute **`Vitrine-1.9.8-Setup.exe`**. Ele instala em
-`C:\Program Files\Vitrine`, cria os atalhos e registra a Vitrine e o
+`C:\Program Files\Vitrine`, cria os atalhos e registra o Matrix e o
 desinstalador no Windows. Inclui as DLLs, o auxiliar Steam, as artes e o
 runtime Visual C++ quando necessário. A versão instalada abre sem terminal.
 Atualização e remoção preservam os dados em `%LOCALAPPDATA%\Vitrine` e os jogos.
@@ -111,12 +111,12 @@ resoluções de `--ui-size` são apenas para capturas e testes de diagnóstico.
 O atalho inicia `vitrine_shell.exe`, um supervisor separado. Se o painel falha,
 existem duas novas tentativas antes de uma recuperação por controle, independente
 do DX12. Ela oferece reinício, gráficos de compatibilidade e diagnóstico local.
-Não encerra jogos quando o painel falha. O menu Iniciar também tem **Recuperação da Vitrine**.
+Não encerra jogos quando o painel falha. O menu Iniciar também tem **Recuperação do Matrix**.
 Detalhes e limites: [recuperação](docs/RECUPERACAO.md).
 
 ## O controle
 
-A navegação da Vitrine é feita pelo controle. A compatibilidade de launchers
+A navegação do Matrix é feita pelo controle. A compatibilidade de launchers
 externos depende do assistente e do aplicativo.
 
     A          abre o jogo / confirma

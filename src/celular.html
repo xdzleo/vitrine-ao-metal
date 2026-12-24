@@ -3,18 +3,18 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0b0d12">
+<meta name="theme-color" content="#060a08">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icone.svg">
 <link rel="apple-touch-icon" href="/icone.svg">
-<title>Tungsten</title>
+<title>Matrix</title>
 <style>
 :root{
-  --bg:#0b0d12;--bg2:#12151c;--card:#171b24;--card2:#1e2330;--line:#262c3a;
-  --tx:#eef0f5;--tx2:#a3abbb;--tx3:#6f788a;
-  --ac:#7aa7ff;--ac2:#4d7fe8;--ok:#4fd18b;--warn:#f2c14e;--bad:#ff6b6b;
+  --bg:#060a08;--bg2:#0b120e;--card:#101a15;--card2:#17241d;--line:#22342a;
+  --tx:#f1faf4;--tx2:#a9bdb1;--tx3:#74897d;
+  --ac:#2cf085;--ac2:#15a55b;--ok:#4fd18b;--warn:#f2c14e;--bad:#ff6b6b;
   --r:16px;--safe-b:env(safe-area-inset-bottom,0px);--safe-t:env(safe-area-inset-top,0px);
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -32,7 +32,7 @@ img{display:block}
 .chips{display:flex;gap:8px;overflow-x:auto;padding:10px 0 2px;scrollbar-width:none;margin:0 -16px;padding-left:16px;padding-right:16px}
 .chips::-webkit-scrollbar{display:none}
 .chip{flex:none;height:34px;padding:0 14px;border-radius:999px;background:var(--card);border:1px solid var(--line);color:var(--tx2);font-size:14px;font-weight:550}
-.chip[aria-pressed=true]{background:var(--tx);color:#0b0d12;border-color:var(--tx)}
+.chip[aria-pressed=true]{background:var(--tx);color:#060a08;border-color:var(--tx)}
 main{padding:4px 16px calc(96px + var(--safe-b))}
 .conta{color:var(--tx3);font-size:12.5px;margin:4px 2px 10px}
 .grade{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 12px}
@@ -65,7 +65,7 @@ main{padding:4px 16px calc(96px + var(--safe-b))}
 .dl .mot{color:var(--warn);font-size:13px;margin-top:8px;line-height:1.4}
 .dl .acoes{display:flex;gap:8px;margin-top:12px}
 .btn{height:40px;padding:0 16px;border-radius:12px;background:var(--card2);font-weight:650;font-size:14px;display:inline-flex;align-items:center;justify-content:center;gap:6px}
-.btn.pri{background:var(--ac);color:#0b0d12}
+.btn.pri{background:var(--ac);color:#060a08}
 .btn.perigo{color:var(--bad)}
 .btn[disabled]{opacity:.5}
 .btn.grande{height:50px;width:100%;font-size:16px;border-radius:14px}
@@ -73,7 +73,7 @@ main{padding:4px 16px calc(96px + var(--safe-b))}
 nav.abas{position:fixed;left:0;right:0;bottom:0;z-index:6;display:flex;background:rgba(18,21,28,.92);backdrop-filter:blur(14px);border-top:1px solid var(--line);padding:6px 8px calc(6px + var(--safe-b))}
 nav.abas button{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;gap:3px;padding:6px 0;color:var(--tx3);font-size:11px;font-weight:600;position:relative}
 nav.abas button[aria-selected=true]{color:var(--tx)}
-nav.abas .badge{position:absolute;top:1px;left:calc(50% + 6px);min-width:18px;height:18px;border-radius:9px;background:var(--ac);color:#0b0d12;font-size:11px;font-weight:800;display:none;align-items:center;justify-content:center;padding:0 5px}
+nav.abas .badge{position:absolute;top:1px;left:calc(50% + 6px);min-width:18px;height:18px;border-radius:9px;background:var(--ac);color:#060a08;font-size:11px;font-weight:800;display:none;align-items:center;justify-content:center;padding:0 5px}
 /* Folha do jogo */
 .veu{position:fixed;inset:0;z-index:9;background:rgba(0,0,0,.55);opacity:0;pointer-events:none;transition:opacity .2s}
 .veu.aberto{opacity:1;pointer-events:auto}
@@ -90,7 +90,7 @@ nav.abas .badge{position:absolute;top:1px;left:calc(50% + 6px);min-width:18px;he
 .op .om{color:var(--tx3);font-size:12.5px;margin-top:3px}
 .secao{color:var(--tx3);font-size:12px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;margin:6px 2px 10px}
 .aviso{color:var(--tx2);font-size:14px;line-height:1.5;background:var(--card);border-radius:14px;padding:12px 14px;margin-bottom:12px}
-.toast{position:fixed;left:16px;right:16px;bottom:calc(84px + var(--safe-b));z-index:12;background:var(--tx);color:#0b0d12;border-radius:14px;padding:12px 14px;font-weight:600;font-size:14px;box-shadow:0 10px 30px rgba(0,0,0,.4);transform:translateY(20px);opacity:0;transition:.22s;pointer-events:none}
+.toast{position:fixed;left:16px;right:16px;bottom:calc(84px + var(--safe-b));z-index:12;background:var(--tx);color:#060a08;border-radius:14px;padding:12px 14px;font-weight:600;font-size:14px;box-shadow:0 10px 30px rgba(0,0,0,.4);transform:translateY(20px);opacity:0;transition:.22s;pointer-events:none}
 .toast.on{transform:none;opacity:1}
 .toast.erro{background:var(--bad);color:#fff}
 .off{position:fixed;top:calc(8px + var(--safe-t));left:50%;transform:translateX(-50%);z-index:12;background:var(--bad);color:#fff;font-size:12.5px;font-weight:700;padding:6px 12px;border-radius:99px;display:none}
@@ -144,7 +144,7 @@ nav.abas .badge{position:absolute;top:1px;left:calc(50% + 6px);min-width:18px;he
 </style>
 </head>
 <body>
-<div class="off" id="off">Sem conexão com o Tungsten</div>
+<div class="off" id="off">Sem conexão com o Matrix</div>
 
 <section id="telaBib">
   <header class="topo">
@@ -258,9 +258,9 @@ const estado = { aba: "todos", busca: "", desde: 0, total: 0, carregando: false,
 async function api(caminho, corpo) {
   const op = corpo ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(corpo) } : {};
   let r;
-  try { r = await fetch(caminho, op); } catch (e) { $("off").style.display = "block"; throw new Error("sem conexão com o Tungsten"); }
+  try { r = await fetch(caminho, op); } catch (e) { $("off").style.display = "block"; throw new Error("sem conexão com o Matrix"); }
   $("off").style.display = "none";
-  const v = await r.json().catch(() => ({ erro: "resposta estranha do Tungsten" }));
+  const v = await r.json().catch(() => ({ erro: "resposta estranha do Matrix" }));
   if (!r.ok || v.erro) throw new Error(v.erro || ("erro " + r.status));
   return v;
 }
@@ -278,7 +278,7 @@ function capaHtml(j) {
   return `<div class="ini">${iniciais(j.titulo)}</div>${img}`;
 }
 /* O jogo novo da Steam só tem a arte em pé no caminho com hash: o endereço fixo falha, e o
- * Tungsten pergunta à loja onde ela está. Falhou de novo, ficam as iniciais. */
+ * Matrix pergunta à loja onde ela está. Falhou de novo, ficam as iniciais. */
 function semCapa(img) {
   const loja = img.dataset.loja;
   if (loja) { delete img.dataset.loja; img.src = loja; } else img.remove();
@@ -390,7 +390,7 @@ function desenharFolha(j, esperando) {
   } else if (j.pode_baixar) {
     corpo += `<button class="btn pri grande" id="baixar">Baixar</button>`;
   } else if (j.estado !== "instalado" && !j.aviso) {
-    corpo += `<div class="aviso">Este jogo não tem por onde baixar pelo Tungsten.</div>`;
+    corpo += `<div class="aviso">Este jogo não tem por onde baixar pelo Matrix.</div>`;
   }
   $("folhaCorpo").innerHTML = corpo;
   const b = $("baixar"); if (b) b.addEventListener("click", () => baixar(j, null, b));
@@ -484,7 +484,7 @@ function linhaPc(g) {
   return `<div class="pr${pcAbertos.has(g.exe) ? " aberto" : ""}" data-exe="${esc(g.exe)}">
     <button class="abrirPr"><div class="pn"><div class="pt">${esc(g.nome)}</div><div class="ps">${esc(sub)}</div></div>
     <div class="pv"><b class="${g.cpu >= 20 ? "quente" : ""}">${cpu}%</b><br>${memTexto(g.memoria)}</div></button>
-    <div class="mais2"><span>${g.protegido ? "Do Windows ou do Tungsten: não dá para encerrar daqui." : esc(g.exe) + (g.quantos > 1 ? ` · ${g.quantos} processos` : "")}</span>
+    <div class="mais2"><span>${g.protegido ? "Do Windows ou do Matrix: não dá para encerrar daqui." : esc(g.exe) + (g.quantos > 1 ? ` · ${g.quantos} processos` : "")}</span>
     ${g.protegido ? "" : `<button class="btn encerrar" data-encerrar="${esc(g.exe)}">Encerrar</button>`}</div></div>`;
 }
 function desenharPc() {
@@ -551,7 +551,7 @@ function desenharDownloads(v) {
       <div class="num">${nums}</div>${d.motivo ? `<div class="mot">${esc(d.motivo)}</div>` : ""}
       <div class="acoes">${pri ? `<button class="btn ${pri === "Retomar" || pri === "Tentar de novo" ? "pri" : ""}" data-acao="principal">${pri}</button>` : ""}<button class="btn perigo" data-acao="cancelar">Cancelar</button></div>`;
     if (el._html !== html) { el.innerHTML = html; el._html = html; }
-    lista.appendChild(el); // mantém a ordem do Tungsten
+    lista.appendChild(el); // mantém a ordem do Matrix
   }
   for (const el of [...lista.children]) if (!vistos.has(el.dataset.id)) el.remove();
 }

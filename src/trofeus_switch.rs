@@ -598,7 +598,7 @@ mod tests {
         std::fs::create_dir_all(l.join("01007ef00011e000")).unwrap();
         std::fs::create_dir_all(l.join("outra coisa")).unwrap();
         assert_eq!(saves(System::Switch2, &d).iter().map(|s| s.titulo.as_str()).collect::<Vec<_>>(), ["01007EF00011E000"]);
-        assert_eq!(raiz_ryujinx(&d), d.join("portable"), "o do Tungsten é portátil");
+        assert_eq!(raiz_ryujinx(&d), d.join("portable"), "o do Matrix é portátil");
         std::fs::remove_dir_all(&d).unwrap();
         // Sem a pasta `portable`: a do Ryujinx instalado pela pessoa, quando existe.
         let appdata = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Ryujinx")).filter(|p| p.is_dir());
