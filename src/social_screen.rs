@@ -523,7 +523,7 @@ pub(crate) fn painel(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &
             } else if !c.abre.is_empty() {
                 list.prompt(micro, ui, px + 48.0 * s, dica_y, "[A] Aceitar e abrir o jogo", glass::TEXT);
             } else {
-                text(list, micro, px + 48.0 * s, dica_y, "Abra o jogo pelo Tungsten: o convite aparece dentro dele.", pw - 96.0 * s, glass::SOFT);
+                text(list, micro, px + 48.0 * s, dica_y, "Abra o jogo pelo Matrix: o convite aparece dentro dele.", pw - 96.0 * s, glass::SOFT);
             }
         }
         (2, Some(p)) => cartao(list, atlas, fonts, ui, p, if r.amigos.iter().any(|a| a.xuid == p.xuid) { "já é seu amigo" } else { "mande um pedido para jogar e conversar juntos" }, "[A] Enviar pedido de amizade", px, y0, pw, s),
@@ -973,7 +973,7 @@ fn entrar_discord(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiStat
             paragrafo(list, body, x, y0 + ph * 0.5 - body.line_height * 0.5, if zap { "Conectando ao WhatsApp... na primeira vez, o histórico demora um pouco.".to_string() } else { format!("Conectando ao {}...", c.nome) }.as_str(), max, glass::SOFT);
         }
         _ => {
-            text(list, title, x, y0 + 70.0 * s, &format!("{} no Tungsten", c.nome), max, glass::TEXT);
+            text(list, title, x, y0 + 70.0 * s, &format!("{} no Matrix", c.nome), max, glass::TEXT);
             let y = y0 + 70.0 * s + title.line_height + 20.0 * s;
             let y = paragrafo(list, body, x, y, c.frase, max, glass::SOFT);
             let y = paragrafo(list, micro, x, y + 20.0 * s, c.nota, max, glass::FAINT);
@@ -1065,7 +1065,7 @@ pub fn por_cima(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts
             let sub = if c.grupo && !c.participantes.is_empty() {
                 format!("{} chamou o grupo", c.participantes[0])
             } else if c.video {
-                "Chamada de vídeo: o Tungsten atende só com voz".to_string()
+                "Chamada de vídeo: o Matrix atende só com voz".to_string()
             } else {
                 String::new()
             };

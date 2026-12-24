@@ -145,7 +145,7 @@ const LIGAS: [(&str, &str, Vai); 6] = [
     ("Resolução", "Escolha a resolução e a taxa de atualização da tela do console.", Vai::Sistema(Pagina::Display)),
     ("Jogo remoto", "Jogue neste console de outro lugar, ou entre em outro computador.", Vai::Sistema(Pagina::Remote)),
     ("Opções de energia", "Escolha o que abre no login, reinicie ou desligue o console.", Vai::Sistema(Pagina::Boot)),
-    ("Atualizações", "Veja se há uma versão nova do Tungsten.", Vai::Sistema(Pagina::Updates)),
+    ("Atualizações", "Veja se há uma versão nova do Matrix.", Vai::Sistema(Pagina::Updates)),
     ("Controles e aparelhos", "Veja o que está ligado e em que tela cada aparelho funciona.", Vai::Secao(Secao::Controle)),
 ];
 fn liga(i: usize) -> Option<&'static (&'static str, &'static str, Vai)> { i.checked_sub(LIGA).and_then(|k| LIGAS.get(k)) }
@@ -874,7 +874,7 @@ fn cartao(t: &mut Tela, s: Secao) -> Option<f32> {
             t.ret(X0, Y0, CW, 453.0, 3.0, CARTAO);
             let tela = valor(Secao::Tela, L_RESOLUCAO, ui, &opcao(Secao::Tela, L_RESOLUCAO, ui));
             let [nome, windows] = deste_console();
-            let pares = [("Nome do console", nome.as_str()), ("Versão do Tungsten", env!("CARGO_PKG_VERSION")), ("Versão do Windows", windows.as_str()), ("Tela", tela.as_str())];
+            let pares = [("Nome do console", nome.as_str()), ("Versão do Matrix", env!("CARGO_PKG_VERSION")), ("Versão do Windows", windows.as_str()), ("Tela", tela.as_str())];
             for (k, (n, v)) in pares.into_iter().enumerate() { t.par(X0 + 23.0, 308.0 + 90.0 * k as f32, n, v); }
             Some(737.0)
         }
@@ -1155,8 +1155,8 @@ fn energia(t: &mut Tela) {
     t.titulo_da_pagina(111.0, 88.0, CATEGORIAS[c].0, CATEGORIAS[c].1[b].0);
     t.rotulo_da_coluna(X0, "Escolha o que abre quando você entra");
     let cartoes: [(char, &str, &[&str]); 2] = [
-        (CONTROLE, "Tungsten (modo console)", &["O Tungsten abre no lugar da área de trabalho", "Do login direto para os jogos, só com o controle", "Suas contas, jogos e arquivos continuam iguais", "Vale a partir do próximo login"]),
-        (icon::MONITOR, "Área de trabalho", &["O Windows abre como sempre", "O Tungsten abre quando você quiser, ou junto com o Windows", "Bom para um PC que também é de trabalho"]),
+        (CONTROLE, "Matrix (modo console)", &["O Matrix abre no lugar da área de trabalho", "Do login direto para os jogos, só com o controle", "Suas contas, jogos e arquivos continuam iguais", "Vale a partir do próximo login"]),
+        (icon::MONITOR, "Área de trabalho", &["O Windows abre como sempre", "O Matrix abre quando você quiser, ou junto com o Windows", "Bom para um PC que também é de trabalho"]),
     ];
     for (k, (glifo, nome, itens)) in cartoes.into_iter().enumerate() {
         let (x, foco) = (X0 + EP * k as f32, sel == k);

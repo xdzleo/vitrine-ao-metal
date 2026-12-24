@@ -127,7 +127,7 @@ impl Ticket {
                 return Ok(value);
             }
             if Instant::now() >= until {
-                return Err("Pedido salvo, mas o Tungsten não confirmou. Abra ou atualize o Tungsten; o pedido será processado ao abrir.".into());
+                return Err("Pedido salvo, mas o Matrix não confirmou. Abra ou atualize o Matrix; o pedido será processado ao abrir.".into());
             }
             std::thread::sleep(Duration::from_millis(50));
         }

@@ -25,7 +25,7 @@ pub enum Page {
 }
 
 /// Os botões da barra de baixo da troca de aplicativo, na ordem da tela.
-pub const BARRA_DA_TROCA: [&str; 4] = ["Tungsten", "Área de trabalho", "Gerenciador de tarefas", "Apps"];
+pub const BARRA_DA_TROCA: [&str; 4] = ["Matrix", "Área de trabalho", "Gerenciador de tarefas", "Apps"];
 /// Onde cada página aberta pela barra fica nela (o B volta para o botão de onde saiu).
 pub const NA_BARRA_TAREFAS: usize = 2;
 pub const NA_BARRA_APPS: usize = 3;
@@ -61,9 +61,9 @@ impl PowerAction {
         match self {
             Self::Shutdown => "Desligar console",
             Self::Restart => "Reiniciar console",
-            Self::Exit => "Encerrar Tungsten",
+            Self::Exit => "Encerrar Matrix",
             Self::CloseGame => "Fechar jogo",
-            Self::Hide => "Minimizar Tungsten",
+            Self::Hide => "Minimizar Matrix",
             Self::Repouso => "Modo de repouso",
         }
     }

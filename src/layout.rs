@@ -178,6 +178,8 @@ pub struct QuadList<'a> {
     xbox: f32,
     /// A escala da tela no tema PS5ish, para o foco e o fundo dele; 0 fora dele.
     ps5: f32,
+    /// A escala da tela no tema Matrix, que veste cada retângulo (ver `matrix.rs`); 0 fora dele.
+    matrix: f32,
     /// A mídia na placa e quanto dela já entrou por cima da anterior (1: só ela).
     midia: Midia,
     midia_entrou: f32,
@@ -361,6 +363,7 @@ impl<'a> QuadList<'a> {
             tema: Default::default(),
             xbox: 0.0,
             ps5: 0.0,
+            matrix: 0.0,
         }
     }
 
@@ -479,6 +482,14 @@ impl<'a> QuadList<'a> {
             quad.fill = crate::temas::cor_de(self.tema, quad.fill, letra);
             quad.border = crate::temas::cor_de(self.tema, quad.border, letra);
         }
+        if self.matrix > 0.0 {
+            if let Some(halo) = crate::matrix::vestir(&mut quad, self.matrix) {
+                let s = std::mem::take(&mut self.matrix);
+                self.push(halo);
+                self.matrix = s;
+                if self.len == self.slots.len() { self.dropped += 1; return; }
+            }
+        }
         if self.clip_grid { quad.params[2] += mode::CLIP_GRID; }
         if self.celula > 0 { quad.params[2] += mode::CELULA * self.celula as f32; }
         self.slots[self.len] = quad;
@@ -498,18 +509,23 @@ impl<'a> QuadList<'a> {
     /// numa janela de aviso: a cor e o canto que pediu, sem a tradução do tema. Quem apara é o
     /// vertex shader, na geometria: não custa máscara nem outra chamada de desenho.
     pub fn na_celula(&mut self, n: usize, draw: impl FnOnce(&mut Self)) {
-        let antes = (self.celula, self.forma, std::mem::take(&mut self.tema));
+        let antes = (self.celula, self.forma, std::mem::take(&mut self.tema), std::mem::take(&mut self.matrix));
         self.celula = n + 1;
         self.forma = 0.0;
         draw(self);
-        (self.celula, self.forma, self.tema) = antes;
+        (self.celula, self.forma, self.tema, self.matrix) = antes;
     }
 
     /// O que `draw` desenhar sai com a cor pedida, sem a tradução do tema.
     pub fn cores_exatas(&mut self, draw: impl FnOnce(&mut Self)) {
-        let antes = std::mem::take(&mut self.tema);
+        let antes = (std::mem::take(&mut self.tema), std::mem::take(&mut self.matrix));
         draw(self);
-        self.tema = antes;
+        (self.tema, self.matrix) = antes;
+    }
+
+    /// O tema Matrix está vestindo este quadro (ver `matrix.rs`).
+    pub fn no_matrix(&self) -> bool {
+        self.matrix > 0.0
     }
 
     /// Liga o tema: a tradução das cores e os cantos como cada tela os pede.
@@ -517,6 +533,7 @@ impl<'a> QuadList<'a> {
         self.tema = tema;
         self.xbox = if tema.estilo_xbox() { self.forma } else { 0.0 };
         self.ps5 = if tema == crate::temas::Tema::Ps5ish { self.forma } else { 0.0 };
+        self.matrix = if tema == crate::temas::Tema::Tungsten { self.forma } else { 0.0 };
         if tema != crate::temas::Tema::Tungsten { self.forma = 0.0; }
     }
 
@@ -1122,7 +1139,13 @@ pub struct Fonts {
     pub xbox: Option<usize>,
     /// Idem, nas letras do PS5ish.
     pub ps5_casa: Option<usize>,
+    /// O primeiro dos títulos na letra do tema Matrix, na ordem de `TITULOS`.
+    pub matrix: usize,
 }
+
+/// Os títulos (marca, tela vazia, ficha, Configurações e o grande) que o tema Matrix escreve na
+/// letra dele.
+pub const TITULOS: [usize; 5] = [0, 10, 13, 17, 19];
 
 /// As letras da casa que têm uma cópia em Segoe UI para o tema Xbox, pelo lugar no atlas. As
 /// do título sobre a capa e da ficha ficam de fora: no Xbox essas telas são outras.
@@ -1133,6 +1156,9 @@ impl Fonts {
     pub fn do_tema(&self, tema: crate::temas::Tema) -> Fonts {
         let mut f = *self;
         let copia = if tema.estilo_xbox() { self.xbox } else if tema == crate::temas::Tema::Ps5ish { self.ps5_casa } else { None };
+        if tema == crate::temas::Tema::Tungsten {
+            [f.brand, f.empty_title, f.detail_title, f.settings_title, f.hero_title] = std::array::from_fn(|n| self.matrix + n);
+        }
         let Some(copia) = copia else { return f };
         for campo in [&mut f.settings_title, &mut f.brand, &mut f.micro, &mut f.micro_bold, &mut f.tiny, &mut f.tiny_bold, &mut f.sub, &mut f.chip,
             &mut f.chip_bold, &mut f.card, &mut f.empty_title, &mut f.empty_body, &mut f.detail_title, &mut f.detail_value] {
@@ -3065,7 +3091,10 @@ fn detail(
     let starts = [left - pad, left - pad + widths[0] + s(6.0)];
     let at_tab = m.detail_tab.get(ui.detail_tab as f32).clamp(0.0, 1.0);
     let (fx, fw) = (crate::motion::mix(starts[0], starts[1], at_tab), crate::motion::mix(widths[0], widths[1], at_tab));
-    list.rect(left, tab_y + tab_h - s(1.0), width - left * 2.0, s(1.0).max(1.0), alpha(white, 0.12), 0.0);
+    // No Matrix a visão geral é em chapas: o fio de ponta a ponta só repetiria o alto delas.
+    if !(list.no_matrix() && ui.detail_tab == 0) {
+        list.rect(left, tab_y + tab_h - s(1.0), width - left * 2.0, s(1.0).max(1.0), alpha(white, 0.12), 0.0);
+    }
     list.rect(fx + pad, tab_y + tab_h - s(4.0), fw - pad * 2.0, s(4.0), light, s(2.0));
     for (n, label) in tabs.iter().enumerate() {
         list.alvo_agir(starts[n], tab_y, widths[n], tab_h, |ui, i| { ui.detail_tab = i; ui.achievement_row = 0; }, n);
@@ -3615,8 +3644,9 @@ fn overview_cards(
     for (n, (tom, label, value, sub)) in cards.iter().enumerate() {
         let cx = x + n as f32 * (card_w + gap);
         let at = list.mark();
-        // Sem caixa: o assunto, o valor e o detalhe. Um fio separa da coluna seguinte.
-        if n > 0 {
+        // Sem caixa: o assunto, o valor e o detalhe. Um fio separa da coluna seguinte. No
+        // Matrix, cada assunto na sua chapa.
+        if !crate::matrix::chapa(list, cx - s(15.0), y - s(10.0), card_w + s(30.0), card_h + s(10.0), scale) && n > 0 {
             list.rect(cx - gap * 0.5, y + s(4.0), s(1.0).max(1.0), card_h - s(16.0), alpha(white, 0.12), 0.0);
         }
         list.text(micro, cx, y, &micro.elide(label, card_w), soft);
@@ -3680,7 +3710,9 @@ fn achievements_panel(
     let value_font = atlas.font(fonts.empty_title);
     let icons = atlas.font(fonts.system_icons);
     let (white, text_c, soft, faint) = (crate::glass::WHITE, crate::glass::TEXT, crate::glass::SOFT, crate::glass::FAINT);
-    list.rect(x - s(20.0), y + s(4.0), s(1.0).max(1.0), h - s(16.0), alpha(white, 0.12), 0.0);
+    if !crate::matrix::chapa(list, x - s(15.0), y - s(10.0), w + s(30.0), h + s(10.0), scale) {
+        list.rect(x - s(20.0), y + s(4.0), s(1.0).max(1.0), h - s(16.0), alpha(white, 0.12), 0.0);
+    }
     list.text(micro, x, y, "Conquistas", soft);
     let mut yy = y + micro.line_height + s(8.0);
     let placar = if installed { format!("{done} de {total}") } else { format!("{total}") };
@@ -4394,7 +4426,7 @@ fn bridge_screen(list:&mut QuadList, theme:&Theme, atlas:&Atlas, fonts:&Fonts, u
     if total>0 {list.text(small,x,bottom+s(15.0),&format!("{} / {}{}",ui.bridge.selected+1,total,if snapshot.truncated{" · Lista parcial"}else{""}),theme.muted_text);}
     list.rect(left,height-s(125.0),width-left*2.,1.,alpha(theme.foreground,0.12),0.);
     list.prompt(small,ui,left,height-s(100.0),"[A] Selecionar    [B] Biblioteca    [X] Atualizar",theme.foreground);
-    list.prompt(small,ui,left,height-s(60.0),"[LB] Teclado    [RB] Mouse    PS / Xbox: voltar ao Tungsten",theme.muted_text);
+    list.prompt(small,ui,left,height-s(60.0),"[LB] Teclado    [RB] Mouse    PS / Xbox: voltar ao Matrix",theme.muted_text);
 }
 
 /* ------------------------------------------------------------------ */

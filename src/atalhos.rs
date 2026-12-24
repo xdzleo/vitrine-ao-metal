@@ -410,7 +410,7 @@ fn atalho_na_area(j: &Jogo) -> Result<(), String> {
         link.SetPath(&HSTRING::from(j.exe.as_os_str())).map_err(|e| e.to_string())?;
         if let Some(pasta) = j.exe.parent() { let _ = link.SetWorkingDirectory(&HSTRING::from(pasta.as_os_str())); }
         let _ = link.SetIconLocation(&HSTRING::from(j.exe.as_os_str()), 0);
-        let _ = link.SetDescription(&HSTRING::from(format!("{} (Tungsten)", j.nome)));
+        let _ = link.SetDescription(&HSTRING::from(format!("{} (Matrix)", j.nome)));
         let arquivo_com: IPersistFile = link.cast().map_err(|e| e.to_string())?;
         arquivo_com.Save(&HSTRING::from(arquivo.as_os_str()), true).map_err(|e| e.to_string())?;
     }
@@ -435,7 +435,7 @@ fn anotar(novas: &[String]) {
     if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
     let novo = !p.exists();
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-        if novo { let _ = writeln!(f, "# Atalhos que o Tungsten já criou (steam|exe, area|exe). Apagar uma linha cria de novo."); }
+        if novo { let _ = writeln!(f, "# Atalhos que o Matrix já criou (steam|exe, area|exe). Apagar uma linha cria de novo."); }
         for n in novas { let _ = writeln!(f, "{n}"); }
     }
 }

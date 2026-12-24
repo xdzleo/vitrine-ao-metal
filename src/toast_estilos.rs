@@ -354,7 +354,7 @@ pub fn aurora(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, earned: &Earned
     let op = liso(entre(t, 0.0, 0.22)) * (1.0 - sai);
     let x = direita - w + (1.0 - entra) * s(150.0) + sai * s(120.0);
     let y = fundo - h;
-    let cores = [crate::layout::HOME_ACCENT, rgb(0x8b5cf6), rgb(0x38bdf8)];
+    let cores = [crate::matrix::acento(), rgb(0x8b5cf6), rgb(0x38bdf8)];
     let inicio = list.mark();
     list.glow(x + w * 0.5, y + h + s(6.0), w * 0.55, s(22.0), alpha(glass::INK, 0.6));
     list.rect(x, y, w, h, alpha(glass::INK, 0.95), r);
@@ -407,7 +407,7 @@ pub fn aurora(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, earned: &Earned
 pub fn anel(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, earned: &Earned, icon: i32, t: f32, scale: f32) {
     let s = |v: f32| v * scale;
     let fim = Estilo::Anel.duracao();
-    let accent = crate::layout::HOME_ACCENT;
+    let accent = crate::matrix::acento();
     let d = s(92.0);
     let cx = s(LARGURA - 28.0) - d * 0.5;
     let cy = s(ALTURA - 30.0) - d * 0.5;

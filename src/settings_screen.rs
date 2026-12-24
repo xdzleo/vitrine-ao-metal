@@ -277,7 +277,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         ),
         (Section::Som, 3) => (
             "Animação de abertura",
-            "O filamento do Tungsten acendendo ao abrir. Qualquer botão pula.",
+            "A marca do Matrix acendendo ao abrir. Qualquer botão pula.",
             icon::SPEED,
             End::Toggle(ui.abertura),
         ),
@@ -332,7 +332,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         ),
         (Section::Aplicativos, 0) => (
             "Abrir último aplicativo",
-            "Controle o launcher usando o assistente do Tungsten.",
+            "Controle o launcher usando o assistente do Matrix.",
             icon::PLAY,
             End::Arrow,
         ),
@@ -461,12 +461,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         ),
         (Section::Sistema, 3) => (
             "Iniciar com o Windows",
-            "Abre escondida no login e espera: o botão Xbox/PS traz a Tungsten em tela cheia.",
+            "Abre escondido no login e espera: o botão Xbox/PS traz o Matrix em tela cheia.",
             icon::POWER,
             End::Toggle(ui.inicia_com_windows),
         ),
         (Section::Sistema, _) => (
-            "Encerrar Tungsten",
+            "Encerrar Matrix",
             "Sair do console e voltar ao Windows. Requer confirmação.",
             icon::POWER,
             End::Exit,
@@ -949,7 +949,7 @@ fn estado_da_secao<'a>(section: Section, ui: &'a UiState, in_actions: bool, valu
         },
         Section::Temas => (
             ui.tema.nome(),
-            "Troca na hora, sem fechar o Tungsten. Seus jogos e ajustes são os mesmos.",
+            "Troca na hora, sem fechar o Matrix. Seus jogos e ajustes são os mesmos.",
         ),
         Section::Controle => (
             ui.controller_icons.label(),
@@ -1307,6 +1307,7 @@ pub fn draw(
     }
 
     /* ---------------- trilho de categorias ---------------- */
+    crate::matrix::chapa(list, x(50.0), s(166.0), s(344.0), s(RAIL_PITCH * Section::ALL.len() as f32 + 20.0), scale);
     // A chapa desliza: acesa com o foco no trilho, morna quando ele passa às opções.
     glass::lens(list, x(60.0), s(176.0 + rail_at * RAIL_PITCH), s(324.0), s(RAIL_PITCH), s(RAIL_PITCH * 0.5), motion::mix(1.0, 0.5, column));
     for (i, item) in Section::ALL.iter().enumerate() {
@@ -1360,11 +1361,15 @@ pub fn draw(
     } else {
         0.0
     };
-    list.set_clip_band(s(LINHAS_Y - 6.0), s(LINHAS_Y + VISIBLE_ROWS as f32 * 92.0 - 6.0));
+    // No Matrix a linha acesa joga luz em volta: a faixa abre um pouco para não cortá-la.
+    let folga = if list.no_matrix() { 18.0 } else { 0.0 };
+    list.set_clip_band(s(LINHAS_Y - 6.0 - folga), s(LINHAS_Y + VISIBLE_ROWS as f32 * 92.0 - 6.0 + folga * 0.5));
     list.clipped(|list| {
         for i in first..last {
             let at = list.mark();
-            list.rect(x(462.0), row_y(i as f32) + s(85.0), s(1040.0), s(1.0).max(1.0), alpha(glass::WHITE, 0.09), 0.0);
+            if !crate::matrix::chapa(list, x(428.0), row_y(i as f32), s(1108.0), s(80.0), scale) {
+                list.rect(x(462.0), row_y(i as f32) + s(85.0), s(1040.0), s(1.0).max(1.0), alpha(glass::WHITE, 0.09), 0.0);
+            }
             let p = enter_row(i);
             list.shift_fade(at, 0.0, lift(p), p);
         }
@@ -1559,7 +1564,9 @@ pub fn draw_system(
     list.clipped(|list| {
         for at in first..last {
             let mark = list.mark();
-            list.rect(x(64.0), row_y(at as f32) + s(75.0), s(1456.0), s(1.0).max(1.0), alpha(glass::WHITE, 0.09), 0.0);
+            if !crate::matrix::chapa(list, x(48.0), row_y(at as f32), s(1488.0), s(70.0), scale) {
+                list.rect(x(64.0), row_y(at as f32) + s(75.0), s(1456.0), s(1.0).max(1.0), alpha(glass::WHITE, 0.09), 0.0);
+            }
             let p = enter(at);
             list.shift_fade(mark, 0.0, (1.0 - p) * s(26.0), p);
         }

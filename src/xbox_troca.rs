@@ -150,7 +150,7 @@ pub fn alternar(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState,
             let meia = y + TOPO_C * k * 0.5;
             let d = 46.0 * k;
             t.icone_da_troca(c.i, x + 22.0 * k, meia - d * 0.5, d);
-            let nome = if c.i == 0 { "Tungsten" } else { ui.janelas.get(c.i - 1).map_or("", |j| j.titulo.as_str()) };
+            let nome = if c.i == 0 { "Matrix" } else { ui.janelas.get(c.i - 1).map_or("", |j| j.titulo.as_str()) };
             t.menor(S26, 1.30 * k, x + 84.0 * k, meia, nome, cw - 110.0 * k, BRANCO);
             // Por baixo da imagem ao vivo: o ícone grande, que aparece quando o Windows não dá uma.
             let [ix, iy, iw, ih] = imagem(c, s).map(|v| v / s);
@@ -158,7 +158,7 @@ pub fn alternar(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState,
             let g = 150.0 * k;
             t.icone_da_troca(c.i, ix + (iw - g) * 0.5, iy + (ih - g) * 0.5 - if c.i == 0 { 26.0 * k } else { 0.0 }, g);
             if c.i == 0 {
-                let r = if ui.running_name.is_empty() { "Voltar para o Tungsten" } else { ui.running_name.as_str() };
+                let r = if ui.running_name.is_empty() { "Voltar para o Matrix" } else { ui.running_name.as_str() };
                 let rw = (t.mede(R26, r) * k).min(iw - 40.0);
                 t.menor(R26, k, ix + (iw - rw) * 0.5, iy + ih * 0.5 + 90.0 * k, r, iw - 40.0, CINZA);
             }
@@ -372,7 +372,7 @@ pub fn ventoinhas(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiStat
             if foco { t.borda(X0, y, W, H, 8.0, 5.0); }
             t.list.alvo_clique(X0 * s, y * s, W * s, H * s, foco, |ui, i| ui.console.selected = i, k);
         }
-        let nota = "Os lados mudam de 5 em 5%. O A alterna entre o automático da BIOS e um valor fixo. Ao fechar o Tungsten, tudo volta ao automático.";
+        let nota = "Os lados mudam de 5 em 5%. O A alterna entre o automático da BIOS e um valor fixo. Ao fechar o Matrix, tudo volta ao automático.";
         let y = t.corrido(R26, X0, 634.0, nota, W, 5, CINZA);
         t.corrido(R26, X0, y + 24.0, &v.note, W, 5, argb(0xffffd34d));
 
@@ -460,7 +460,7 @@ fn enquadrada(t: &mut Tela) {
     }
     let dicas = if palco.mouse { "[DPAD] Setas   [A] Clicar   [B] Voltar   [X] Esc" } else { "[DPAD] Selecionar   [A] Confirmar   [B] Esc   [X] Espaço" };
     t.dica(dicas);
-    let nota = if abrindo.is_some() { "O controle volta ao jogo quando ele abrir. Se não abrir até o fim da contagem, a tentativa é cancelada." } else { "O botão Xbox volta ao Tungsten." };
+    let nota = if abrindo.is_some() { "O controle volta ao jogo quando ele abrir. Se não abrir até o fim da contagem, a tentativa é cancelada." } else { "O botão Xbox volta ao Matrix." };
     let larg = t.r.w - 98.0 - X0 - 900.0;
     t.corrido(R26, X0, t.r.h - 100.0, nota, larg.max(500.0), 2, argb(0xffaeaeae));
 }

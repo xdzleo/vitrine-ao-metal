@@ -82,7 +82,7 @@ pub fn run(dominio: &str, jogo: u64, id: u32, saida: &std::path::Path) -> ! {
 
     let event_loop = EventLoopBuilder::<String>::with_user_event().build();
     let proxy = event_loop.create_proxy();
-    let Ok(window) = WindowBuilder::new().with_title("Tungsten").with_visible(false).with_decorations(false).build(&event_loop) else { fim(saida, "[]") };
+    let Ok(window) = WindowBuilder::new().with_title("Matrix").with_visible(false).with_decorations(false).build(&event_loop) else { fim(saida, "[]") };
     let perfil = std::env::var_os("LOCALAPPDATA").map(|p| std::path::PathBuf::from(p).join("Vitrine").join("nexus-webview")).unwrap_or_else(std::env::temp_dir);
     let mut ctx = WebContext::new(Some(perfil));
     let (da_pagina, da_carga) = (proxy.clone(), proxy.clone());

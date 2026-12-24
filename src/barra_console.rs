@@ -430,7 +430,7 @@ unsafe fn criar() -> Option<HWND> {
     }
     // Sem WS_EX_NOACTIVATE: com o controle a barra precisa tomar a frente. O clique do
     // mouse não ativa (WM_MOUSEACTIVATE), para não tirar o foco do app.
-    let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, nome, w!("Barra do Tungsten"), WS_POPUP, 0, 0, 100, 40, None, None, instancia, None).ok()?;
+    let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, nome, w!("Barra do Matrix"), WS_POPUP, 0, 0, 100, 40, None, None, instancia, None).ok()?;
     let escuro = BOOL(1);
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &escuro as *const _ as *const _, std::mem::size_of_val(&escuro) as u32);
     let canto = DWMWCP_DONOTROUND;
@@ -1024,6 +1024,7 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn cor(r: u8, g: u8, b: u8) -> COLORREF {
+    let [r, g, b] = crate::matrix::da_janela([r, g, b]);
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
 }
 

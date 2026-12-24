@@ -265,7 +265,7 @@ fn permitir(p: &Pedido) -> Result<(), String> {
     }
     let texto = String::from_utf8_lossy(&saida.stdout).to_ascii_lowercase();
     Err(if texto.contains("elevation") || texto.contains("elevação") || !crate::elevacao::elevado() {
-        "Precisa do Tungsten como administrador".into()
+        "Precisa do Matrix como administrador".into()
     } else {
         "O Windows recusou a mudança".into()
     })
@@ -280,14 +280,14 @@ fn criar_regra(p: &Pedido, permitir: bool) -> Result<(), String> {
         .args(["dir=in", if permitir { "action=allow" } else { "action=block" }])
         .raw_arg(format!("program=\"{}\"", p.caminho))
         .args(["enable=yes", "profile=private,public"])
-        .raw_arg("description=\"Respondido pelo controle no Tungsten\"")
+        .raw_arg("description=\"Respondido pelo controle no Matrix\"")
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("netsh não abriu: {e}"))?;
     if saida.status.success() {
         Ok(())
     } else if !crate::elevacao::elevado() {
-        Err("Precisa do Tungsten como administrador".into())
+        Err("Precisa do Matrix como administrador".into())
     } else {
         Err("O Windows recusou a regra".into())
     }

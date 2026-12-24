@@ -435,7 +435,7 @@ fn firmware_ps3(exe: &Path, aviso: &dyn Fn(String)) -> Result<(), String> {
         if estourou {
             let _ = filho.kill();
             let _ = filho.wait();
-            break "parado pelo Tungsten".into();
+            break "parado pelo Matrix".into();
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     };

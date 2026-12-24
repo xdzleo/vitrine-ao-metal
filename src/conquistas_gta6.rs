@@ -443,7 +443,7 @@ mod tests {
     fn o_aviso_do_mod() {
         assert!(mod_avisa(ARQUIVO));
         assert!(!mod_avisa(&ARQUIVO.replace("popup = on", "popup = off")));
-        assert!(!mod_avisa("1 100 0\n"), "o VODKA sem o mod: só o Tungsten avisa");
+        assert!(!mod_avisa("1 100 0\n"), "o VODKA sem o mod: só o Matrix avisa");
     }
 
     #[test]

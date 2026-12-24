@@ -68,7 +68,7 @@ def main():
         with Image.open(path) as img:
             assert img.size==(w,h);img.resize((min(w,1920),round(h*min(w,1920)/w))).save(out/f'capture-{number}.png')
     try:
-        hwnd=wait(lambda:next((h for h,p,t in windows() if p==app.pid and t=='Tungsten'),None))
+        hwnd=wait(lambda:next((h for h,p,t in windows() if p==app.pid and t=='Matrix'),None))
         if args.game:
             owned_game=wait(lambda:next((v for v in windows() if v[2]=='Vitrine Fixture GameA'),None))
             wait(lambda:USER.IsIconic(hwnd))

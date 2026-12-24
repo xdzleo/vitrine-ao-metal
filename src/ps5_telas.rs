@@ -390,7 +390,7 @@ pub fn perfil(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, lib: &Library, 
         } else if p.aba == ABA_RECENTES {
             tr::lista(t, tr::De::Recentes, "Troféus recentes", tr::Capa::Nada, w, h);
             if p.recentes.is_empty() {
-                vazio(t, ic::TROFEU, "Nenhum troféu recente", "Os que você ganhar jogando pelo Tungsten aparecem aqui, do mais novo para o mais antigo.");
+                vazio(t, ic::TROFEU, "Nenhum troféu recente", "Os que você ganhar jogando pelo Matrix aparecem aqui, do mais novo para o mais antigo.");
                 atalhos(t, "[LB] [RB] Trocar de lista");
             }
         } else {

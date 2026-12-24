@@ -99,7 +99,7 @@ def amostrar():
 PARAR = False
 threading.Thread(target=amostrar, daemon=True).start()
 try:
-    painel = esperar(lambda: next((w[0] for w in janelas() if w[1] == app.pid and w[2] == 'Tungsten'), None), 30, 'a dashboard')
+    painel = esperar(lambda: next((w[0] for w in janelas() if w[1] == app.pid and w[2] == 'Matrix'), None), 30, 'a dashboard')
     jogo = esperar(lambda: next((w[0] for w in janelas() if w[2] == 'Teste JogoJanela'), None), 20, 'a janela do jogo')
     t0 = time.perf_counter()
     esperar(lambda: frente() == jogo, 15, 'o jogo na frente (ele nasceu sem ativar)')
@@ -146,7 +146,7 @@ finally:
         if w[2] == 'Teste JogoJanela': U.PostMessageW(w[0], 0x10, 0, 0)
     time.sleep(0.5)
     for w in janelas():
-        if w[1] == app.pid and w[2] == 'Tungsten': U.PostMessageW(w[0], 0x10, 0, 0)
+        if w[1] == app.pid and w[2] == 'Matrix': U.PostMessageW(w[0], 0x10, 0, 0)
     try: app.wait(timeout=10)
     except Exception: app.kill()
     subprocess.run(['taskkill', '/F', '/IM', 'JogoJanela.exe'], capture_output=True)

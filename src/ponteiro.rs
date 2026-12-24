@@ -498,7 +498,8 @@ pub fn usar_tema(tema: crate::temas::Tema) {
 
 /// A cor do tema em uso, a mesma do que está aceso nas telas.
 fn cor_do_tema() -> Rgb {
-    let c = crate::temas::cor_de(*TEMA.lock().unwrap_or_else(|e| e.into_inner()), crate::glass::BRASA, true);
+    let tema = *TEMA.lock().unwrap_or_else(|e| e.into_inner());
+    let c = if tema == crate::temas::Tema::Tungsten { crate::matrix::LUZ } else { crate::temas::cor_de(tema, crate::glass::BRASA, true) };
     [c[0], c[1], c[2]]
 }
 

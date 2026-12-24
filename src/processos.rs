@@ -262,7 +262,7 @@ pub fn listar() -> serde_json::Value {
 /// Encerra os processos `pids` que ainda se chamam `exe`. Devolve (encerrados, falhas).
 pub fn encerrar(exe: &str, pids: &[u32]) -> Result<(usize, usize), String> {
     if protegido(exe) {
-        return Err(format!("{exe} é do Windows ou do Tungsten e não pode ser encerrado daqui"));
+        return Err(format!("{exe} é do Windows ou do Matrix e não pode ser encerrado daqui"));
     }
     let eu = std::process::id();
     let atuais: HashMap<u32, String> = instantaneo().into_iter().map(|p| (p.pid, p.nome)).collect();

@@ -36,7 +36,7 @@ def launch(first=False):
     argv=[str(binary),'--console-test','--console-test-dir',str(folder),'--ui-size','1280x720']
     if first:argv+=['--session-test-first',str(fixture)]
     app=subprocess.Popen(argv,cwd=ROOT,env=dict(os.environ,LOCALAPPDATA=str(profile)),stdout=log,stderr=subprocess.STDOUT,creationflags=0x08000000);apps.append(app)
-    hwnd=wait(lambda:next((h for h,p,t in windows() if p==app.pid and t=='Tungsten'),None))
+    hwnd=wait(lambda:next((h for h,p,t in windows() if p==app.pid and t=='Matrix'),None))
     return app,hwnd,folder/'state.json'
 try:
     app,hwnd,state=launch(True)

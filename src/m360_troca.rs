@@ -77,7 +77,7 @@ pub fn alternar(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState,
             let d = topo * 0.62;
             icone(p, c.i, x + 12.0 * c.k, y + (topo - d) * 0.5, d);
             let letra = (Dash, 24.4 * c.k);
-            let nome = if c.i == 0 { "Tungsten" } else { ui.janelas.get(c.i - 1).map_or("", |j| j.titulo.as_str()) };
+            let nome = if c.i == 0 { "Matrix" } else { ui.janelas.get(c.i - 1).map_or("", |j| j.titulo.as_str()) };
             let nx = x + 12.0 * c.k + d + 12.0 * c.k;
             let nome = p.corta_dash(letra, nome, x + cw - nx - 12.0);
             p.dash(letra, nx, y + topo * 0.5 + 8.4 * c.k, &nome, BRANCO);
@@ -88,7 +88,7 @@ pub fn alternar(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState,
             let g = 100.0 * c.k;
             icone(p, c.i, ix + (iw - g) * 0.5, iy + ih * 0.44 - g * 0.5, g);
             if c.i == 0 {
-                let r = if ui.running_name.is_empty() { "Voltar para o Tungsten" } else { ui.running_name.as_str() };
+                let r = if ui.running_name.is_empty() { "Voltar para o Matrix" } else { ui.running_name.as_str() };
                 let r = p.corta_dash(letra, r, iw - 40.0);
                 p.dash(letra, ix + (iw - p.mede_dash(letra, &r)) * 0.5, iy + ih * 0.44 + g * 0.5 + 34.0 * c.k, &r, CLARO);
             }

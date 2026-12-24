@@ -126,7 +126,7 @@ impl Service {
                     }
                     Some((ticket,Command::Resume)) => { if current_focus(ticket) {if let Some(s) = &active { s.resume(ticket,&events); }} }
                     Some((_,Command::Launch(game))) => {
-                        if store.is_none(){let _=events.send(Event::Error("Não foi possível adquirir o histórico de sessões. Outro Tungsten pode estar aberto; consulte o diagnóstico.".into()));continue;}
+                        if store.is_none(){let _=events.send(Event::Error("Não foi possível adquirir o histórico de sessões. Outro Matrix pode estar aberto; consulte o diagnóstico.".into()));continue;}
                         // Crack de hypervisor sem o Windows preparado: o carregador só mostraria um erro em inglês.
                         if let Some(aviso)=crate::crack_hv::bloqueio(&game.target){let _=events.send(Event::Error(aviso));continue;}
                         if active.as_ref().is_some_and(|s| s.game.target == game.target && s.alive()) {
@@ -670,7 +670,7 @@ mod adocao {
         assert!(!e_jogo(&c(r"D:\Jogos\Qualquer\game.exe", false, false, true), eu), "janela comum fora das pastas");
         assert!(!e_jogo(&c(r"C:\Vitrine\Jogo\launcher.exe", true, true, false), eu), "sem API 3D");
         assert!(!e_jogo(&c(r"C:\Program Files\Google\Chrome\Application\chrome.exe", true, false, true), eu), "navegador em tela cheia");
-        assert!(!e_jogo(&c(r"C:\Program Files\Vitrine\vitrine_toast.exe", true, false, true), eu), "a própria Tungsten");
+        assert!(!e_jogo(&c(r"C:\Program Files\Vitrine\vitrine_toast.exe", true, false, true), eu), "o próprio Matrix");
         assert!(!e_jogo(&c(r"C:\Windows\System32\dwm.exe", true, false, true), eu));
         assert!(!e_jogo(&c(r"C:\Program Files\WindowsApps\Microsoft.GamingServices_39\GamingServicesUI\gamingservicesui.exe", true, false, true), eu));
         assert!(!e_jogo(&c(r"C:\Jogos\X\vodka-launcher.exe", true, true, true), eu), "o launcher em tela cheia não é o jogo");

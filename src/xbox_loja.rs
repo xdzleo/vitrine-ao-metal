@@ -328,7 +328,7 @@ impl Servico {
                 crate::wake::notify();
             };
             let Some(cli) = ferramenta() else {
-                publicar(&|r| r.aviso = "falta o media\\xodus-cli.exe; reinstale o Tungsten".into());
+                publicar(&|r| r.aviso = "falta o media\\xodus-cli.exe; reinstale o Matrix".into());
                 return;
             };
             for pedido in entrada {

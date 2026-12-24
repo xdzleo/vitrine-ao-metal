@@ -234,7 +234,7 @@ impl Port {
         }
         let ext = extensao(self.pacote());
         if !matches!(ext.as_str(), "zip" | "7z" | "rar" | "tgz" | "exe" | "msi") {
-            return Modo::Fora("O pacote não é para Windows (ou é de um tipo que o Tungsten não abre); instale pelo site do projeto");
+            return Modo::Fora("O pacote não é para Windows (ou é de um tipo que o Matrix não abre); instale pelo site do projeto");
         }
         if ext == "msi" {
             return Modo::Instalador;

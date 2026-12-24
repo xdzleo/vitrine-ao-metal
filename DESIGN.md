@@ -1,54 +1,56 @@
-# O visual da Tungsten
+# O visual do Matrix
 
-**Metal frio que esquenta onde a pessoa está.** A interface é grafite liso; a brasa do W
-da marca aparece só onde há calor de verdade. O que tem cor na tela é o jogo.
+**Uma matriz de luzes que acende onde a pessoa está.** A interface é preta, puxada para o
+verde; a luz aparece só no foco, no que está ligado e no que anda. O que tem cor na tela é o
+jogo.
 
 O contexto de uso e as antirreferências estão em [PRODUCT.md](PRODUCT.md). O código é a
-fonte da verdade: o material mora em `src/glass.rs`, as cores de estado em `src/theme.rs`
-e o canto em `QuadList::canto` (`src/layout.rs`).
+fonte da verdade: a cor, o material e a marca moram em `src/matrix.rs`, e a conta de cada
+material em `src/matrix_luz.hlsl`. Os outros temas partem das constantes de `src/glass.rs`
+(grafite e brasa); o Matrix veste as mesmas constantes em `QuadList::push`, então uma tela
+escrita com `glass::` já sai certa em todos.
 
 ## Cor
 
-| Papel | Nome | Valor |
+| Papel | Em `glass.rs` | No Matrix |
 |---|---|---|
-| Fundo | `INK` | #0D0C0C |
-| Chapa em repouso | `CHAPA` | #1B1A18 |
-| Chapa por cima de outra | `CHAPA_ALTA` | #282624 |
-| Texto / apoio / discreto | `TEXT` / `SOFT` / `FAINT` | #F6F3EE / #C1BBB3 / #948E86 |
-| Aberto ou ligado, sem o foco | `MORNO` | #472A12 |
-| Foco e ação principal | `BRASA` | #FFA02E |
-| Letra por cima da brasa | `TINTA` | #1C0E02 |
+| Foco e ação principal | `BRASA` | `LUZ` #2CF085 |
+| Letra por cima da luz | `TINTA` | `TINTA` #01140A |
+| Aberto ou ligado, sem o foco | `MORNO` | `MORNO` #0C3522 |
+| Fundo | `INK` | `PRETO` #030605 |
+| Fio e brilho | | `MENTA` #B5FFD5 |
 
 - Um destaque só. Não há cor por categoria.
-- Verde, amarelo e vermelho são estado: pronto, atenção, perigo.
+- Verde de pronto, amarelo e vermelho são estado, e o de pronto é mais quente que a luz.
 - As cores do Discord, do WhatsApp e das lojas são delas e ficam no que é delas.
+- Uma cor que não pode ser traduzida (a marca, a intro) é desenhada em `cores_exatas`.
+
+## A célula
+
+O quadradinho da marca é a única forma decorativa, e sempre quer dizer alguma coisa: o fio
+debaixo da aba escolhida, a ponta da chapa em foco, a beira da arte que some no preto, a tela
+que abre. Nunca vira padrão atrás de texto.
 
 ## Foco
 
-O foco muda o preenchimento inteiro e inverte a letra; por isso se lê do sofá sem
-depender do matiz. Use `glass::lens(..., calor)` para a chapa e `glass::letra(fria, calor)`
-para o que vai por cima: 0 é fria, 0,5 é morna, 1 é incandescente. Um item desativado que
-recebe o foco fica só morno. Sobre a arte de um jogo, a moldura faz o papel da chapa.
-
-## Forma
-
-Um canto curto para a casa toda: 10 px, ou 6 px em peças com menos de 46 px (em 1080p).
-Redondo, só o que é um círculo de verdade: foto, bolinha. Sem brilho, vidro, sombra
-colorida ou cápsula.
+O foco muda o preenchimento inteiro e inverte a letra; por isso se lê do sofá sem depender do
+matiz. Use `glass::lens(..., calor)` para a chapa e `glass::letra(fria, calor)` para o que vai
+por cima. O halo por baixo é posto pelo próprio `push`. Sobre a arte de um jogo, a moldura faz
+o papel da chapa.
 
 ## Letra
 
-Tungsten Sans, derivada da Barlow (licença OFL em `assets/console/fontes/OFL.txt`) e
-embutida no executável; `montar.py` refaz os arquivos. Pesos: Regular, Medium, SemiBold e
-Bold. Frase normal, sem sobretítulo em caixa alta. Nada abaixo de 20 px em 1080p.
+Títulos em Chakra Petch (OFL), só nos cinco tamanhos de `layout::TITULOS`. O resto em
+"Tungsten Sans" (nome interno), derivada da Barlow (OFL), embutida no executável. Frase
+normal, sem sobretítulo em caixa alta. Nada abaixo de 20 px em 1080p.
 
 O atlas tem 4096 de largura e a altura que os tamanhos da tela pedirem (2048 a 16384).
 Um caractere novo precisa entrar no conjunto de `src/text.rs`, senão não aparece.
 
-## Progresso
+## Som
 
-O progresso esquenta: `glass::filamento` sobe do vermelho escuro ao quase branco. Dentro
-de uma linha em foco, use `glass::trilho`, que escurece por cima da brasa.
+`src/matrix_som.rs`: um timbre só, a célula que acende, na escala de ré. Andar é uma célula,
+confirmar são duas subindo, voltar as duas descendo, abrir um jogo quatro.
 
 ## Capa sem arte
 

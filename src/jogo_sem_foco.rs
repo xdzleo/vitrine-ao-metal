@@ -245,8 +245,8 @@ impl Conexao {
                 if let Ok(owner) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, previous_pid) {
                     let alive = creation(owner) == Some(state.owner_created.load(Ordering::Acquire)) && WaitForSingleObject(owner, 0) == WAIT_TIMEOUT;
                     let _ = CloseHandle(owner);
-                    if alive { return Err("o jogo já está ligado a outro Tungsten".into()); }
-                } else if GetLastError() != ERROR_INVALID_PARAMETER { return Err("não foi possível verificar o Tungsten anterior".into()); }
+                    if alive { return Err("o jogo já está ligado a outro Matrix".into()); }
+                } else if GetLastError() != ERROR_INVALID_PARAMETER { return Err("não foi possível verificar o Matrix anterior".into()); }
             }
             connection.owns = true;
             let state = connection.state();
@@ -255,7 +255,7 @@ impl Conexao {
             state.enabled.store(if so_menu && !menu_quer() && !antigo { LEVE } else { 0 } | if cedo { CEDO } else { 0 }, Ordering::Release);
             state.game_pid.store(target.pid, Ordering::Release);
             state.game_created.store(target.born, Ordering::Release);
-            state.owner_created.store(creation(GetCurrentProcess()).ok_or("identidade do Tungsten indisponível")?, Ordering::Release);
+            state.owner_created.store(creation(GetCurrentProcess()).ok_or("identidade do Matrix indisponível")?, Ordering::Release);
             state.owner_pid.store(GetCurrentProcessId(), Ordering::Release);
             state.window.store(target.hwnd, Ordering::Release);
             state.heartbeat.store(GetTickCount64(), Ordering::Release);

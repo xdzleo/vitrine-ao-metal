@@ -335,7 +335,7 @@ fn parece_caminho(s: &str) -> bool {
 /// recebe isto encerra o instalador, que a essa altura já copiou tudo.
 pub const PEDE_REINICIO: &str = "o instalador terminou e quer reiniciar o computador";
 /// O nome que vai nos campos de nome vazios.
-const NOME_PADRAO: &str = "Tungsten";
+const NOME_PADRAO: &str = "Matrix";
 /// Texto maior que isto é contrato ou leia-me, não pergunta: não decide nada.
 const TEXTO_CURTO: usize = 400;
 
@@ -1472,7 +1472,7 @@ fn pilotar(mesa: Option<usize>, job: Option<usize>, raiz: u32, estado: Arc<Estad
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(topo, Some(&mut pid));
                 if let Some(c) = caminho_do_processo(pid).filter(|c| modo != Modo::Runtime && e_redistribuivel(c)) {
-                    anotar(&format!("[{nome}] fechei {} (redistribuível: o que faltar, o Tungsten instala depois)", c.display()));
+                    anotar(&format!("[{nome}] fechei {} (redistribuível: o que faltar, o Matrix instala depois)", c.display()));
                     encerrar(pid);
                     vida = Instant::now();
                     continue;
@@ -1861,7 +1861,7 @@ mod testes {
             b("Next >"),
             b("Cancel"),
         ]);
-        assert_eq!(decidir(&cliente, None, &m), Some(Acao::Escrever(2, "Tungsten".into())));
+        assert_eq!(decidir(&cliente, None, &m), Some(Acao::Escrever(2, "Matrix".into())));
         let oferta = tela("Setup", vec![texto("Install the Yandex Browser and make Yandex your home page?"), b("Yes"), b("No")]);
         assert_eq!(decidir(&oferta, None, &m), Some(Acao::Apertar(2)));
         let so = tela("Setup", vec![texto("This program needs a 64-bit operating system. Continue anyway?"), b("Yes"), b("No")]);
@@ -1949,7 +1949,7 @@ mod testes {
         let m = Memoria::default();
         let antes = pagina("C:\\Program Files (x86)\\SquareEnix\\FINAL FANTASY XIV - A Realm Reborn");
         assert_eq!(decidir(&antes, destino, &m), Some(Acao::Apertar(3)), "o Procurar");
-        assert_eq!(decidir(&antes, None, &m), Some(Acao::Apertar(5)), "sem pasta da Tungsten, segue");
+        assert_eq!(decidir(&antes, None, &m), Some(Acao::Apertar(5)), "sem pasta do Matrix, segue");
         let pedida = Memoria { pasta_pedida: true, ..Default::default() };
         assert_eq!(decidir(&antes, destino, &pedida), Some(Acao::Apertar(5)), "uma vez só: nada de vaivém");
         assert_eq!(decidir(&pagina("D:\\Jogos\\FFXIV"), destino, &m), Some(Acao::Apertar(5)), "já é a pasta");

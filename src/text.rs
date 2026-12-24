@@ -64,7 +64,11 @@ pub struct FontKey {
 /// estrada e por isso se lê de longe, com algarismos de largura fixa. Vai dentro do
 /// executável e só existe neste processo; sem ela, o Segoe UI desenha no lugar.
 pub const FAMILIA: &str = "Tungsten Sans";
-const LETRAS: [&[u8]; 7] = [
+/// Os títulos do tema Matrix: a Chakra Petch (OFL), de cantos cortados, montada por
+/// `montar_titulo.py`. Cada peso é uma família.
+pub const TITULO: &str = "Vitrine Titulo";
+pub const TITULO_FORTE: &str = "Vitrine Titulo Forte";
+const LETRAS: [&[u8]; 9] = [
     include_bytes!("../assets/console/fontes/tungsten-sans-regular.ttf"),
     include_bytes!("../assets/console/fontes/tungsten-sans-medium.ttf"),
     include_bytes!("../assets/console/fontes/tungsten-sans-semibold.ttf"),
@@ -75,6 +79,8 @@ const LETRAS: [&[u8]; 7] = [
     // dos textos e a forte dos títulos, no peso que a dash do console usa.
     include_bytes!("../assets/console/fontes/tungsten-ps-fina.ttf"),
     include_bytes!("../assets/console/fontes/tungsten-ps-forte.ttf"),
+    include_bytes!("../assets/console/fontes/titulo-media.ttf"),
+    include_bytes!("../assets/console/fontes/titulo-forte.ttf"),
 ];
 
 /// O GDI só junta Regular e Bold numa família: os pesos do meio são famílias à parte, e

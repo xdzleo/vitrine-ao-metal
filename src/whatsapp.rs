@@ -713,7 +713,7 @@ fn tratar(evento: &Event, cliente: &Arc<Client>, ev: &mpsc::UnboundedSender<Ev>)
             let _ = ev.send(Ev::Caiu("O WhatsApp suspendeu esta conta temporariamente.".into()));
         }
         Event::ClientOutdated(_) => {
-            let _ = ev.send(Ev::Caiu("O WhatsApp pede uma versão mais nova do Tungsten.".into()));
+            let _ = ev.send(Ev::Caiu("O WhatsApp pede uma versão mais nova do Matrix.".into()));
         }
         Event::LoggedOut(_) => {
             let _ = ev.send(Ev::Desconectado("Este PC foi desconectado no celular.".into()));

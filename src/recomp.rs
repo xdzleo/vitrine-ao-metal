@@ -941,12 +941,12 @@ fn achar(m: &Manifesto, titulo: &str, candidatos: &[(String, PathBuf)], steam: &
         }
         for d in std::iter::successors(Some(dir.as_path()), |d| d.parent()).take(3) {
             if confere(d, files) {
-                return Some((d.to_path_buf(), "Biblioteca do Tungsten".into()));
+                return Some((d.to_path_buf(), "Biblioteca do Matrix".into()));
             }
         }
         for d in subpastas(&dir, 2, 60) {
             if confere(&d, files) {
-                return Some((d, "Biblioteca do Tungsten".into()));
+                return Some((d, "Biblioteca do Matrix".into()));
             }
         }
     }
@@ -1141,9 +1141,9 @@ impl Indice {
         for (nome, caminho) in candidatos.iter().filter(|(_, c)| !dentro(c, fora)) {
             if caminho.is_file() {
                 i.por(caminho.clone(), nome, None);
-                if let Some(d) = caminho.parent() { i.pastas.push((d.to_path_buf(), fichas_limpas(nome), "Biblioteca do Tungsten")) }
+                if let Some(d) = caminho.parent() { i.pastas.push((d.to_path_buf(), fichas_limpas(nome), "Biblioteca do Matrix")) }
             } else {
-                i.pastas.push((caminho.clone(), fichas_limpas(nome), "Biblioteca do Tungsten"));
+                i.pastas.push((caminho.clone(), fichas_limpas(nome), "Biblioteca do Matrix"));
             }
         }
         for raiz in comuns {

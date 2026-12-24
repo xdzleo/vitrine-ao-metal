@@ -1604,7 +1604,7 @@ fn levantar_uma_vez(jogo_ficha: &Jogo, modo: ModoXbox, cancelar: &Option<Cancela
     } else if modo != ModoXbox::Local && xbox_fonte.is_none() && lev.aviso.is_empty() {
         lev.aviso = match nuvem {
             None if std::env::var_os("VITRINE_XODUS_CLI").is_none() && crate::xbox_loja::ferramenta().is_none() =>
-                "o xodus-cli não está ao lado do Tungsten: reinstale para ter os saves do Xbox".into(),
+                "o xodus-cli não está ao lado do Matrix: reinstale para ter os saves do Xbox".into(),
             None => "sem conta do Xbox conectada (ou ela não respondeu): entre em Configurações › Xbox".into(),
             Some(n) if sem_par && da_loja => format!("este jogo ainda não tem save na nuvem da conta {}: o primeiro save feito aqui sobe sozinho", n.conta),
             // Na conta, mas só como título de conquistas (jogo de PC de fora da loja, ou de 360).

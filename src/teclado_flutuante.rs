@@ -419,6 +419,7 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn cor(r: u8, g: u8, b: u8) -> COLORREF {
+    let [r, g, b] = crate::matrix::da_janela([r, g, b]);
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
 }
 

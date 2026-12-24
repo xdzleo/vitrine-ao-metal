@@ -163,7 +163,7 @@ pub fn exemplo() -> Earned {
     Earned {
         key: "teste-galeria".into(),
         title: "Primeira vitória".into(),
-        description: "Assim o Tungsten avisa uma conquista nova.".into(),
+        description: "Assim o Matrix avisa uma conquista nova.".into(),
         icon_url: String::new(),
         xbox_title: None,
         xbox_account: String::new(),

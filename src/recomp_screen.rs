@@ -90,7 +90,7 @@ pub fn situacao(l: &Linha) -> (String, Color) {
         return ("Sem dados".into(), glass::FAINT);
     }
     if l.sem_windows {
-        return (if l.motivo.is_empty() { "Sem versão pronta para Windows" } else { "Fora do Tungsten" }.into(), glass::FAINT);
+        return (if l.motivo.is_empty() { "Sem versão pronta para Windows" } else { "Fora do Matrix" }.into(), glass::FAINT);
     }
     if l.copia.is_empty() && l.precisa_copia {
         return ("Falta a cópia".into(), glass::SOFT);
@@ -886,11 +886,11 @@ fn folha_baixar(list: &mut QuadList, atlas: &Atlas, fonts: &crate::layout::Fonts
 pub(crate) fn textos_do_aviso(l: &Linha) -> [String; 4] {
     let repo = &l.repo;
     let o_que = match l.modo {
-        Modo::Ocarina => format!("O Tungsten baixa o instalador oficial (github.com/{repo}) e compila o jogo com as ferramentas portáteis do pacote."),
-        Modo::Codigo => format!("O Tungsten baixa o código do port (github.com/{repo}) e roda o script de setup dele, com a permissão de administrador do Tungsten."),
-        Modo::Pacote => format!("O Tungsten baixa o pacote pronto para Windows da release do projeto (github.com/{repo}) e o abre na pasta do port. Nada é compilado."),
-        Modo::Instalador => format!("O Tungsten baixa o pacote da release (github.com/{repo}) e abre o instalador do próprio projeto, com a permissão de administrador do Tungsten. Siga as etapas na janela dele."),
-        Modo::Preparo => format!("O Tungsten baixa o pacote da release (github.com/{repo}) e roda o preparo do projeto, sem janela: ele baixa as próprias ferramentas e monta o jogo no seu PC a partir da sua cópia."),
+        Modo::Ocarina => format!("O Matrix baixa o instalador oficial (github.com/{repo}) e compila o jogo com as ferramentas portáteis do pacote."),
+        Modo::Codigo => format!("O Matrix baixa o código do port (github.com/{repo}) e roda o script de setup dele, com a permissão de administrador do Matrix."),
+        Modo::Pacote => format!("O Matrix baixa o pacote pronto para Windows da release do projeto (github.com/{repo}) e o abre na pasta do port. Nada é compilado."),
+        Modo::Instalador => format!("O Matrix baixa o pacote da release (github.com/{repo}) e abre o instalador do próprio projeto, com a permissão de administrador do Matrix. Siga as etapas na janela dele."),
+        Modo::Preparo => format!("O Matrix baixa o pacote da release (github.com/{repo}) e roda o preparo do projeto, sem janela: ele baixa as próprias ferramentas e monta o jogo no seu PC a partir da sua cópia."),
     };
     let detalhe = match l.modo {
         Modo::Ocarina => "Experimental. Usa sua cópia 1.1.1; reserve 40 GB livres e de 30 minutos a 2 horas. A janela do instalador mostra o andamento.".to_string(),

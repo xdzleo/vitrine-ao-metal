@@ -122,7 +122,7 @@ pub unsafe fn check(t: &Target) -> std::result::Result<(), String> {
     let theirs = integrity(p.0).ok_or("Não foi possível verificar a permissão do aplicativo.")?;
     if theirs > mine {
         return Err(
-            "O aplicativo tem privilégios superiores aos do Tungsten. Abra-o na sessão normal."
+            "O aplicativo tem privilégios superiores aos do Matrix. Abra-o na sessão normal."
                 .into(),
         );
     }

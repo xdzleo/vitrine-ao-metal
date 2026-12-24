@@ -1,4 +1,4 @@
-# Instalação da Vitrine
+# Instalação do Matrix
 
 Execute `Vitrine-1.7.0-Setup.exe` e aceite a solicitação do Windows. O destino
 padrão é `C:\Program Files\Vitrine`, para todos os usuários do computador.
@@ -18,7 +18,7 @@ x86-64-v3/AVX2 e GPU/driver DirectX 12.
 - `licenses`: licenças e origem dos recursos de terceiros.
 - `BUILD.json`: versão, commit e hashes dos arquivos instalados.
 
-O menu Iniciar recebe Vitrine, Recuperação da Vitrine e o guia; o atalho na área de trabalho é opcional.
+O menu Iniciar recebe Matrix, Recuperação do Matrix e o guia; o atalho na área de trabalho é opcional.
 O instalador registra `HKLM\Software\Vitrine`, o App Paths de `vitrine.exe` e
 `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\Vitrine.Dashboard_is1`.
 O App Paths e os atalhos apontam ao supervisor, que abre o dashboard por caminho absoluto.
@@ -29,7 +29,7 @@ O aplicativo aparece em Configurações → Aplicativos → Aplicativos instalad
 Execute o Setup da próxima versão: o identificador de instalação permanece
 o mesmo e os arquivos do aplicativo são atualizados no destino existente.
 Encerre o jogo antes de atualizar a dashboard. O instalador usa o mecanismo
-do Windows para detectar arquivos da Vitrine em uso, sem encerrar jogos por nome.
+do Windows para detectar arquivos do Matrix em uso, sem encerrar jogos por nome.
 
 Desinstale por Aplicativos instalados. Só os arquivos registrados na instalação
 são removidos. Configurações, contas e caches ficam em `%LOCALAPPDATA%\Vitrine`;
@@ -53,4 +53,4 @@ Build: `cargo build --release --bins`, seguido de
 O script exige árvore limpa e verifica assinatura Microsoft, versão do binário,
 subsistema gráfico e hashes das artes. Inno Setup 7 é necessário.
 `--smoke-test --allow-dirty` produz uma identidade de teste separada, usada
-por `scripts/installer-smoke.py`, sem alterar o registro da Vitrine real.
+por `scripts/installer-smoke.py`, sem alterar o registro do Matrix de verdade.

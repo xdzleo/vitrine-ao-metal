@@ -833,8 +833,8 @@ async fn servico_web(http: &reqwest::Client, metodo: &str, corpo: Escreve) -> Op
 /// O QR e a espera pelo celular. O código troca sozinho de tempos em tempos.
 async fn pelo_qr(http: reqwest::Client, vez: u64, ev: mpsc::UnboundedSender<Ev>) {
     let fim = |m: &str| { let _ = ev.send(Ev::QrFim(vez, m.into())); };
-    let aparelho = Escreve::new().bytes(1, "Tungsten").num(2, 1).num(3, 20);
-    let Some((1, b)) = servico_web(&http, "BeginAuthSessionViaQR", Escreve::new().bytes(1, "Tungsten").num(2, 1).msg(3, aparelho).bytes(4, "Unknown")).await
+    let aparelho = Escreve::new().bytes(1, "Matrix").num(2, 1).num(3, 20);
+    let Some((1, b)) = servico_web(&http, "BeginAuthSessionViaQR", Escreve::new().bytes(1, "Matrix").num(2, 1).msg(3, aparelho).bytes(4, "Unknown")).await
         else { return fim("a Steam não gerou o código: tente de novo em instantes") };
     let url = |v: Option<Valor>| v.map(|v| v.texto()).filter(|u| u.starts_with("https://s.team/"));
     let (Some(mut cliente), Some(numero), Some(u)) = (campo(&b, 1).map(|v| v.num()), campo(&b, 3).map(|v| v.bytes().to_vec()), url(campo(&b, 2)))

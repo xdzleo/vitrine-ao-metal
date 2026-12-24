@@ -286,7 +286,7 @@ fn mostrar_rune(estilo: Estilo, earned: &Earned) -> bool {
 /// A gota líquida no instante `t` (segundos desde que apareceu), em coordenadas da janela.
 pub fn draw(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, earned: &Earned, icon: i32, t: f32, scale: f32) {
     let s = |v: f32| v * scale;
-    let accent: Color = crate::layout::HOME_ACCENT;
+    let accent: Color = crate::matrix::acento();
     let xbox = rgb(0x107c10);
     let ink = glass::INK;
     let white = glass::WHITE;

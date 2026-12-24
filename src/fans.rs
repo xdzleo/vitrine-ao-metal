@@ -67,7 +67,7 @@ pub fn save(c: Choice) {
     let path = file();
     if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
     let tmp = path.with_extension("parcial");
-    let text = format!("# Ventoinhas do Tungsten. 0 = automatico da BIOS; senao, % fixo.\nbomba={}\nfans={}\n", c.pump, c.fans);
+    let text = format!("# Ventoinhas do Matrix. 0 = automatico da BIOS; senao, % fixo.\nbomba={}\nfans={}\n", c.pump, c.fans);
     if std::fs::write(&tmp, text).is_ok() { let _ = std::fs::rename(&tmp, &path); }
 }
 
@@ -185,7 +185,7 @@ pub fn view(s: Option<&shared::Snapshot>, helper_status: &str, rival: Option<&st
     v.ok = s.fan_state == shared::FANS_OK;
     v.note = match s.fan_state {
         shared::FANS_NO_DRIVER => "O PawnIO não deixou o ajudante falar com a placa.".into(),
-        shared::FANS_NO_CHIP => "O chip de ventoinhas desta placa não é um que o Tungsten conhece.".into(),
+        shared::FANS_NO_CHIP => "O chip de ventoinhas desta placa não é um que o Matrix conhece.".into(),
         shared::FANS_SAFETY => format!("CPU acima de {:.0} °C: tudo a 100% até ela voltar a {:.0} °C.", shared::SAFE_HOT_C, shared::SAFE_BACK_C),
         _ => match rival {
             Some(r) => format!("O {r} está aberto e manda nas mesmas ventoinhas: feche-o, senão os dois brigam."),

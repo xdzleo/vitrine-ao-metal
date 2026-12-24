@@ -63,7 +63,7 @@ impl Provedor {
     }
     pub fn frase(self) -> &'static str {
         match self {
-            Self::GoogleDrive => "Entre pelo navegador. O Tungsten só enxerga os arquivos que ele mesmo criar no seu Drive.",
+            Self::GoogleDrive => "Entre pelo navegador. O Matrix só enxerga os arquivos que ele mesmo criar no seu Drive.",
             Self::OneDrive => "Entre com a conta Microsoft pelo navegador.",
             Self::Dropbox | Self::Box | Self::PCloud => "Entre com a sua conta pelo navegador.",
             Self::Mega => "Digite o e-mail e a senha. Conta com verificação em duas etapas não entra por aqui.",
@@ -487,9 +487,9 @@ fn ambiente_do_login(c: &Conexao) -> Vec<(String, String)> {
     v
 }
 
-const PAGINA: &str = r#"<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Tungsten</title>
+const PAGINA: &str = r#"<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Matrix</title>
 <style>body{margin:0;height:100vh;display:grid;place-items:center;background:#0e0f13;color:#f3f3f5;font:20px/1.5 "Segoe UI",sans-serif;text-align:center}h1{font-weight:600;margin:0 0 8px}p{color:#a9abb5;margin:0;max-width:34em}</style>
-<div>{{ if .OK }}<h1>Conta conectada</h1><p>Pode fechar esta página e voltar ao Tungsten.</p>{{ else }}<h1>Não conectou</h1><p>{{ .Description }}</p><p>Volte ao Tungsten e tente de novo.</p>{{ end }}</div></html>
+<div>{{ if .OK }}<h1>Conta conectada</h1><p>Pode fechar esta página e voltar ao Matrix.</p>{{ else }}<h1>Não conectou</h1><p>{{ .Description }}</p><p>Volte ao Matrix e tente de novo.</p>{{ end }}</div></html>
 "#;
 
 /* ------------------------------------------------------------------ */
