@@ -183,7 +183,7 @@ pub fn downloads(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, lib: &Librar
             |t, i, y, fim| um_download(t, lib, &ui.downloads[i], y, fim));
         let com_y = ui.downloads[sel].do_y().map_or(String::new(), |y| format!("     [Y] {y}"));
         let com_y = format!("[A] Pausar ou retomar     [X] Cancelar{com_y}     [LB] [RB] Pasta");
-        atalhos(t, if ui.downloads[sel].na_steam() { "[A] Abrir na Steam     [LB] [RB] Pasta" } else if ui.download_confirm != 0 { "[X] De novo para cancelar     [A] Manter" } else { &com_y });
+        atalhos(t, if ui.download_confirm != 0 { "[X] De novo para cancelar     [A] Manter" } else { &com_y });
         entra(t, at);
     });
 }

@@ -1505,10 +1505,8 @@ pub struct DownloadRow {
 impl DownloadRow {
     /// O que o Y faz nesta linha.
     pub fn do_y(&self) -> Option<&'static str> { self.primeiro.map(|sim| if sim { "Tirar prioridade" } else { "Baixar primeiro" }) }
-    /// Quem baixa é o cliente Steam (ver `steam_loja_linhas`).
-    pub fn da_steam(&self) -> bool { self.tamanho.starts_with("Steam · ") }
-    /// E ainda não acabou: pausar, retomar e cancelar é na janela dela.
-    pub fn na_steam(&self) -> bool { self.da_steam() && !matches!(self.cor, 1 | 2) }
+    /// Quem baixa é o cliente Steam (ver `steam_loja_linhas`) e o download está pausado nela.
+    pub fn parada_na_steam(&self) -> bool { self.tamanho.starts_with("Steam · ") && self.rotulo == "PAUSADA" }
 }
 
 /// O que a tela de downloads pede ao laço.
@@ -2656,8 +2654,8 @@ pub(crate) fn acoes_ficha(library: &Library, game: usize, ui: &UiState) -> Acoes
         Source::Xbox if baixando_loja => "Pausar",
         Source::Xbox if pela_loja && library.baixando.get(game) == Some(&crate::library::INSTALADO) => "Jogar",
         Source::Xbox if pela_loja => "Baixar",
-        Source::Steam if baixando_steam && ui.downloads.iter().any(|d| d.cor == 3 && d.alvo == library.target(game)) => "Abrir na Steam",
-        Source::Steam if baixando_steam => "Baixando…",
+        Source::Steam if baixando_steam && ui.downloads.iter().any(|d| d.alvo == library.target(game) && d.parada_na_steam()) => "Retomar",
+        Source::Steam if baixando_steam => "Pausar",
         Source::Steam if pela_steam => "Baixar",
         Source::Local => match rotulo_local(library.target(game)) {
             "INSTALAR" => "Instalar",

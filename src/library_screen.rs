@@ -1204,9 +1204,7 @@ pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: 
     list.shift_fade(at, 0.0, (1.0 - p) * 28.0 * s, p);
 
     let com_y;
-    let hints = if ui.downloads.get(ui.download_sel).is_some_and(|l| l.na_steam()) {
-        "[A] Abrir na Steam   [LB] [RB] Pasta   [B] Voltar"
-    } else if ui.download_confirm != 0 {
+    let hints = if ui.download_confirm != 0 {
         "[X] De novo para cancelar   [A] Manter"
     } else {
         com_y = match ui.downloads.get(ui.download_sel).and_then(|l| l.do_y()) {

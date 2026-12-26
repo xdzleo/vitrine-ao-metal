@@ -1047,7 +1047,7 @@ fn pares_texto(pares: u32) -> String {
 }
 
 /// "13,8%": num jogo de 60 GB, uma casa decimal é a diferença entre parado e andando.
-fn percentual_texto(fracao: f32) -> String {
+pub fn percentual_texto(fracao: f32) -> String {
     format!("{:.1}%", fracao.clamp(0.0, 1.0) * 100.0).replace('.', ",")
 }
 
