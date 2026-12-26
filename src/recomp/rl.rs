@@ -408,10 +408,7 @@ async fn pacote(c: &reqwest::Client, p: &Port) -> Result<(String, String, String
 
 /// O pacote como a release o tem AGORA: pelo nome do catálogo, ou pelo padrão dele.
 async fn pacote_da_release(c: &reqwest::Client, p: &Port) -> Result<(String, String, String), String> {
-    let mut url = reqwest::Url::parse(&format!("https://api.github.com/repos/{}/releases/tags/", p.repo)).map_err(|e| e.to_string())?;
-    url.path_segments_mut().map_err(|_| "endereço inválido")?.pop_if_empty().push(&p.tag);
-    let json = texto(c, url.as_str()).await.ok_or("O GitHub não respondeu agora (limite de consultas por hora); tente de novo em alguns minutos.")?;
-    let r: Value = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+    let r = crate::github::da_tag(c, &p.repo, &p.tag).await?;
     escolher_pacote(&r, p).ok_or_else(|| format!("A release {} não tem o pacote {}.", p.tag, p.pacote()))
 }
 

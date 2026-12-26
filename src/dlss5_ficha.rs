@@ -155,7 +155,7 @@ const NR: &str = "nvngx_dlssnr.dll";
 
 /// Uma versão conhecida e conferida, para quando o GitHub não disser qual é a mais nova.
 const UPLIFT_CERTO: (&str, &str, &str) = ("2.1.0", "https://github.com/ghostinthecamera/GITC-Uplift/releases/download/v2.1.0/GITC-Uplift-2.1.0.zip", "f10f4a6d5f6c1b41b19971172d5b69d26cad5ad70afa1e2c2d433097672d73e9");
-const UPLIFT_NOVO: &str = "https://api.github.com/repos/ghostinthecamera/GITC-Uplift/releases/latest";
+const UPLIFT_NOVO: &str = "ghostinthecamera/GITC-Uplift";
 const LAUNCHPAD: &str = "https://github.com/martymcmodding/iMMERSE/archive/refs/heads/main.zip";
 
 struct DllNr { pasta: &'static str, url: &'static str, tamanho: u64, sha: &'static str }
@@ -225,7 +225,7 @@ fn uplift_pronto() -> Result<(PathBuf, String), String> {
     let raiz = guardados().join("uplift");
     let inteira = |d: &Path| DO_UPLIFT.iter().all(|f| d.join(f).is_file());
     let numero = |v: &str| v.split('.').filter_map(|x| x.parse().ok()).collect::<Vec<u32>>();
-    let novo = Cliente::novo().and_then(|c| c.texto(UPLIFT_NOVO, None)).and_then(|t| mais_novo(&t));
+    let novo = crate::github::ultima_ja(UPLIFT_NOVO).ok().and_then(|v| mais_novo(&v.to_string()));
     let guardada = || std::fs::read_dir(&raiz).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| inteira(d))
         .filter_map(|d| { let v = d.file_name()?.to_string_lossy().into_owned(); Some((numero(&v), d, v)) }).max().map(|(_, d, v)| (d, v));
     if novo.is_none() { if let Some(g) = guardada() { return Ok(g); } }

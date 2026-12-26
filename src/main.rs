@@ -117,6 +117,7 @@ mod camada;
 mod tela_cheia;
 mod perfil;
 mod g_estimado;
+mod github;
 mod aparelhos;
 mod jogo_sem_foco;
 mod retomar;

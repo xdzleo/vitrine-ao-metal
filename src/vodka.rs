@@ -230,8 +230,7 @@ impl Http {
         })
     }
     fn ultima(&self) -> Result<Versao, String> {
-        let corpo = self.bytes(&format!("https://api.github.com/repos/{REPOSITORIO}/releases/latest"))?;
-        let json: serde_json::Value = serde_json::from_slice(&corpo).map_err(|_| "a resposta do GitHub não é a esperada".to_string())?;
+        let json = self.rt.block_on(crate::github::ultima(&self.c, REPOSITORIO))?;
         versao_de(&json).ok_or_else(|| format!("a última versão não traz {ZIP} e {SOMAS}"))
     }
 }

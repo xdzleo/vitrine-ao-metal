@@ -27,6 +27,9 @@ struct Asset {
     name: String,
     size: u64,
     digest: Option<String>,
+    /// O endereço público, quando a versão veio da página e não da API.
+    #[serde(skip)]
+    url: Option<String>,
 }
 #[derive(Clone, Deserialize)]
 struct Release {
@@ -43,6 +46,27 @@ pub struct Client {
 // PELO NÚMERO, E NÃO PELO NOME: o repositório pode mudar de nome, e aqui nenhum redirecionamento
 // é seguido. As versões até a 3.1 usam o nome antigo.
 const REPO: &str = "https://api.github.com/repositories/1359456543";
+const REPO_PUBLICO: &str = "xdzleo/matrix";
+/// A mesma consulta pela página pública, para quando a cota da API acabou: ela é da internet
+/// inteira da casa. O SHA-256 do pacote vem dela, e o download é conferido igual.
+async fn da_pagina() -> Option<Release> {
+    let c = reqwest::Client::builder().user_agent("Vitrine-Updater").connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(30)).build().ok()?;
+    let v = crate::github::ultima_da_pagina(&c, REPO_PUBLICO).await?;
+    let mut release = Release { tag_name: v["tag_name"].as_str()?.into(), draft: false, prerelease: false, assets: Vec::new() };
+    for a in v["assets"].as_array()?.iter().filter(|a| a["name"].as_str().is_some_and(|n| n.ends_with("-Dashboard.zip"))) {
+        let (url, digest) = (a["browser_download_url"].as_str()?, a["digest"].as_str()?);
+        let cabeca = c.head(url).header("Accept-Encoding", "identity").send().await.ok()?.error_for_status().ok()?;
+        release.assets.push(Asset {
+            // Só dá nome ao arquivo guardado: o começo da soma serve.
+            id: u64::from_str_radix(digest.strip_prefix("sha256:")?.get(..15)?, 16).ok()?,
+            name: a["name"].as_str()?.into(),
+            size: cabeca.headers().get(reqwest::header::CONTENT_LENGTH)?.to_str().ok()?.parse().ok()?,
+            digest: Some(digest.into()),
+            url: Some(url.into()),
+        });
+    }
+    Some(release)
+}
 fn credential() -> PathBuf {
     // Segredo da conta: fica sempre na pasta do usuário, nunca em Program Files.
     store::user_root().join("github.dpapi")
@@ -214,20 +238,24 @@ impl Client {
             .send()
             .await
             .map_err(|_| "Não foi possível consultar o GitHub")?;
-            check_status(response.status())?;
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|_| "Consulta interrompida")?
-            {
-                if bytes.len() + chunk.len() > 2 * 1024 * 1024 {
-                    return Err("Resposta do GitHub grande demais".into());
+            let sem_cota = matches!(response.status().as_u16(), 403 | 429);
+            let release: Release = if let Some(r) = if sem_cota { da_pagina().await } else { None } {
+                r
+            } else {
+                check_status(response.status())?;
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .map_err(|_| "Consulta interrompida")?
+                {
+                    if bytes.len() + chunk.len() > 2 * 1024 * 1024 {
+                        return Err("Resposta do GitHub grande demais".into());
+                    }
+                    bytes.extend_from_slice(&chunk);
                 }
-                bytes.extend_from_slice(&chunk);
-            }
-            let release: Release =
-                serde_json::from_slice(&bytes).map_err(|_| "Resposta de versão inválida")?;
+                serde_json::from_slice(&bytes).map_err(|_| "Resposta de versão inválida")?
+            };
             let version = release
                 .tag_name
                 .strip_prefix('v')
@@ -263,10 +291,15 @@ impl Client {
         // Immutable asset id prevents path injection from a remote filename.
         let file = root.join(format!("asset-{}.zip", asset.id));
         if !file.is_file() || store::sha256(&file)? != digest.to_ascii_lowercase() {
-            let mut response = request(
-                format!("{REPO}/releases/assets/{}", asset.id),
-                "application/octet-stream",
-            )
+            // Pelo endereço público, a chave da conta não vai junto.
+            let pedido = match &asset.url {
+                Some(url) => client.get(url).header("Accept-Encoding", "identity"),
+                None => request(
+                    format!("{REPO}/releases/assets/{}", asset.id),
+                    "application/octet-stream",
+                ),
+            };
+            let mut response = pedido
             .send()
             .await
             .map_err(|_| "Não foi possível baixar o pacote")?;
@@ -493,9 +526,20 @@ mod tests {
             name: "Vitrine-1.8.0-Dashboard.zip".into(),
             size: store::MAX_PACKAGE + 1,
             digest: None,
+            url: None,
         });
         assert!(package(&r).is_err());
         r.assets[0].size = 10;
         assert!(package(&r).is_ok());
+    }
+    /// Com a rede: a versão publicada, pela página, com o pacote que a API também mostra.
+    #[test]
+    #[ignore = "consulta o GitHub"]
+    fn a_pagina_serve_quando_a_cota_acaba() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let r = rt.block_on(da_pagina()).unwrap();
+        let a = package(&r).unwrap();
+        println!("{} {} {} {:?}", r.tag_name, a.name, a.size, a.digest);
+        assert!(a.size > 50_000_000 && a.url.is_some());
     }
 }

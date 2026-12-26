@@ -1219,10 +1219,7 @@ async fn texto(c: &reqwest::Client, url: &str) -> Option<String> {
 
 /// A release mais nova que tem `launcher/launcher.json`, e o manifesto dela.
 async fn release(c: &reqwest::Client, repo: &str) -> Option<(String, Manifesto)> {
-    let lista = texto(c, &format!("https://api.github.com/repos/{repo}/releases?per_page=5")).await?;
-    let lista: Vec<serde_json::Value> = serde_json::from_str(&lista).ok()?;
-    for r in lista.iter().filter(|r| !r["draft"].as_bool().unwrap_or(false)) {
-        let Some(tag) = r["tag_name"].as_str() else { continue };
+    for tag in crate::github::etiquetas(c, repo).await.ok()?.iter().take(5) {
         if let Some(j) = texto(c, &format!("https://raw.githubusercontent.com/{repo}/{tag}/launcher/launcher.json")).await {
             if let Ok(m) = serde_json::from_str::<Manifesto>(&j) {
                 return Some((tag.to_string(), m));
@@ -1248,21 +1245,22 @@ async fn release_pronta(c: &reqwest::Client, repo: &str, asset: &str) -> Result<
     if asset.is_empty() {
         return Ok(None);
     }
-    let lista = texto(c, &format!("https://api.github.com/repos/{repo}/releases?per_page=5")).await.ok_or(())?;
-    let lista: Vec<serde_json::Value> = serde_json::from_str(&lista).map_err(|_| ())?;
-    Ok(lista.iter().filter(|r| !r["draft"].as_bool().unwrap_or(false)).find_map(|r| {
-        let tag = r["tag_name"].as_str()?;
-        let a = r["assets"].as_array().into_iter().flatten().find(|a| {
+    for tag in crate::github::etiquetas(c, repo).await.map_err(|_| ())?.iter().take(5) {
+        let r = crate::github::da_tag(c, repo, tag).await.map_err(|_| ())?;
+        let pacote = r["assets"].as_array().into_iter().flatten().find(|a| {
             let n = a["name"].as_str().unwrap_or("");
             n.contains(asset) && n.to_ascii_lowercase().ends_with(".zip")
-        })?;
-        Some(PacotePronto {
-            tag: tag.to_string(),
+        }).and_then(|a| Some(PacotePronto {
+            tag: tag.clone(),
             nome: a["name"].as_str()?.to_string(),
             url: a["browser_download_url"].as_str()?.to_string(),
             sha: a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).unwrap_or("").to_ascii_lowercase(),
-        })
-    }))
+        }));
+        if pacote.is_some() {
+            return Ok(pacote);
+        }
+    }
+    Ok(None)
 }
 
 /// A ROM (ou o disco) dentro da cópia: o próprio arquivo, ou o da pasta que casa com o jogo.
@@ -2734,6 +2732,18 @@ mod tests {
         assert_eq!(nome(i.achar(&port("Bloodborne", "PlayStation 4", "folder", &["eboot.bin"]))).as_deref(), Some("Bloodborne"));
         assert_eq!(i.achar(&port("Bloodborne", "PlayStation 4", "folder", &["param.sfo"])), None);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// O catálogo inteiro, com quase cem projetos: mais do que a cota da API deixa por hora.
+    #[test]
+    #[ignore = "consulta o GitHub"]
+    fn o_catalogo_inteiro_responde() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let t = std::time::Instant::now();
+        let (itens, colheita) = rt.block_on(baixar_catalogo(Vec::new()));
+        println!("{} projetos, {} com versão, {:?}", itens.len(), itens.iter().filter(|i| !i.tag.is_empty()).count(), t.elapsed());
+        for i in itens.iter().filter(|i| i.tag.is_empty()) { println!("sem versão: {} (sem pacote: {})", i.entrada.repo, i.sem_pacote); }
+        if let Colheita::Parcial(n) = colheita { println!("sem resposta: {n}"); }
     }
 
     /// Baixa o catálogo de verdade do RecompLauncher e confere o Hookshot (o manifesto

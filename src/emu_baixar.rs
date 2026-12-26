@@ -185,9 +185,7 @@ fn publicado(system: System) -> Result<(String, String, Versao), String> {
         System::Switch2 => "zortos293/Lichii",
         _ => return Err("este console é do RetroArch".into()),
     };
-    let json: serde_json::Value =
-        serde_json::from_slice(&http(&format!("https://api.github.com/repos/{repo}/releases/latest"))?)
-            .map_err(|_| "resposta inesperada do GitHub")?;
+    let json = crate::github::ultima_ja(repo).map_err(|e| format!("{}: {e}", system.emulator()))?;
     let serve = |nome: &str| -> bool {
         let n = nome.to_ascii_lowercase();
         match system {
