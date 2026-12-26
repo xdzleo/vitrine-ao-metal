@@ -296,6 +296,18 @@ fn steam_game(path: &Path) -> Option<Game> {
     Some(jogo_da_steam(app_id, name, install_dir))
 }
 
+/// O manifesto deste jogo, ao lado do `common`: a Steam o apaga quando termina de desinstalar.
+pub fn manifesto_da_steam(g: &Game) -> Option<PathBuf> {
+    let common = g.install_dir.parent().filter(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("common")))?;
+    Some(common.parent()?.join(format!("appmanifest_{}.acf", g.app_id))).filter(|p| p.is_file())
+}
+
+/// O tamanho que a Steam anotou, sem percorrer a pasta (que pode estar em outro PC).
+pub fn tamanho_da_steam(g: &Game) -> Option<u64> {
+    let texto = std::fs::read_to_string(manifesto_da_steam(g)?).ok()?;
+    parse_vdf(&texto).into_iter().find(|p| p.key == "SizeOnDisk")?.value.parse().ok().filter(|t| *t > 0)
+}
+
 /// O jogo da Steam a partir do que só ela sabe: o resto sai do número.
 pub fn jogo_da_steam(app_id: u32, name: String, install_dir: PathBuf) -> Game {
     // "Sekiro™: Shadows Die Twice": a fonte não tem o ™, que virava um espaço

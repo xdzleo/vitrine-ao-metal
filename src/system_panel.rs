@@ -49,6 +49,8 @@ pub enum Action {
     Display(crate::display_mode::Mode),
     Network(crate::system_network::Network),
     Folder(String),
+    /// Tirar este jogo do disco, depois da pergunta.
+    Apagar(Box<crate::jogos_no_disco::Jogo>),
     /// Tratada pelo serviço do jogo remoto, não por esta fila.
     Remote(crate::remote_play::Action),
 }
@@ -65,7 +67,8 @@ pub struct Snapshot {
     pub page: Page,
     pub rows: Vec<Row>,
     pub message: String,
-    /// No armazenamento, os bytes livres e o total de cada linha.
+    /// No armazenamento, os bytes livres e o total de cada unidade. As linhas delas vêm primeiro,
+    /// na mesma ordem, e depois os jogos.
     pub discos: Vec<(u64, u64)>,
     /// Na inicialização, o que abre no login (ver `console_boot::ativo`).
     pub ativo: Option<bool>,
@@ -84,11 +87,15 @@ pub struct State {
     pub remote_login: crate::remote_play::LoginForm,
     pub remote_peer: bool,
     pub confirmation: Option<bool>,
+    /// O jogo a apagar, à espera da confirmação.
+    pub apagar: Option<Box<crate::jogos_no_disco::Jogo>>,
     /// Reiniciar ou desligar, à espera da confirmação.
     pub energia: Option<crate::console_model::PowerAction>,
     /// A página que as Configurações do tema Xbox pediram: o laço abre e pede as linhas.
     pub abrir: Option<Page>,
     pub approve: bool,
+    /// No armazenamento, a fatia da capa de cada jogo na placa (ver `jogos_no_disco::id_da_linha`).
+    pub capas: std::collections::HashMap<u64, i32>,
     pub page: Page,
     pub selected: usize,
     pub snapshot: Snapshot,
@@ -99,7 +106,17 @@ pub struct State {
 }
 impl State {
     /// Uma pergunta está por cima da página.
-    pub fn pergunta(&self) -> bool { self.confirmation.is_some() || self.update_confirmation.is_some() || self.energia.is_some() }
+    pub fn pergunta(&self) -> bool { self.confirmation.is_some() || self.update_confirmation.is_some() || self.energia.is_some() || self.apagar.is_some() }
+    /// O título, a explicação (até duas linhas) e o botão da pergunta aberta. A de energia é de cada tema.
+    pub fn texto_da_pergunta(&self) -> (String, String, &'static str) {
+        if let Some(j) = &self.apagar { return j.pergunta(); }
+        let (titulo, nota) = if self.update_confirmation.is_some() {
+            ("Reiniciar o painel e trocar a versão?", "Biblioteca e contas serão preservadas. A instalação original continua disponível.")
+        } else {
+            (if self.confirmation == Some(true) { "Usar esta conta como console?" } else { "Restaurar a interface anterior?" }, "A mudança vale no próximo login. Jogos e arquivos são preservados.")
+        };
+        (titulo.into(), nota.into(), "Confirmar")
+    }
     /// Põe as linhas novas, com o foco na mesma opção de antes.
     pub fn trocar(&mut self, novo: Snapshot) {
         if self.selected < EXTRA {
@@ -107,7 +124,9 @@ impl State {
                 crate::remote_play::selecao(&self.snapshot.rows, &novo.rows, self.selected)
             } else {
                 let chave = self.snapshot.rows.get(self.selected).map(|r| r.key.clone());
-                chave.and_then(|k| novo.rows.iter().position(|r| r.key == k)).unwrap_or(0)
+                // O jogo que acabou de sair: o foco fica no vizinho, e não volta ao topo da lista.
+                let vizinho = if novo.page == Page::Storage { self.selected.min(novo.rows.len().saturating_sub(1)) } else { 0 };
+                chave.and_then(|k| novo.rows.iter().position(|r| r.key == k)).unwrap_or(vizinho)
             };
         }
         (self.snapshot, self.busy) = (novo, false);
@@ -120,6 +139,7 @@ pub enum Command {
     UpdateToken(zeroize::Zeroizing<String>),
     Boot(bool),
     Read(Page),
+    Apagar(Box<crate::jogos_no_disco::Jogo>),
     Connect(crate::system_network::Network, zeroize::Zeroizing<String>),
     Display(crate::display_mode::Mode),
     /// Um download terminou com uma ROM nesta pasta: o emulador dela é instalado e
@@ -132,6 +152,8 @@ pub enum Command {
 }
 pub enum Event {
     Classics(Vec<crate::installed::Game>,Snapshot),
+    /// Uma remoção terminou, tendo dado certo ou não.
+    Apagado(Box<crate::jogos_no_disco::Jogo>,crate::jogos_no_disco::Fim),
     EmulatorsBack,
     /// O que está sendo feito por um jogo recém-baixado, para a barra de estado.
     Emulador(String),
@@ -228,6 +250,27 @@ impl Service {
                             }
                         });
                         continue;
+                    },
+                    Command::Apagar(_) if fixture=>Event::Message(Page::Storage,"Teste: nada foi apagado".into()),
+                    /* EM OUTRA THREAD, como os Clássicos: cem gigas ou o desinstalador de uma loja
+                     * levam minutos, e as outras páginas esperam por esta fila. */
+                    Command::Apagar(jogo)=>{
+                        let avisar=avisar(&events,hwnd);
+                        let _=std::thread::Builder::new().name("matrix-apagar".into()).spawn(move||{
+                            // Uma medição que terminasse agora poria a linha de volta como estava.
+                            LISTA_VEZ.fetch_add(1,std::sync::atomic::Ordering::AcqRel);
+                            let fim=crate::jogos_no_disco::tirar(&jogo,&|m|avisar(Event::Message(Page::Storage,m)));
+                            avisar(Event::Apagado(jogo,fim.clone()));
+                            listar_jogos(avisar,Some(fim.recado));
+                        });
+                        continue;
+                    },
+                    Command::Read(Page::Storage) if !fixture=>{
+                        let ja=ULTIMA.lock().unwrap_or_else(|e|e.into_inner()).clone();
+                        listar_jogos(avisar(&events,hwnd),None);
+                        let mut s=read(Page::Storage);
+                        if let Some(v)=ja{s=com_jogos(s,&v);}else{s.message="Procurando os jogos…".into();}
+                        Event::Snapshot(s)
                     },
                     Command::Audio(id) if fixture => {
                         fixture_output = id;
@@ -378,6 +421,56 @@ impl Service {
         self.rx.try_recv().ok()
     }
 }
+/// A última lista de jogos: a página volta com ela na hora, e a nova chega depois.
+static ULTIMA: std::sync::Mutex<Option<Vec<crate::jogos_no_disco::Jogo>>> = std::sync::Mutex::new(None);
+/// Só a última lista pedida é mostrada.
+static LISTA_VEZ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn avisar(events: &mpsc::Sender<Event>, hwnd: usize) -> impl Fn(Event) + Send + 'static {
+    let events = events.clone();
+    move |e| {
+        let _ = events.send(e);
+        unsafe { let _ = PostMessageW(HWND(hwnd as *mut _), WM_UPDATE, WPARAM(0), LPARAM(0)); }
+    }
+}
+
+/// Os jogos depois das unidades.
+fn com_jogos(mut s: Snapshot, v: &[crate::jogos_no_disco::Jogo]) -> Snapshot {
+    s.rows.truncate(s.discos.len());
+    s.rows.extend(v.iter().map(crate::jogos_no_disco::linha));
+    s.message = format!("{} · Aperte A num jogo para apagar, ou numa unidade para baixar nela", crate::jogos_no_disco::resumo(v));
+    s
+}
+
+/// Procura os jogos e os mede, longe da tela e da fila das outras páginas: a lista aparece
+/// assim que é sabida, e os tamanhos que faltam chegam depois. `recado`: o que dizer no lugar do
+/// texto de sempre (como terminou uma remoção).
+fn listar_jogos(avisar: impl Fn(Event) + Send + 'static, recado: Option<String>) {
+    use std::sync::atomic::Ordering::Acquire;
+    let minha = LISTA_VEZ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    let _ = std::thread::Builder::new().name("matrix-jogos-no-disco".into()).spawn(move || {
+        crate::prioridade::abaixo_da_tela();
+        let ainda = || LISTA_VEZ.load(Acquire) == minha;
+        let mostrar = |v: &[crate::jogos_no_disco::Jogo]| {
+            if !ainda() { return; }
+            *ULTIMA.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.to_vec());
+            let mut s = com_jogos(read(Page::Storage), v);
+            if let Some(r) = &recado { s.message = r.clone(); }
+            avisar(Event::Snapshot(s));
+        };
+        let fontes = crate::jogos_no_disco::fontes();
+        let mut v = crate::jogos_no_disco::montar(&fontes);
+        crate::jogos_no_disco::lembrar_tamanhos(&mut v);
+        crate::jogos_no_disco::ordenar(&mut v);
+        mostrar(&v);
+        if crate::jogos_no_disco::medir_todos(&mut v, &ainda) {
+            crate::jogos_no_disco::ordenar(&mut v);
+            mostrar(&v);
+        }
+        crate::jogos_no_disco::limpar_restos(&fontes.raizes);
+    });
+}
+
 pub fn read(page: Page) -> Snapshot {
     let mut snapshot = Snapshot {
         page,
@@ -586,8 +679,8 @@ pub fn draw(
     let body = atlas.font(fonts.chip);
     let small = atlas.font(fonts.micro);
     crate::settings_screen::draw_system(list, atlas, fonts, ui, w, h);
-    if ui.system.confirmation.is_some() || ui.system.update_confirmation.is_some() {
-        let enable = ui.system.confirmation.unwrap_or(false);
+    if ui.system.pergunta() && ui.system.energia.is_none() {
+        let (titulo, nota, sim) = ui.system.texto_da_pergunta();
         list.rect(0., 0., w, h, alpha(t.darker_background, 0.90), 0.);
         let left = w * 0.16;
         let top = h * 0.32;
@@ -606,26 +699,12 @@ pub fn draw(
             body,
             left + s(40.),
             top + s(45.),
-            if ui.system.update_confirmation.is_some() {
-                "Reiniciar o painel e trocar a versão?"
-            } else if enable {
-                "Usar esta conta como console?"
-            } else {
-                "Restaurar a interface anterior?"
-            },
+            &titulo,
             t.foreground,
         );
-        list.text(
-            small,
-            left + s(40.),
-            top + s(110.),
-            if ui.system.update_confirmation.is_some() {
-                "Biblioteca e contas serão preservadas. A instalação original continua disponível."
-            } else {
-                "A mudança vale no próximo login. Jogos e arquivos são preservados."
-            },
-            t.muted_text,
-        );
+        for (k, linha) in nota.lines().enumerate() {
+            list.text(small, left + s(40.), top + s(105. + 36. * k as f32), linha, t.muted_text);
+        }
         crate::console_layout::button(
             list,
             body,
@@ -647,7 +726,7 @@ pub fn draw(
             top + s(205.),
             width * 0.42,
             s(70.),
-            "Confirmar",
+            sim,
             ui.system.approve,
             true,
         );
@@ -665,6 +744,11 @@ fn sample(page: Page) -> Snapshot {
     }
     if page==Page::Emulators{return crate::emulators::Browser::default().run(crate::emulators::Work::Home).map(|v|v.snapshot).unwrap_or_default();}
     if page==Page::Remote{return crate::remote_play::fixture_snapshot();}
+    if page==Page::Storage{
+        const GB:u64=1<<30;
+        let disco=|raiz:&str,nome:&str|Row{key:raiz.into(),label:format!("{raiz}  {nome}"),detail:"Unidade de teste · Selecionar destino".into(),action:Action::Folder(crate::session_store::directory().join("TestGames").to_string_lossy().into_owned()),enabled:true};
+        return com_jogos(Snapshot{page,rows:vec![disco("C:\\","Sistema"),disco("Z:\\","Jogos")],discos:vec![(212*GB,931*GB),(1290*GB,3725*GB)],..Default::default()},&crate::jogos_no_disco::de_exemplo());
+    }
     let action = match page {
         Page::Emulators=>Action::Emulator(crate::emulators::Work::Home),
         Page::Remote=>Action::Remote(crate::remote_play::Action::Refresh),
@@ -676,12 +760,7 @@ fn sample(page: Page) -> Snapshot {
             height: 2160,
             hz: 120,
         }),
-        Page::Storage => Action::Folder(
-            crate::session_store::directory()
-                .join("TestGames")
-                .to_string_lossy()
-                .into_owned(),
-        ),
+        Page::Storage => Action::Folder(String::new()),
         Page::Network => Action::Network(crate::system_network::Network {
             interface: windows::core::GUID::zeroed(),
             ssid: b"Vitrine Fixture".to_vec(),

@@ -594,6 +594,14 @@ pub(super) fn animar(ui: &mut UiState, dt: f32) -> bool {
         if !ui.ajustes_busca.is_empty() { sair_da_busca(ui); }
         return false;
     }
+    if ui.screen == Screen::SystemPanel && ui.system.page == Pagina::Storage && ha_jogos(ui) {
+        let (l, n) = (ui.system.selected, ui.system.snapshot.rows.len());
+        // Os botões da esquerda não mexem na lista; dela, a vizinha de baixo está sempre à vista.
+        let fim = |i: usize| { let (y, h) = lugar_na_lista(ui, i); y + h };
+        let alvo = if l >= n { ui.xbox.ajustes.desliza.agora(ROLAR) } else { (fim((l + 1).min(n - 1)) - CABE_NA_LISTA).max(0.0) / DP };
+        if ui.motion.reduced || l >= n { ui.xbox.ajustes.desliza = Corrida::em(alvo); return false; }
+        return ui.xbox.ajustes.desliza.ir(alvo, dt, ROLAR);
+    }
     let (em, total, cabem) = match ui.screen {
         Screen::SystemPanel => {
             let c = do_sistema(ui);
@@ -1091,6 +1099,58 @@ fn espaco(bytes: u64) -> String {
 /// "35,2%".
 fn por_cento(parte: f64) -> String { format!("{parte:.1}%").replace('.', ",") }
 
+/// A altura das unidades e a de um jogo, quando a lista tem jogos: com os cartões grandes do
+/// console, eles só apareceriam depois de rolar.
+const UNIDADE: f32 = 132.0;
+const JOGO: f32 = 92.0;
+const VAO: f32 = 10.0;
+const CABE_NA_LISTA: f32 = 820.0;
+
+fn ha_jogos(ui: &UiState) -> bool { ui.system.snapshot.rows.len() > ui.system.snapshot.discos.len() }
+
+/// Onde a linha começa, sem contar a rolagem, e a altura dela.
+fn lugar_na_lista(ui: &UiState, i: usize) -> (f32, f32) {
+    if !ha_jogos(ui) { return (DP * i as f32, DH); }
+    let nd = ui.system.snapshot.discos.len();
+    if i < nd { return ((UNIDADE + VAO) * i as f32, UNIDADE); }
+    ((UNIDADE + VAO) * nd as f32 + 14.0 + (JOGO + VAO) * (i - nd) as f32, JOGO)
+}
+
+/// Uma unidade no cartão baixo: a rosca, o nome e o espaço.
+fn unidade_baixa(t: &mut Tela, y: f32, larg: f32, nome: &str, disco: (u64, u64), nota: &str) {
+    let (s, d, cx, cy) = (t.r.s, 96.0, DX + 76.0, y + UNIDADE * 0.5);
+    let usado = if disco.1 > 0 { 1.0 - disco.0 as f64 / disco.1 as f64 } else { 0.0 };
+    t.list.arco((cx - d * 0.5) * s, (cy - d * 0.5) * s, d * s, 5.0 * s, 2.0, argb(0xff7f7f7f));
+    t.list.arco((cx - d * 0.5) * s, (cy - d * 0.5) * s, d * s, 5.0 * s, usado as f32, FOCO);
+    let texto = format!("{:.0}%", usado * 100.0);
+    let lw = t.mede(R26, &texto);
+    t.fala(R26, cx - lw * 0.5, cy + 1.0, &texto, TEXTO);
+    let (x, cabe) = (DX + 152.0, larg - 176.0);
+    t.fala_ate(S26, x, y + if nota.is_empty() { 48.0 } else { 32.0 }, nome, cabe, TEXTO);
+    t.fala_ate(R26, x, y + if nota.is_empty() { 84.0 } else { 66.0 }, &format!("{} livres de {}", espaco(disco.0), espaco(disco.1)), cabe, TEXTO);
+    t.fala_ate(R26, x, y + 100.0, nota, cabe, CINZA);
+}
+
+/// Um jogo: a capa, o nome, de onde ele é e onde está, e à direita o tamanho com a barra de peso.
+fn jogo_na_lista(t: &mut Tela, y: f32, larg: f32, l: &crate::system_panel::Row, parte: f32) {
+    let (tamanho, resto) = l.detail.split_once(" · ").unwrap_or(("", l.detail.as_str()));
+    let cor = if l.enabled { TEXTO } else { NOME_DESLIGADO };
+    let lw = t.mede(S26, tamanho);
+    let (barra, fim) = (220.0, DX + larg - 24.0);
+    t.fala(S26, fim - lw, y + 32.0, tamanho, cor);
+    t.ret(fim - barra, y + 60.0, barra, 8.0, 4.0, argb(0xff5a5a5a));
+    if parte > 0.0 { t.ret(fim - barra, y + 60.0, (barra * parte.min(1.0)).max(8.0), 8.0, 4.0, FOCO); }
+    // A capa quadrada, colada no canto como nos cartões do console.
+    let capa = t.ui.system.capas.get(&crate::jogos_no_disco::id_da_linha(&l.key)).copied().filter(|c| *c >= 0);
+    match capa {
+        Some(c) => t.capa_da_fatia(c, DX, y, JOGO, JOGO, 3.0),
+        None => { t.ret(DX, y, JOGO, JOGO, 3.0, argb(0xff1f1f1f)); t.fino(CONTROLE, DX + JOGO * 0.5, y + JOGO * 0.5, 34.0, CINZA); }
+    }
+    let (x, cabe) = (DX + JOGO + 22.0, larg - JOGO - 22.0 - barra - 54.0);
+    t.fala_ate(S26, x, y + 30.0, &l.label, cabe, cor);
+    t.fala_ate(R26, x, y + 63.0, resto, cabe, CINZA);
+}
+
 fn armazenamento(t: &mut Tela) {
     let ui = t.ui;
     let (linhas, discos) = (&ui.system.snapshot.rows, &ui.system.snapshot.discos);
@@ -1104,20 +1164,39 @@ fn armazenamento(t: &mut Tela) {
     }
     t.fala_ate(S26, 137.0, 456.0, "Escolha onde ficam os próximos jogos.", 510.0, TEXTO);
     let mut y = 512.0;
+    let com_jogos = ha_jogos(ui);
     for p in ["Aperte A numa unidade para baixar nela daqui em diante. Os jogos que você já tem continuam onde estão.",
-        "Para usar uma unidade externa, ligue o USB e abra esta página de novo: ela aparece na lista."] { y = t.corrido(R26, 137.0, y, p, 500.0, 5, TEXTO) + 20.4; }
+        if com_jogos { "Aperte A num jogo para apagá-lo do disco: antes disso, o Matrix pergunta." } else { "Para usar uma unidade externa, ligue o USB e abra esta página de novo: ela aparece na lista." }] { y = t.corrido(R26, 137.0, y, p, 500.0, 5, TEXTO) + 20.4; }
     // O texto de sempre do painel diz o mesmo; o resultado de uma escolha é novo.
-    if recado(ui) != crate::system_panel::SOBRE_UNIDADES { t.corrido(R26, 137.0, y, recado(ui), 500.0, 3, CINZA); }
+    let aviso = recado(ui).split(" · Aperte A").next().unwrap_or("");
+    if aviso != crate::system_panel::SOBRE_UNIDADES { t.corrido(R26, 137.0, y, aviso, 500.0, 6, CINZA); }
 
     let rola = ui.xbox.ajustes.desliza.agora(ROLAR);
     let do_windows = std::env::var("SystemDrive").unwrap_or_default().to_lowercase();
     let dos_downloads = ui.download_pasta.to_lowercase();
     let larg = DW.min(t.r.w - DX - 100.0);
     for (i, l) in linhas.iter().enumerate() {
-        let (y, foco) = (DY + DP * (i as f32 - rola), i == ui.system.selected);
-        if y > t.r.h || y + DH < 170.0 { continue; }
+        let ((topo, alto), foco) = (lugar_na_lista(ui, i), i == ui.system.selected);
+        let y = DY + topo - DP * rola;
+        if y > t.r.h || y + alto < 170.0 { continue; }
         let at = t.list.mark();
-        t.ret(DX, y, larg, DH, 3.0, if foco { argb(0xff383838) } else { BLOCO });
+        t.ret(DX, y, larg, alto, 3.0, if foco { argb(0xff383838) } else { BLOCO });
+        let some = |t: &mut Tela| if y < DY - 1.0 { let some = 1.0 - ((DY - y) / alto.min(120.0)).min(1.0); t.list.shift_fade(at, 0.0, 0.0, some); };
+        if com_jogos {
+            if let Some(&disco) = discos.get(i) {
+                let (raiz, nome) = l.label.split_once("  ").unwrap_or((l.label.as_str(), ""));
+                let letra = raiz.trim_end_matches('\\');
+                let raiz = raiz.to_lowercase();
+                let mut notas = Vec::new();
+                if !dos_downloads.is_empty() && dos_downloads.starts_with(&raiz) { notas.push("Instala aqui por padrão"); }
+                if !do_windows.is_empty() && raiz.starts_with(&do_windows) { notas.push("Unidade do Windows"); }
+                unidade_baixa(t, y, larg, &if nome.is_empty() { format!("Disco local ({letra})") } else { format!("{nome} ({letra})") }, disco, &notas.join(" · "));
+            } else { jogo_na_lista(t, y, larg, l, crate::jogos_no_disco::peso(&ui.system.snapshot, i).parte); }
+            if foco { t.borda(DX, y, larg, alto, 8.0, 5.0); }
+            some(t);
+            alvo(t, DX, y, larg, alto, foco, i);
+            continue;
+        }
         let (raiz, nome) = l.label.split_once("  ").unwrap_or((l.label.as_str(), ""));
         let letra = raiz.trim_end_matches('\\');
         let (cx, cy, s) = (DX + 149.0, y + 134.5, t.r.s);
@@ -1142,7 +1221,7 @@ fn armazenamento(t: &mut Tela) {
         if !do_windows.is_empty() && raiz.starts_with(&do_windows) { t.fala_ate(R26, x, e, "Unidade do Windows", cabe, TEXTO); }
         if foco { t.borda(DX, y, larg, DH, 8.0, 5.0); }
         // A que sai por cima some antes de chegar ao título.
-        if y < DY - 1.0 { let some = 1.0 - ((DY - y) / 120.0).min(1.0); t.list.shift_fade(at, 0.0, 0.0, some); }
+        some(t);
         alvo(t, DX, y, larg, DH, foco, i);
     }
     if linhas.is_empty() { t.corrido(R26, DX, DY + 20.0, recado(ui), larg, 3, CINZA); }
@@ -1200,20 +1279,16 @@ fn energia(t: &mut Tela) {
 /// A pergunta por cima da página: a faixa do console, com os dois botões.
 fn confirmar(t: &mut Tela, w: f32, h: f32) {
     let ui = t.ui;
-    let (titulo, texto) = if let Some(a) = ui.system.energia {
-        (if a == PowerAction::Restart { "Reiniciar agora?" } else { "Desligar agora?" }, "Salve seu progresso. Os aplicativos abertos recebem o pedido de encerramento.")
-    } else if ui.system.update_confirmation.is_some() {
-        ("Reiniciar o painel e trocar a versão?", "Biblioteca e contas serão preservadas. A instalação original continua disponível.")
-    } else {
-        (if ui.system.confirmation.unwrap_or(false) { "Usar esta conta como console?" } else { "Restaurar a interface anterior?" }, "A mudança vale no próximo login. Jogos e arquivos são preservados.")
-    };
+    let (titulo, texto, sim) = if let Some(a) = ui.system.energia {
+        (if a == PowerAction::Restart { "Reiniciar agora?" } else { "Desligar agora?" }.to_string(), "Salve seu progresso. Os aplicativos abertos recebem o pedido de encerramento.".to_string(), "Confirmar")
+    } else { ui.system.texto_da_pergunta() };
     let alto = 540.0;
     let y = (t.r.h - alto) * 0.5;
     avisos::faixa_no_meio(t, w, h, y, alto);
-    avisos::titulo_da_faixa(t, y + 104.0, titulo);
-    t.corrido(R26, avisos::MX, y + 194.0, texto, (t.r.w - avisos::MX * 2.0).min(1500.0), 4, TEXTO);
+    avisos::titulo_da_faixa(t, y + 104.0, &titulo);
+    t.corrido(R26, avisos::MX, y + 194.0, &texto.replace('\n', " "), (t.r.w - avisos::MX * 2.0).min(1500.0), 4, TEXTO);
     let mut x = avisos::MX;
-    for (k, nome) in ["Cancelar", "Confirmar"].into_iter().enumerate() {
+    for (k, nome) in ["Cancelar", sim].into_iter().enumerate() {
         x += avisos::botao(t, x, y + alto - 176.0, nome, ui.system.approve == (k == 1), |ui, i| ui.system.approve = i == 1, k) + 16.0;
     }
 }

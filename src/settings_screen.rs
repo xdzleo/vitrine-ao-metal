@@ -1628,6 +1628,13 @@ pub fn draw_system(
             list.alvo_clique(x(48.0), y, s(1488.0), s(70.0), at == ui.system.selected, |ui, i| ui.system.selected = i, at);
             let e = (1.0 - (at as f32 - row_at).abs()).clamp(0.0, 1.0);
             let mark = list.mark();
+            if ui.system.page == Page::Storage {
+                let mark = list.mark();
+                linha_de_peso(list, atlas, fonts, ui, at, [x(48.0), y, s(1488.0), s(70.0)], scale, e);
+                let p = enter(at);
+                list.shift_fade(mark, 0.0, (1.0 - p) * s(26.0), p);
+                continue;
+            }
             symbol(list, icons, glyph(ui.system.page), x(72.0), y + s(21.0), s(28.0), glass::letra(if row.enabled { glass::SOFT } else { glass::FAINT }, e));
             line(list, body, x(122.0), y + s(6.0), &row.label, s(1330.0), glass::letra(if row.enabled { glass::TEXT } else { glass::FAINT }, e));
             line(list, small, x(122.0), y + s(40.0), &row.detail, s(1330.0), glass::letra(glass::SOFT, e));
@@ -1659,6 +1666,47 @@ pub fn draw_system(
     let lw = list.prompt(small, ui, 0.0, text_y, "[LB] [RB] Trocar categoria", glass::SOFT);
     list.truncate(prova);
     list.prompt(small, ui, x(1536.0) - lw, text_y, "[LB] [RB] Trocar categoria", glass::SOFT);
+}
+
+/// Uma linha do armazenamento: a capa em pé (ou o disco), o nome, a barra de peso e os gigas.
+/// `e`: o quanto o foco está nela.
+#[allow(clippy::too_many_arguments)]
+fn linha_de_peso(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, at: usize, r: [f32; 4], escala: f32, e: f32) {
+    let s = |v: f32| v * escala;
+    let (icons, body, small) = (atlas.font(fonts.system_icons), atlas.font(fonts.chip_bold), atlas.font(fonts.micro));
+    let snap = &ui.system.snapshot;
+    let row = &snap.rows[at];
+    let peso = crate::jogos_no_disco::peso(snap, at);
+    let [x, y, w, h] = r;
+    let cor = glass::letra(if row.enabled { glass::TEXT } else { glass::FAINT }, e);
+    let suave = glass::letra(glass::SOFT, e);
+    // A capa em pé, na altura da linha.
+    let (cw, ch) = (s(42.0), s(62.0));
+    let (cx, cy) = (x + s(16.0), y + (h - ch) * 0.5);
+    let capa = peso.jogo.and_then(|_| ui.system.capas.get(&crate::jogos_no_disco::id_da_linha(&row.key)).copied()).filter(|c| *c >= 0);
+    if let Some(c) = capa {
+        list.cover(cx, cy, cw, ch, c as u32, s(6.0));
+    } else {
+        if peso.jogo.is_some() { list.rect(cx, cy, cw, ch, alpha(glass::letra(glass::WHITE, e), 0.08), s(6.0)); }
+        symbol(list, icons, if peso.jogo.is_some() { icon::GAME } else { icon::FOLDER }, cx + (cw - s(26.0)) * 0.5, y + (h - s(26.0)) * 0.5, s(26.0), suave);
+    }
+    let (numero, resto) = match (peso.jogo, snap.discos.get(at)) {
+        (Some(_), _) => row.detail.split_once(" · ").map_or((String::new(), row.detail.as_str()), |(t, r)| (t.to_string(), r)),
+        (None, Some(&(livre, _))) => (format!("{} livres", crate::queue::tamanho(livre)), row.detail.split_once(" livres ").map_or(row.detail.as_str(), |(_, r)| r)),
+        _ => (String::new(), row.detail.as_str()),
+    };
+    // À direita: a barra, sempre no mesmo lugar para se comparar uma linha com a outra, e os gigas.
+    let fim = x + w - s(28.0);
+    let nw = body.measure(&numero);
+    list.text(body, fim - nw, y + (h - body.line_height) * 0.5, &numero, cor);
+    let (bw, bh) = (s(300.0), s(10.0));
+    let (bx, by) = (fim - s(200.0) - bw, y + (h - bh) * 0.5);
+    list.rect(bx, by, bw, bh, alpha(glass::letra(glass::WHITE, e), 0.14), bh * 0.5);
+    if peso.parte > 0.0 { list.rect(bx, by, (bw * peso.parte.min(1.0)).max(bh), bh, glass::letra(glass::BRASA, e), bh * 0.5); }
+    let tx = x + s(76.0);
+    let larg = bx - tx - s(30.0);
+    line(list, body, tx, y + s(6.0), &row.label, larg, cor);
+    line(list, small, tx, y + s(40.0), resto, larg, suave);
 }
 
 #[cfg(test)]

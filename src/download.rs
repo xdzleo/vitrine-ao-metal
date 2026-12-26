@@ -3435,7 +3435,7 @@ fn instalar_em(mundo: &mut Mundo, titulo: String, setup: PathBuf, continuar: Opt
 }
 
 /// O bilhete de uma instalação em andamento, na pasta do repack.
-const BILHETE: &str = "vitrine.instalando";
+pub(crate) const BILHETE: &str = "vitrine.instalando";
 
 #[allow(clippy::too_many_arguments)]
 fn registrar_instalacao(

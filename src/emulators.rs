@@ -1114,6 +1114,16 @@ pub fn cached() -> Vec<crate::installed::Game> {
     installed(jogos)
 }
 
+/// Os mesmos, com a ROM e o console de cada um.
+pub fn com_as_roms() -> Vec<(crate::installed::Game, PathBuf, &'static str)> {
+    let mut jogos: Vec<Game> = read_json(&directory().join("classics.json"));
+    sem_intrusos(&mut jogos, &Config::load());
+    jogos.into_iter().filter_map(|g| {
+        let (rom, console) = (g.rom.clone(), g.system.label());
+        installed(vec![g]).pop().map(|j| (j, rom, console))
+    }).collect()
+}
+
 /// Tira da lista guardada o arquivo de PC que as versões anteriores tomaram por ROM (ver
 /// `retro::proves`): ele ficava nos Clássicos até a próxima busca. Só os pequenos são
 /// abertos de novo, para a lista não custar a abertura de cada ROM.

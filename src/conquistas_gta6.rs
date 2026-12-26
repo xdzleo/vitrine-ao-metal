@@ -37,7 +37,7 @@ pub const TITULO_XBOX: u64 = 0x7952_987A;
 /// O que a configuração do jogo (`MicrosoftGame.Config`) e a pasta de dados dizem.
 const TITULO_HEX: &str = "7952987A";
 /// A capa da loja da Microsoft (o pôster do produto).
-const CAPA: &str = "https://store-images.s-microsoft.com/image/apps.47529.14542422611289128.2df5f2de-8c5b-4180-adca-60031b66133a.38261ecb-5ee5-4e30-8586-070dd6251f17";
+pub(crate) const CAPA: &str = "https://store-images.s-microsoft.com/image/apps.47529.14542422611289128.2df5f2de-8c5b-4180-adca-60031b66133a.38261ecb-5ee5-4e30-8586-070dd6251f17";
 
 const LISTA_PT: &str = include_str!("conquistas_gta6/pt.txt");
 const LISTA_EN: &str = include_str!("conquistas_gta6/en.txt");

@@ -34,6 +34,42 @@ pub fn pelo_cliente(alvo: &str) -> bool {
     [EPIC, UBISOFT, EA, COMANDO].iter().any(|p| alvo.starts_with(p))
 }
 
+pub fn da_epic(alvo: &str) -> bool { alvo.starts_with(EPIC) }
+
+/// O nome da loja de um jogo daqui, pelo alvo.
+pub fn loja(alvo: &str) -> &'static str {
+    match alvo.strip_prefix(COMANDO).and_then(|r| r.split('/').next()) {
+        Some("rockstar") => "Rockstar Games",
+        Some("battlenet") => "Battle.net",
+        Some("riot") => "Riot Games",
+        _ if da_epic(alvo) => "Epic Games",
+        _ if alvo.starts_with(UBISOFT) => "Ubisoft Connect",
+        _ if alvo.starts_with(EA) => "EA app",
+        _ => "GOG",
+    }
+}
+
+/// A chave e o comando do desinstalador deste jogo, no "Adicionar ou remover programas".
+pub fn desinstalador(g: &Game) -> Option<(String, String)> {
+    let d = desinstalaveis();
+    if let Some(id) = g.target.strip_prefix(UBISOFT).and_then(|r| r.split('/').next()) {
+        let chave = format!("Uplay Install {id}");
+        if let Some(p) = d.iter().find(|p| p.chave.eq_ignore_ascii_case(&chave) && !p.comando.is_empty()) { return Some((p.chave.clone(), p.comando.clone())); }
+    }
+    na_pasta(&d, &g.install_dir, &g.name)
+}
+
+pub fn desinstalador_da_pasta(pasta: &Path) -> Option<(String, String)> { na_pasta(&desinstalaveis(), pasta, "") }
+
+/// As expansões do GOG registram a mesma pasta: vale a que tem o nome do jogo.
+fn na_pasta(d: &[Desinstalavel], pasta: &Path, nome: &str) -> Option<(String, String)> {
+    let aqui = igual(pasta);
+    let dela = || d.iter().filter(|p| !p.comando.is_empty() && !p.pasta.is_empty() && igual(Path::new(&p.pasta)) == aqui);
+    dela().find(|p| sem_marcas(&p.nome).eq_ignore_ascii_case(nome)).or_else(|| dela().next()).map(|p| (p.chave.clone(), p.comando.clone()))
+}
+
+pub fn tem_desinstalador(chave: &str) -> bool { desinstalaveis().iter().any(|p| p.chave == chave) }
+
 /// O programa e os parâmetros de um alvo `vitrine-loja:`. `None` quando não é um, ou quando o
 /// cliente saiu do PC.
 pub fn comando(alvo: &str) -> Option<(PathBuf, String)> {

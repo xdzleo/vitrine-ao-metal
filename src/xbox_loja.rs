@@ -124,7 +124,7 @@ fn escolher_pasta(raizes: &[PathBuf], nome: &str) -> PathBuf {
 }
 
 /// O pacote que o `xodus-cli` deixa na pasta do jogo, no caminho sem a conta no Windows.
-const PACOTE: &str = ".xodus-streaming.msixvc";
+pub(crate) const PACOTE: &str = ".xodus-streaming.msixvc";
 
 /// Terminou de baixar: o pacote final existe e nenhuma atualização ficou pela metade.
 pub fn instalado(titulo: &str) -> bool {

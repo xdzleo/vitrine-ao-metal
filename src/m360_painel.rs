@@ -477,11 +477,20 @@ fn sistema(p: &mut Pano, sel: usize, n: usize, w: f32, h: f32) {
         lista(p, n, sel, false, |ui, i| ui.system.selected = i, |i| {
             let r = &rows[i];
             let l = Linha::nova(&r.label).cor(if r.enabled { TINTA } else { APAGADA });
+            if s.page == Pagina::Storage && i >= s.snapshot.discos.len() { return l.com(Ponta::Vale(r.detail.split(" · ").next().unwrap_or("").into())); }
             if r.detail.starts_with("Em uso") || r.detail.starts_with("Conectado") { l.com(Ponta::Escolhe(true)) } else { l }
         });
         let topo = no_pe(p, recado, 5, CINZA);
         let mut l = Lado::novo();
-        l.cabeca(p, &rows[sel].label, CINZA);
+        let peso = if s.page == Pagina::Storage { crate::jogos_no_disco::peso(&s.snapshot, sel) } else { Default::default() };
+        // O jogo: a capa, o nome ao lado dela e a barra de peso.
+        if let Some(c) = peso.jogo.and_then(|_| s.capas.get(&crate::jogos_no_disco::id_da_linha(&rows[sel].key)).copied()).filter(|c| *c >= 0) {
+            p.capa_da_fatia(c, DX, 146.0, 100.0, 136.7);
+            let mut y = 166.0;
+            for li in p.quebra_dash(CABECA, &rows[sel].label, DW - 116.0, 4) { p.dash(CABECA, DX + 116.0, y, &li, TINTA); y += CABECA_LINHA; }
+            l = Lado { y: 320.0 };
+        } else { l.cabeca(p, &rows[sel].label, CINZA); }
+        if peso.jogo.is_some_and(|j| j.tamanho.is_some()) { l.barra(p, peso.parte, VERDE_TEXTO); }
         if let Some(&(livre, total)) = s.snapshot.discos.get(sel).filter(|d| d.1 > 0) { l.barra(p, 1.0 - livre as f32 / total as f32, VERDE_TEXTO); }
         l.ate(p, &rows[sel].detail, TINTA, topo - 45.0);
     }
@@ -506,16 +515,13 @@ fn perguntar(p: &mut Pano, q: Pergunta, sel: usize, ir: Ir, w: f32, h: f32) {
 
 fn pergunta(p: &mut Pano, sel: usize, w: f32, h: f32) {
     let s = &p.ui().system;
-    let (titulo, nota) = if s.update_confirmation.is_some() {
-        ("Reiniciar o painel e trocar a versão?", "Biblioteca e contas serão preservadas. A instalação original continua disponível.")
-    } else if let Some(acao) = s.energia {
-        (acao.label(), "Salve seu progresso. Os aplicativos receberão o pedido de encerramento.")
-    } else if s.confirmation == Some(true) {
-        ("Usar esta conta como console?", "A mudança vale no próximo login. Jogos e arquivos são preservados.")
-    } else {
-        ("Restaurar a interface anterior?", "A mudança vale no próximo login. Jogos e arquivos são preservados.")
+    let (titulo, nota, sim) = match s.energia {
+        Some(acao) => (acao.label().to_string(), "Salve seu progresso. Os aplicativos receberão o pedido de encerramento.".to_string(), "Confirmar"),
+        None => s.texto_da_pergunta(),
     };
-    perguntar(p, Pergunta { titulo, nota, recado: &s.snapshot.message, sim: "Confirmar" }, sel, |ui, i| ui.system.approve = i == 1, w, h);
+    // O recado da página fala da lista, e não do que se pergunta sobre um jogo.
+    let recado = if s.apagar.is_some() { "" } else { s.snapshot.message.as_str() };
+    perguntar(p, Pergunta { titulo: &titulo, nota: &nota.replace('\n', " "), recado, sim }, sel, |ui, i| ui.system.approve = i == 1, w, h);
 }
 
 /* ---------------- a energia ---------------- */

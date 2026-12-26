@@ -35,6 +35,11 @@ impl Capas {
     /// O ciclo da placa virou, ou chegou capa no disco: pede tudo de novo.
     pub fn de_novo(&mut self) { self.na_tela.clear(); }
 
+    /// Uma capa sabida por fora: vale enquanto nenhum cartão diz outra.
+    pub fn semear(&mut self, id: u64, capa: &str) {
+        if !capa.is_empty() { self.chaves.entry(id).or_insert_with(|| capa.to_owned()); }
+    }
+
     /// A biblioteca pode ter ganhado capas: procura de novo.
     pub fn procurar(&mut self) { self.visto = 0; }
 

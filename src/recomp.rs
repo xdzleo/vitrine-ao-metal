@@ -726,6 +726,19 @@ fn estados() -> Vec<(String, Estado)> {
         .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".json").map(str::to_string)).map(|id| { let e = ler_estado(&id); (id, e) }).collect()
 }
 
+/// Os ports instalados: o nome do estado, o do jogo, a pasta e o que se abre.
+pub fn no_disco(raizes: &[PathBuf]) -> Vec<(String, String, PathBuf, Vec<String>)> {
+    estados().into_iter().filter(|(_, e)| e.instalado()).filter_map(|(id, e)| {
+        let pasta = raizes.iter().map(|r| pasta_do_port(&r.join("Recomp"), &id, &e.jogar)).find(|p| p.is_dir())?;
+        Some((id.clone(), if e.nome.is_empty() { id } else { e.nome }, pasta, e.jogar))
+    }).collect()
+}
+
+/// A pasta do port foi apagada: a aba volta a oferecer a instalação, com a cópia já escolhida.
+pub fn saiu_do_disco(id: &str) {
+    mudar_estado(id, |e| { e.construido.clear(); e.jogar.clear(); e.instalado_em = 0; });
+}
+
 /// O PORT INSTALADO QUE SAIU DO CATÁLOGO CONTINUA NA ABA E NA BIBLIOTECA. O catálogo do
 /// RecompLauncher tira ports (o Hookshot saiu em dezembro de 2026): sem isto, um jogo instalado
 /// e funcionando sumia da biblioteca na atualização seguinte do catálogo.

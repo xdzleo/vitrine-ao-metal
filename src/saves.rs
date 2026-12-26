@@ -463,6 +463,29 @@ fn pastas_hydra_locais(raiz: &Path, appid: u32) -> Vec<(&'static str, PathBuf)> 
     v
 }
 
+/// Os saves que moram dentro da pasta do jogo, para guardar antes de apagá-la: os que os
+/// emuladores de Steam dizem, as pastas com nome de save e os arquivos de cartucho.
+pub fn dentro_da_pasta(raiz: &Path) -> Vec<PathBuf> {
+    const PASTAS: [&str; 8] = ["save", "saves", "saved", "savedata", "savegame", "savegames", "save games", "saved games"];
+    const ARQUIVOS: [&str; 5] = ["sav", "srm", "eep", "sra", "mpk"];
+    let dirs = descendentes(raiz, 4);
+    let mut v: Vec<PathBuf> = pastas_hydra_locais(raiz, 0).into_iter().map(|(_, p)| p)
+        .filter(|p| p != raiz && p.starts_with(raiz) && !p.components().any(|c| c == std::path::Component::ParentDir) && p.is_dir()).collect();
+    // Uma pasta enorme com esse nome é conteúdo do jogo, e não o progresso de ninguém.
+    v.extend(dirs.iter().filter(|d| d.file_name().is_some_and(|n| PASTAS.iter().any(|p| n.eq_ignore_ascii_case(p))) && crate::download::ocupado_em(d) <= 2 << 30).cloned());
+    for d in dirs.iter().map(PathBuf::as_path).chain([raiz]) {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| ARQUIVOS.iter().any(|a| x.eq_ignore_ascii_case(a))) && e.metadata().is_ok_and(|m| m.is_file() && m.len() <= 64 << 20) { v.push(p); }
+        }
+    }
+    v.sort();
+    let mut fora: Vec<PathBuf> = Vec::new();
+    // O que já vai dentro de outra pasta da lista não vai de novo; e pasta vazia não é save.
+    for p in v { if !fora.iter().any(|f| p.starts_with(f)) && (p.is_file() || std::fs::read_dir(&p).is_ok_and(|mut d| d.next().is_some())) { fora.push(p); } }
+    fora
+}
+
 /// O emulador que o jogo instalado usa, pelos arquivos dele na pasta.
 fn emulador_do_jogo(pasta: &Path) -> Option<&'static str> {
     let dentro = descendentes(pasta, 3);

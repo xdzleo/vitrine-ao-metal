@@ -109,6 +109,7 @@ mod jogos_abertura;
 mod emulators;
 mod emu_baixar;
 mod emu_config;
+mod jogos_no_disco;
 mod conquistas_emu;
 mod conquistas_gta6;
 mod vodka;
@@ -3818,6 +3819,9 @@ unsafe fn run() -> windows::core::Result<()> {
     // A troca de aplicativo com janelas inventadas: só para fotografar a tela.
     if shot.is_some() && std::env::args().any(|a| a == "--trocar-exemplo") {
         ui.janelas = ["Vodka Launcher", "Navegador", "Explorador de Arquivos"].iter().map(|t| alternar::Janela { hwnd: 0, titulo: (*t).into(), icone: String::new(), slot: -1 }).collect();
+    // E as dos jogos no Armazenamento, do mesmo jeito.
+    let mut capas_disco = capas_da_fila::Capas::default();
+    let mut disco_linhas: Vec<layout::DownloadRow> = Vec::new();
         ui.screen = layout::Screen::Console; ui.console.open(console_model::Page::Switcher); ui.console.selected = 1;
     }
     // O gerenciador de tarefas e os apps com os dados desta máquina: só para fotografar (`--shot ... --tarefas-exemplo [--tarefas-armado]`).
@@ -5815,13 +5819,48 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty=true;
             if ui.system.page==system_panel::Page::Remote{
                 ui.system.trocar(snapshot.clone());
+                Event::Apagado(jogo,fim)=>{
+                    ui.status=fim.recado;
+                    if fim.saiu{
+                        // O download terminado dele não tem mais o que mostrar.
+                        let id=queue::identidade(&jogo.uri).0;
+                        if !jogo.uri.is_empty()&&ui.downloads.iter().any(|l|l.id==id&&l.rotulo=="PRONTA"){downloads.send(download::Command::Esquecer(id));}
+                        let marcas=marcar_foco(&ui,&lib,&visible);
+                        lib=jogos_no_disco::tirar_da_biblioteca(&lib,&jogo.alvos,|t|catalogo.iter().find(|e|e.title.eq_ignore_ascii_case(t)).map(|e|e.uri.clone()));
+                        // Os da Microsoft Store têm o cartão da conta: ele volta a dizer "Baixar".
+                        let da_conta:Vec<usize>=(0..lib.len()).filter(|&i|lib.baixando[i]==library::INSTALADO&&lib.target(i).starts_with(xbox_loja::PREFIXO)).collect();
+                        for i in da_conta{
+                            let id=&lib.target(i)[xbox_loja::PREFIXO.len()..];
+                            let tem=xbox_loja::instalado(lib.title(i))||loja_produtos.iter().find(|p|p.id==id).and_then(xbox_loja::pela_loja).is_some();
+                            if !tem{lib.baixando[i]=library::SEM_DOWNLOAD;}
+                        }
+                        order=lib.sorted_by_title();visible=filtrar(&lib,&order,&ui);
+                        reencontrar_foco(&mut ui,&lib,&visible,marcas);console_layout::refresh_home(&mut ui,&lib,&order);
+                        covers_dirty=true;
+                        match jogo.como{
+                            // O que é da conta volta como "instalar pela Steam", na junção dela.
+                            jogos_no_disco::Como::Steam(..)=>{(steam_jogos,steam_versao)=(Vec::new(),u64::MAX);}
+                            jogos_no_disco::Como::Recomp(..)=>if let Some(srv)=recomp_srv.as_ref(){srv.enviar(recomp::Comando::Carregar{candidatos:recomp_candidatos(&lib),raiz:pasta_do_recomp.clone(),atualizar:false});},
+                            _=>{}
+                        }
+                    }
+                },
             }
             remote_last=Some(snapshot);
         }
         if display_modal{
             while events.pop().is_some(){}
             PENDING.with(|p|*p.borrow_mut()=Pending::default());
+                    if snapshot.page==system_panel::Page::Storage{
+                        disco_linhas.clear();
+                        for (linha,capa) in jogos_no_disco::para_as_capas(&snapshot){capas_disco.semear(linha.id,&capa);disco_linhas.push(linha);}
+                    }
             MsgWaitForMultipleObjectsEx(None,50,QS_ALLINPUT,MWMO_INPUTAVAILABLE);continue;
+                    // Só nas capturas: a linha em foco, e a pergunta de apagar o jogo dela.
+                    if shot.is_some(){
+                        if let Some(n)=std::env::args().skip_while(|a|a!="--sistema-foco").nth(1).and_then(|n|n.parse().ok()){ui.system.selected=n;}
+                        if std::env::args().any(|a|a=="--apagar-exemplo"){if let Some(system_panel::Action::Apagar(j))=ui.system.snapshot.rows.get(ui.system.selected).map(|r|r.action.clone()){ui.system.apagar=Some(j);}}
+                    }
         }
         while let Some(event) = sessions.poll() {
             if SESSION_TEST.with(std::cell::Cell::get){match &event {game_session::Event::History(_)|game_session::Event::Metrics(_)|game_session::Event::Preparing(..)=>{},other=>eprintln!("sessão: {other:?}")}}
@@ -5975,7 +6014,8 @@ unsafe fn run() -> windows::core::Result<()> {
                      * caiu): a janela nova dela nasce na frente; o jogo volta para cima. */
                     /* ADOTADO NÃO MEXE NA TELA: a pessoa pode estar no menu por cima do jogo;
                      * só passa a existir o "Retomar". */
-                    if adotado {}
+                    // Numa captura, a tela pedida é a que sai: o jogo de verdade aberto no PC não a troca.
+                    if adotado || shot.is_some() {}
                     else if recovered {ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);sessions.send(game_session::Command::Resume);}
                     else {park_dashboard(hwnd);ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);}
                 }
@@ -8435,6 +8475,21 @@ unsafe fn run() -> windows::core::Result<()> {
                     else if pending.accept {if let Some(row)=ui.system.snapshot.rows.get(ui.system.selected).filter(|r|r.enabled){match row.action.clone(){
                         system_panel::Action::Emulator(emulators::Work::RaLogin)=>{ui.system.ra_step=1;ui.system.ra_user.clear();ui.system.draft.clear();ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));},
                         system_panel::Action::Emulator(work)=>{ui.system.selected=0;ui.system.busy=system_panel.send(system_panel::Command::Emulator(work));},
+            // Apagar um jogo, da página de armazenamento.
+            else if let Some(jogo)=ui.system.apagar.clone(){
+                if pending.left>0{ui.system.approve=false;}if pending.right>0{ui.system.approve=true;}
+                if pending.back{ui.system.apagar=None;}
+                else if pending.accept{
+                    ui.system.apagar=None;
+                    if ui.system.approve{
+                        let chave=jogo.chave();
+                        if system_panel.send(system_panel::Command::Apagar(jogo)){
+                            ui.system.snapshot.message="Apagando…".into();
+                            if let Some(l)=ui.system.snapshot.rows.iter_mut().find(|l|l.key==chave){l.enabled=false;l.detail="Apagando…".into();}
+                        }else{ui.system.snapshot.message="O sistema está ocupado. Tente de novo em instantes.".into();}
+                    }
+                }
+            }
                         system_panel::Action::Audio(id)=>{ui.system.busy=system_panel.send(system_panel::Command::Audio(id));},
                         system_panel::Action::Update(work)=>{
                             if work==updater::Work::Token{ui.system.update_token=true;ui.system.draft.clear();ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));}
@@ -8505,6 +8560,11 @@ unsafe fn run() -> windows::core::Result<()> {
                 } else if let Some((certo, frase)) = r.ultimo.as_ref().filter(|a| ui.mods.r.ultimo.as_ref().map(|u| u.n) != Some(a.n)).and_then(|a| a.fim.as_ref().map(|(c, _)| (*c, a.nome.clone()))) {
                     ui.status = if certo { format!("{frase} foi instalado") } else { format!("{frase} não foi instalado: veja em Downloads") };
                 }
+                        system_panel::Action::Apagar(jogo)=>{
+                            let aberto=jogo.alvos.iter().any(|a|active_game.as_ref().is_some_and(|g|g.target.eq_ignore_ascii_case(a))||retomar::guardado(a));
+                            if aberto{ui.system.snapshot.message=format!("Feche {} antes de apagar.",jogo.nome);}
+                            else{ui.system.apagar=Some(jogo);ui.system.approve=false;}
+                        },
             }
             ui.mods.receber(r);
             mods_capas_tela.clear();
@@ -10311,8 +10371,7 @@ unsafe fn run() -> windows::core::Result<()> {
             cover_array.arte_nova();
             // Capa nova no disco pode ser de quem já está na tela.
             capas_tela.0 = usize::MAX;
-            capas_fila.de_novo();
-            capas_fila.procurar();
+            for c in [&mut capas_fila, &mut capas_disco] { c.de_novo(); c.procurar(); }
             recomp_capas_tela.clear();
             mods_capas_tela.clear();
             ui.sources = snapshot
@@ -10827,8 +10886,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 // deles de novo. (Sem isso, a capa quadrada que já estava no disco nunca entrava:
                 // só aparecia na abertura em que era baixada.)
                 recomp_capas_tela.clear();
-                capas_fila.de_novo();
-                capas_fila.procurar();
+                for c in [&mut capas_fila, &mut capas_disco] { c.de_novo(); c.procurar(); }
                 mods_capas_tela.clear();
                 ps5_pedidas.clear();
                 for i in 0..capas_perto.len() {
@@ -10863,15 +10921,21 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         /* AS CAPAS DE DOWNLOADS, em qualquer tela: ao abri-la, elas já estão na placa. */
         {
-            let pedidas = capas_fila.passo(&ui.downloads, ui.download_sel, &lib);
-            if !pedidas.is_empty() {
+            let no_disco = ui.screen == layout::Screen::SystemPanel && ui.system.page == system_panel::Page::Storage;
+            let sel_disco = ui.system.selected.saturating_sub(ui.system.snapshot.discos.len()).min(disco_linhas.len());
+            for (capas, linhas, sel, fatias) in [
+                (&mut capas_fila, &ui.downloads[..], ui.download_sel, &mut ui.fila_capas),
+                (&mut capas_disco, if no_disco { &disco_linhas[..] } else { &[] }, sel_disco, &mut ui.system.capas),
+            ] {
+                let pedidas = capas.passo(linhas, sel, &lib);
+                if pedidas.is_empty() { continue; }
                 if !sample_library {
-                    let novas = capas_fila.faltam(&pedidas, &cover_cache);
+                    let novas = capas.faltam(&pedidas, &cover_cache);
                     if !novas.is_empty() { sources.send(sources::Command::Covers(novas)); }
                 }
                 for (id, chave) in &pedidas {
                     let fatia = cover_array.pedir(chave);
-                    if fatia >= 0 && ui.fila_capas.insert(*id, fatia) != Some(fatia) { dirty = true; }
+                    if fatia >= 0 && fatias.insert(*id, fatia) != Some(fatia) { dirty = true; }
                 }
             }
         }
@@ -10977,9 +11041,11 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
         if subiram > 0 {
-            for (id, chave) in capas_fila.na_tela() {
-                let fatia = cover_array.slice_of(chave);
-                if fatia >= 0 && ui.fila_capas.insert(*id, fatia) != Some(fatia) { dirty = true; }
+            for (capas, fatias) in [(&capas_fila, &mut ui.fila_capas), (&capas_disco, &mut ui.system.capas)] {
+                for (id, chave) in capas.na_tela() {
+                    let fatia = cover_array.slice_of(chave);
+                    if fatia >= 0 && fatias.insert(*id, fatia) != Some(fatia) { dirty = true; }
+                }
             }
         }
         if subiram > 0 && !mods_capas_tela.is_empty() {
@@ -10998,7 +11064,7 @@ unsafe fn run() -> windows::core::Result<()> {
             // A vaga mudou de dono: quem apontava para ela volta a não ter capa.
             // Capa refeita no disco: quem mostrava a velha passa para a nova, se dissolvendo.
             for (velha, nova) in cover_array.trocadas() {
-                for f in ui.fila_capas.values_mut().filter(|f| **f == velha) { *f = nova; }
+                for f in ui.fila_capas.values_mut().chain(ui.system.capas.values_mut()).filter(|f| **f == velha) { *f = nova; }
                 for i in 0..lib.len() {
                     if lib.cover[i] == velha {
                         lib.cover[i] = nova;
@@ -11014,9 +11080,11 @@ unsafe fn run() -> windows::core::Result<()> {
                     ps5_pedidas.clear();
                 }
                 ui.recomp_fatias.retain(|_, fatia| !tomadas.contains(fatia));
-                let antes = ui.fila_capas.len();
-                ui.fila_capas.retain(|_, fatia| !tomadas.contains(fatia));
-                if ui.fila_capas.len() != antes { capas_fila.de_novo(); }
+                for (capas, fatias) in [(&mut capas_fila, &mut ui.fila_capas), (&mut capas_disco, &mut ui.system.capas)] {
+                    let antes = fatias.len();
+                    fatias.retain(|_, fatia| !tomadas.contains(fatia));
+                    if fatias.len() != antes { capas.de_novo(); }
+                }
                 ui.mods.fatias.retain(|_, fatia| !tomadas.contains(fatia));
                 mods_capas_tela.clear();
                 for slice in lib.cover.iter_mut() {
