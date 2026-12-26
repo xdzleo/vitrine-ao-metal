@@ -2,155 +2,207 @@
   <img src="docs/img/faixa.jpg" alt="Matrix: o seu PC vira um console" width="100%">
 </p>
 
+<h1 align="center">🟩 Matrix</h1>
+
 <p align="center">
-  <a href="../../releases/latest"><b>Baixar</b></a> ·
-  <a href="#o-que-ele-faz">O que ele faz</a> ·
-  <a href="#temas">Temas</a> ·
-  <a href="#no-celular">No celular</a> ·
-  <a href="#controles">Controles</a> ·
-  <a href="docs/DESENVOLVIMENTO.md">Desenvolvimento</a>
+  <b>Ligue a TV, pegue o controle e jogue.</b><br>
+  Todos os seus jogos numa tela só, em 4K, no ritmo do monitor. Nativo, em Rust e DirectX 12.
 </p>
 
-# Matrix
+<p align="center">
+  <a href="../../releases/latest"><img src="https://img.shields.io/github/v/release/xdzleo/matrix?style=for-the-badge&label=vers%C3%A3o&color=2CF085&labelColor=030605" alt="Última versão"></a>
+  <img src="https://img.shields.io/badge/Rust-030605?style=for-the-badge&logo=rust&logoColor=2CF085" alt="Rust">
+  <img src="https://img.shields.io/badge/DirectX_12-030605?style=for-the-badge" alt="DirectX 12">
+  <img src="https://img.shields.io/badge/Windows_10_%7C_11-030605?style=for-the-badge" alt="Windows 10 e 11">
+</p>
 
-**Ligue a TV, pegue o controle e jogue.** O Matrix é uma tela de console para Windows: junta os jogos da Steam,
-do Xbox, das outras lojas, os locais e os clássicos num lugar só, e tudo se alcança do sofá.
-
-É um programa nativo, em **Rust, Win32 e DirectX 12**. Sem navegador e sem motor de jogo por baixo: a tela inteira
-sai em **uma chamada de desenho por quadro**.
+<p align="center">
+  <a href="../../releases/latest"><b>⬇️ Baixar</b></a> ·
+  <a href="#-leve-de-verdade">⚡ Leveza</a> ·
+  <a href="#-do-catálogo-ao-jogo-sem-tocar-no-mouse">📦 Instalar jogos</a> ·
+  <a href="#-por-dentro">🔬 Por dentro</a> ·
+  <a href="#-cinco-consoles-num-só">🎨 Temas</a> ·
+  <a href="#-no-celular">📱 Celular</a>
+</p>
 
 ![Início do Matrix, com Balatro em destaque e a prateleira de jogos recentes](docs/img/inicio.jpg)
 
-## O que ele faz
+## ⚡ Leve de verdade
+
+Sem Electron, sem navegador desenhando a tela, sem motor de jogo por baixo. Só Win32, DirectX 12 e muito cuidado.
+
+![133 MB de memória, 0,099 ms por quadro, 1 chamada de desenho, 225 ms para abrir, 2 ms de resposta, menos de 2% de um núcleo parado, 97 ms para 1.009 capas, 2,6 ms para achar 51 jogos](docs/img/numeros.png)
+
+<sub>📏 Medido, não estimado, em versões anteriores, numa RTX 5090 com Ryzen 9800X3D. Memória, quadro e abertura são de medições
+diferentes; as capas são com o cache do Windows quente (a frio, 131 ms). No seu PC os números mudam.
+<a href="docs/DESENVOLVIMENTO.md">Como foi medido</a>.</sub>
+
+## 🎮 Tudo num lugar só
 
 | | |
 |---|---|
-| 🎮 **Uma biblioteca só** | Steam, Xbox, Epic, GOG, Ubisoft, EA, Rockstar, Battle.net, Riot, jogos locais, emuladores e ports recompilados. |
-| ⚡ **Menu rápido por cima do jogo** | Volume, FPS, ventoinhas, conquistas, amigos, captura e energia, sem sair da partida. |
-| ⬇️ **Downloads** | Torrent, Real-Debrid e links. Até 5 ao mesmo tempo, com um botão para pôr um na frente. |
-| 🔁 **Quick resume** *(experimental)* | Troque de jogo e volte de onde parou. O anterior espera no SSD. |
-| 🏆 **Conquistas** | Do Xbox e da Steam, na ficha, no menu e com aviso na tela. |
-| 💬 **Amigos** | Xbox, Discord, WhatsApp, Steam e Ubisoft na mesma tela. |
-| 🧩 **Mods** | DLSS 5, RenoDX e Nexus Mods instalados pela ficha do jogo. |
-| ☁️ **Saves** | Os do Xbox na nuvem, baixados e enviados pela ficha. |
-| 📱 **Pelo celular** | Ligue o PC na TV, abra um jogo ou use o celular como controle. |
-| 🖥️ **Duas telas** | Um joga na TV enquanto outra pessoa usa o monitor. |
+| 📚 **Uma biblioteca** | Steam, Xbox, Epic, GOG, Ubisoft, EA, Rockstar, Battle.net, Riot e jogos locais |
+| 🕹️ **Clássicos e Recomp** | Emuladores prontos para jogar e um catálogo de ports recompilados para PC |
+| 🟢 **Menu por cima do jogo** | Volume, FPS, ventoinhas, conquistas, amigos, captura e energia |
+| 📥 **Downloads** | Torrent, Real-Debrid e links. Até 5 juntos, e o **Y** põe um na frente |
+| 🔁 **Quick resume** 🧪 | Troque de jogo e volte de onde parou |
+| 🏆 **Conquistas** | Xbox e Steam, na ficha, no menu e com aviso na tela |
+| 💬 **Social** | Xbox, Discord, WhatsApp, Steam e Ubisoft na mesma tela |
+| 🧩 **Mods com um botão** | DLSS 5, RenoDX e Nexus Mods, direto da ficha |
+| ☁️ **Saves na nuvem** | Os do Xbox, baixados e enviados pela ficha |
+| 👥 **Duas pessoas, um PC** | Uma joga na TV, a outra usa o monitor |
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/img/biblioteca.jpg" alt="Biblioteca com três fileiras de capas"></td>
-    <td width="50%"><img src="docs/img/ficha.jpg" alt="Ficha de Dark Souls III"></td>
+    <td width="50%"><img src="docs/img/biblioteca.jpg" alt="Biblioteca com três fileiras de capas"><br><p align="center">📚 <b>Biblioteca</b></p></td>
+    <td width="50%"><img src="docs/img/ficha.jpg" alt="Ficha de Dark Souls III"><br><p align="center">🎬 <b>Ficha do jogo</b></p></td>
   </tr>
   <tr>
-    <td align="center"><b>Biblioteca</b></td>
-    <td align="center"><b>Ficha do jogo</b></td>
-  </tr>
-  <tr>
-    <td width="50%"><img src="docs/img/menu-rapido.jpg" alt="Menu rápido com volume, FPS, ventoinhas e social"></td>
-    <td width="50%"><img src="docs/img/temas.jpg" alt="Escolha de temas nas Configurações"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>Menu rápido</b></td>
-    <td align="center"><b>Configurações</b></td>
+    <td width="50%"><img src="docs/img/menu-no-jogo.jpg" alt="Menu rápido com um jogo aberto"><br><p align="center">🟢 <b>Menu rápido, com o jogo aberto</b></p></td>
+    <td width="50%"><img src="docs/img/quick-resume.jpg" alt="Lista de jogos guardados no quick resume"><br><p align="center">🔁 <b>Quick resume</b> 🧪</p></td>
   </tr>
 </table>
 
-## Temas
+## 📦 Do catálogo ao jogo, sem tocar no mouse
 
-O tema da casa é o Matrix. Os outros quatro refazem as telas dos consoles, e a troca é na hora.
+![Escolha, baixa, extrai, instala e jogue](docs/img/instalar.png)
+
+**Como pegar um jogo:**
+
+1. 🔗 Em **Configurações > Fontes**, adicione a sua fonte, no formato do Hydra.
+2. 🔎 No **Catálogo**, ache o jogo. **Y** busca, **X** ordena.
+3. 🅰️ Abra a ficha e aperte **Baixar**.
+4. 🛋️ Largue o controle. O Matrix baixa, extrai e instala.
+5. ▶️ Quando terminar, ele avisa na tela, e o jogo está na **Biblioteca**.
+
+**Os repacks se instalam sozinhos.** Ninguém clica em "Avançar":
+
+- 🤖 **Um piloto responde o instalador.** Ele aceita a licença, escolhe a pasta, recusa as ofertas e desmarca o "abrir o
+  jogo", tudo numa área de trabalho invisível. Na sua tela só aparece a porcentagem.
+- 🧠 **Reconhece a família do instalador.** Inno Setup, NSIS, MSI, InstallShield, WiX, Advanced Installer, 7-Zip, WinRAR,
+  `.iso` e outras, cada uma com o seu modo silencioso.
+- 🚀 **FitGirl e DODI têm um caminho direto**, que lê o pacote sem passar pelo instalador.
+- 💾 **Economiza disco.** O `.zip`, o `.7z` e o `.rar` encolhem enquanto o jogo sai deles, e cada parte do repack já usada
+  é apagada.
+- 🧰 **Instala o que faltar.** Visual C++, DirectX e companhia, só os que o jogo pede e só com assinatura digital válida.
+
+> [!NOTE]
+> Se o instalador pedir senha, número de série ou algo que o piloto não entende, ele para e chama você.
+> **O Matrix não traz jogos nem fontes.** Quem adiciona é você: baixe só o que tem direito de usar.
+
+## 🔬 Por dentro
+
+### 🧱 Capas em BC7, direto na placa
+
+A capa é comprimida **uma vez**, por um codificador BC7 escrito aqui, em Rust. Dali em diante ela nunca mais é aberta: a
+placa de vídeo lê os blocos do jeito que estão no disco.
+
+![Uma capa em BC7, o zoom nos blocos de 4 por 4 e a diferença de tamanho](docs/img/bc7.jpg)
+
+### 🚄 Do SSD ao pixel
+
+![SSD, DirectStorage, VRAM, um desenho e tela](docs/img/caminho.png)
+
+- **DirectStorage escrito à mão**, porque a biblioteca do Windows para Rust não traz.
+- **O disco nunca entra no quadro.** Uma thread só dela lê as capas, e a placa guarda as que estão perto da tela.
+- **Memória do quadro reservada uma vez.** Desenhar não pede memória ao Windows.
+
+### 🪝 Uma DLL dentro do Explorer
+
+Escondida de fora, a barra de tarefas sempre volta: basta o mouse encostar na borda ou um programa pedir atenção. Então o
+Matrix resolve **de dentro**.
+
+![O Matrix põe uma DLL de 105 KB dentro do explorer.exe, que segura a barra e se solta sozinha](docs/img/explorer.png)
+
+### 🎯 E o resto da engenharia
+
+| | |
+|---|---|
+| 🎮 **Controle lido na interrupção** | DualSense e Switch Pro por HID direto, numa thread própria e com fila sem travas |
+| ⏱️ **Botão lido por último** | O Matrix espera a hora do quadro e só então lê o controle: de 4,5 para 2 ms |
+| 😴 **Parado, dorme** | Sem nada mudando, o laço de desenho para |
+| 🖼️ **O jogo não perde a tela cheia** | Uma peça dentro dele faz o menu abrir por cima sem a tela piscar |
+| 💤 **Um jogo inteiro no SSD** 🧪 | O quick resume leva a RAM **e** a memória da placa, comprimidas em LZ4 |
+| 🛟 **Se cair, volta** | Um supervisor separado reabre o painel, e o jogo continua aberto |
+| 🛡️ **Longe de anti-cheat** | Achou proteção contra trapaça no jogo, nenhuma peça entra nele |
+| ✅ **1.383 testes automáticos** | Só no programa principal, a cada versão |
+
+## 🎨 Cinco consoles num só
+
+Troque na hora, sem reabrir: **Matrix, PS5ish, Xbox Series, Xbox 360 Metro** e **Xbox 360 Blades**.
+
+<p align="center"><img src="docs/img/temas.webp" alt="Os cinco temas passando um a um" width="100%"></p>
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/img/tema-ps5ish.jpg" alt="Tema PS5ish"></td>
-    <td width="50%"><img src="docs/img/tema-xbox-series.jpg" alt="Tema Xbox Series"></td>
+    <td width="50%"><img src="docs/img/tema-ps5ish.jpg" alt="Tema PS5ish"><br><p align="center"><b>PS5ish</b></p></td>
+    <td width="50%"><img src="docs/img/tema-xbox-series.jpg" alt="Tema Xbox Series"><br><p align="center"><b>Xbox Series</b></p></td>
   </tr>
   <tr>
-    <td align="center"><b>PS5ish</b></td>
-    <td align="center"><b>Xbox Series</b></td>
+    <td width="50%"><img src="docs/img/tema-xbox-360-metro.jpg" alt="Tema Xbox 360 Metro"><br><p align="center"><b>Xbox 360 Metro</b></p></td>
+    <td width="50%"><img src="docs/img/tema-xbox-360-blades.jpg" alt="Tema Xbox 360 Blades"><br><p align="center"><b>Xbox 360 Blades</b></p></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/img/tema-xbox-360-metro.jpg" alt="Tema Xbox 360 Metro"></td>
-    <td width="50%"><img src="docs/img/tema-xbox-360-blades.jpg" alt="Tema Xbox 360 Blades"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>Xbox 360 Metro</b></td>
-    <td align="center"><b>Xbox 360 Blades</b></td>
+    <td width="50%"><img src="docs/img/guia-ps5ish.jpg" alt="Central de controle do PS5ish"><br><p align="center"><b>Central do PS5ish</b></p></td>
+    <td width="50%"><img src="docs/img/guia-xbox-series.jpg" alt="Guia do Xbox Series"><br><p align="center"><b>Guia do Xbox Series</b></p></td>
   </tr>
 </table>
 
-## No celular
+## 📱 No celular
 
-Abra o endereço mostrado em **Configurações > Celular**, no mesmo Wi-Fi, e digite o código. Não precisa instalar
-nada, e funciona até com o Matrix fechado: dá para ligá-lo já entrando num jogo.
+Abra o endereço de **Configurações > Celular** no mesmo Wi-Fi e digite o código. Sem instalar nada, e **até com o Matrix
+fechado**: ligue-o já entrando num jogo, troque de tela, mexa no som ou use o celular como controle.
 
 ![Página do celular: início, jogo aberto, biblioteca, controle e telas](docs/img/celular.jpg)
 
-## Rápido de verdade
+## ⬇️ Instalar o Matrix
 
-Números medidos, não estimados:
+1. Baixe o **`Vitrine-…-Setup.exe`** da [última versão](../../releases/latest). *Vitrine* é o nome interno do Matrix.
+2. Execute e aceite o pedido do Windows. O que faltar vem junto.
+3. Pegue o controle. 🎮
 
-| | |
-|---|---|
-| Processador por quadro | **0,129 ms** (mediana) |
-| Chamadas de desenho por quadro | **1** |
-| Parado na tela | **0,16% a 0,31%** de um núcleo |
-| Achar 51 jogos instalados | **2,6 ms** |
-| Carregar 1009 capas | **97 ms** |
-| Torrent, nos primeiros 25 segundos | **1,8 a 3,3 vezes** o que a 3.1 baixava |
+As próximas versões chegam pelo próprio app, em **Configurações > Sistema > Atualizações**, e dá para voltar atrás.
 
-<sub>RTX 5090 e Ryzen 9800X3D, em 2560x1440 a 359 Hz, em versões anteriores. O torrent foi medido na 3.2, com quatro
-arquivos, numa internet de 1 Gbps. No seu PC os números mudam. Como foi medido:
-<a href="docs/DESENVOLVIMENTO.md">desenvolvimento</a> e <a href="docs/DOWNLOADS-CLASSICOS.md">downloads</a>.</sub>
+> [!IMPORTANT]
+> **Está na 3.1 ou antes?** Instale a 3.2 pelo Setup uma vez, por cima. O repositório mudou de nome, e as versões antigas
+> não acham as novas sozinhas. Contas, jogos e ajustes continuam onde estavam.
 
-## Instalar
+**💻 Precisa de:** Windows 10 (2004) ou 11 de 64 bits, processador com AVX2 e placa com DirectX 12. O DLSS 5 pede uma
+NVIDIA RTX, e o quick resume, uma NVIDIA.
 
-1. Baixe o **`Vitrine-…-Setup.exe`** na [última versão](../../releases/latest).
-2. Execute e aceite o pedido do Windows. O que faltar, como o Visual C++, vem junto.
-3. Abra o **Matrix** pelo Menu Iniciar e pegue o controle.
+**🧪 Experimental:** o quick resume ainda não foi provado em jogos de verdade. Salve antes de trocar de jogo.
 
-As próximas versões chegam pelo próprio app, em **Configurações > Sistema > Atualizações**, e dá para voltar à
-anterior. Contas, jogos, capas e ajustes continuam onde estavam. **Está na 3.1 ou antes?** Instale a 3.2 pelo Setup
-uma vez: o repositório mudou de nome, e as versões antigas não acham as novas sozinhas.
+O instalador não tem assinatura digital, então o Windows pode avisar que não o conhece. Cada versão traz o SHA-256.
 
-**Precisa de:** Windows 10 (2004) ou 11 de 64 bits, processador com AVX2 e placa com DirectX 12. O DLSS 5 pede uma
-NVIDIA RTX, e o quick resume, uma placa NVIDIA.
+## 🎮 Controles
 
-> O instalador não tem assinatura digital, então o Windows pode avisar que não o conhece. Cada versão traz o
-> SHA-256 do arquivo para você conferir.
-
-## Controles
-
-Funciona com controles de Xbox, PlayStation e Switch Pro. Os ícones na tela acompanham o seu.
+Xbox, PlayStation e Switch Pro. Os ícones na tela acompanham o seu.
 
 | Botão | O que faz |
 |---|---|
-| **A** | Abre ou confirma |
-| **B** | Volta |
-| **X** | Favorita, ordena o Catálogo ou abre as opções |
+| **A** / **B** | Abre / volta |
+| **X** | Favorita, ordena ou abre as opções |
 | **Y** | Busca. Em Downloads, põe o jogo na frente |
 | **LB / RB** | Troca de aba |
-| **LT / RT** | Pula páginas; segurado, rola rápido |
+| **LT / RT** | Pula páginas; segurado, voa |
 | **Menu** | Configurações |
 | **Xbox / PS** | Menu rápido. Segurado, troca de aplicativo |
 
-## Saiba mais
+## 📖 Saiba mais
 
-- [Novidades da 3.2.0](docs/RELEASE-3.2.0.md)
-- [Instalação](docs/INSTALACAO.md) e [recuperação](docs/RECUPERACAO.md)
-- [Downloads e clássicos](docs/DOWNLOADS-CLASSICOS.md)
-- [Duas telas](docs/DUAS-TELAS.md)
-- [O visual](DESIGN.md)
-- [Compilar, terminal, medidas e estrutura do código](docs/DESENVOLVIMENTO.md)
+🆕 [Novidades da 3.2.0](docs/RELEASE-3.2.0.md) · 🛟 [Recuperação](docs/RECUPERACAO.md) ·
+📥 [Downloads e clássicos](docs/DOWNLOADS-CLASSICOS.md) · 📦 [Extração e repacks](docs/HATCHZIP-E-REPACKS.md) ·
+👥 [Duas telas](docs/DUAS-TELAS.md) · 🎨 [O visual](DESIGN.md) · 🔧 [Compilar e medir](docs/DESENVOLVIMENTO.md)
 
-Achou um problema? [Abra uma issue](../../issues).
+🐛 Achou um problema? [Abra uma issue](../../issues).
 
-## Créditos
+## 🙏 Créditos
 
 A biblioteca nasceu inspirada no [Omakade](https://github.com/btsouth/omakade). O Matrix também usa
 [rqbit](https://github.com/ikatson/rqbit), [libtorrent](https://libtorrent.org),
 [HatchZip](https://github.com/xevrion/hatchzip), [Xodus](https://github.com/xodus-gaming/xodus),
-[Nexus](https://github.com/domsvoboda/nexus-backend), [DashX360](https://github.com/ZivvoZ/dashx360) e outros
-projetos, listados nas notas de cada versão. As licenças vão junto na instalação.
+[Nexus](https://github.com/domsvoboda/nexus-backend), [DashX360](https://github.com/ZivvoZ/dashx360) e outros projetos,
+listados nas notas de cada versão. As licenças vão junto na instalação.
 
-O Matrix não é afiliado à NVIDIA, à Microsoft, à Sony, à Valve, à Ubisoft nem às outras marcas citadas, nem ao filme
-de mesmo nome. As marcas e as artes dos jogos são dos seus donos.
+<sub>O Matrix não é afiliado à NVIDIA, à Microsoft, à Sony, à Valve, à Ubisoft nem às outras marcas citadas, nem ao filme de
+mesmo nome. As marcas e as artes dos jogos são dos seus donos.</sub>
