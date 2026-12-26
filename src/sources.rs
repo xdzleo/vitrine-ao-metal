@@ -369,6 +369,14 @@ impl Catalogue {
         Source::parse(&bytes).ok()
     }
 
+    /// De que arquivos o catálogo é feito, e de quando é cada um: igual, o catálogo também é.
+    fn marca(&self) -> Vec<(PathBuf, Option<(u64, std::time::SystemTime)>)> {
+        let mut arquivos = vec![self.list_path(), self.states_path(), caminho_das_buscas(&self.root), self.root.join("capas-switch2.json"),
+            crate::launchbox::index_path(&self.root), crate::launchbox::artes_path(&self.root), crate::launchbox::switch2_path(&self.root), crate::launchbox::consoles_path(&self.root)];
+        arquivos.extend(self.urls().iter().map(|url| self.cache_path(url)));
+        arquivos.into_iter().map(|a| { let m = a.metadata().ok().and_then(|m| Some((m.len(), m.modified().ok()?))); (a, m) }).collect()
+    }
+
     /// Guarda o JSON cru, não a estrutura interpretada.
     ///
     /// Guardar o cru é o que permite mudar a interpretação depois sem precisar
@@ -680,6 +688,8 @@ pub struct Snapshot {
     /// Compartilhada: a tela pega o retrato a cada aviso, e copiar 5.000 títulos com as
     /// opções de download dentro travava o quadro em que isso caía.
     pub titles: std::sync::Arc<Vec<Entry>>,
+    /// Os mesmos títulos, já como a tela os usa. A tela tira daqui e fica com eles.
+    pub pronto: std::sync::Arc<crate::catalogo_pronto::Entrega>,
     /// Endereços que responderam com a verificação anti-robô do Cloudflare e
     /// esperam a pessoa passar por ela no navegador (`VerifyProtected`).
     pub protected: Vec<String>,
@@ -745,6 +755,12 @@ struct Shared {
 }
 
 impl Shared {
+    /// Os títulos de agora, com o retrato trancado só pelo tempo de pegá-los: percorrer o
+    /// catálogo com ele trancado parava a tela (46 ms, medido).
+    fn titulos(&self) -> std::sync::Arc<Vec<Entry>> {
+        self.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).titles.clone()
+    }
+
     fn publish(&self, mutate: impl FnOnce(&mut Snapshot)) {
         {
             let mut guard = self
@@ -814,6 +830,8 @@ impl Service {
                      * perde: o que já está no cache não é baixado de novo, e a
                      * gravação de cada capa é atômica. */
                     let mut quer_capas = false;
+                    // O disco de quando o `LoadCached` montou o catálogo pela última vez.
+                    let mut montado = None;
                     // As fontes bloqueadas que já tiveram a tentativa desta abertura.
                     let mut tentadas: std::collections::HashSet<String> = Default::default();
                     loop {
@@ -868,6 +886,17 @@ impl Service {
                                 if com_fontes {
                                     ensure_steam(&worker, &catalogue, &mut steam).await;
                                 }
+                                /* As Configurações pedem a lista a cada entrada, e remontar o
+                                 * catálogo custa segundos de um núcleo: se nada mudou no disco
+                                 * desde a última vez, a lista que está na tela é a certa. */
+                                let agora = Some((steam.is_some(), catalogue.marca()));
+                                if montado == agora {
+                                    // As capas que faltam são procuradas de novo, e o recado velho sai.
+                                    worker.publish(|s| s.status = match s.titles.len() { 0 => String::new(), n => format!("{n} no catálogo") });
+                                    quer_capas = true;
+                                    continue;
+                                }
+                                montado = agora;
                                 publish_cached(&worker, &catalogue, steam.as_ref());
                                 quer_capas = true;
                                 /* Fonte bloqueada que ficou sem jogos e agora tem para onde ir:
@@ -1425,6 +1454,8 @@ fn publish_cached(
      * única pista de um download que falhou seria a ausência de títulos, e
      * ausência não distingue "falhou" de "essa fonte é pequena". */
     let states = catalogue.states();
+    // Cada fonte é lida uma vez só: são centenas de megabytes, e eram duas.
+    let mut sources = Vec::new();
     let rows: Vec<Row> = catalogue
         .urls()
         .into_iter()
@@ -1432,15 +1463,19 @@ fn publish_cached(
             let state = states.get(&url).cloned().unwrap_or_default();
             let protected = state.problem == CHALLENGE;
             match catalogue.cached(&url) {
-                Some(source) => Row {
-                    name: source.name.clone(),
-                    titles: source.usable().count(),
-                    cached: true,
-                    updated: state.updated,
-                    problem: state.problem,
-                    protected,
-                    url,
-                },
+                Some(source) => {
+                    let row = Row {
+                        name: source.name.clone(),
+                        titles: source.usable().count(),
+                        cached: true,
+                        updated: state.updated,
+                        problem: state.problem,
+                        protected,
+                        url,
+                    };
+                    sources.push(source);
+                    row
+                }
                 None => Row {
                     name: String::new(),
                     titles: 0,
@@ -1457,18 +1492,30 @@ fn publish_cached(
     let protected: Vec<String> = rows.iter().filter(|r| r.protected).map(|r| r.url.clone()).collect();
     shared.publish(move |s| s.protected = protected);
 
-    let sources = catalogue.all_cached();
-
     /* UM CARTÃO POR JOGO, com as opções de todas as fontes dentro — o mesmo
      * jogo aparece em várias fontes e às vezes várias vezes na mesma. A arte
      * vem do catálogo da Steam, casada pelo nome; sem casamento, degradê. */
     let mut titles = group_by_game(&sources, steam);
+    drop(sources);
     por_as_capas(&mut titles, catalogue.root());
 
     let total = titles.len();
-    shared.publish(move |s| {
+    let titles = std::sync::Arc::new(titles);
+    // A tela já tem este (mesma assinatura, e ela tirou o último daqui): nada a preparar.
+    let ja_tem = {
+        let (antes, entrega) = {
+            let s = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (s.titles.clone(), s.pronto.clone())
+        };
+        use crate::catalogo_pronto::assinatura;
+        total > 0 && entrega.vazia() && assinatura(&antes) == assinatura(&titles)
+    };
+    let pronto = std::sync::Arc::new(if ja_tem { Default::default() } else { crate::catalogo_pronto::Entrega::com(crate::catalogo_pronto::Pronto::novo(titles.clone())) });
+    // O catálogo velho é solto aqui, e não com o retrato trancado: a tela esperaria por isso.
+    let mut velho = None;
+    shared.publish(|s| {
         s.rows = rows;
-        s.titles = std::sync::Arc::new(titles);
+        velho = Some((std::mem::replace(&mut s.titles, titles), std::mem::replace(&mut s.pronto, pronto)));
         s.status = if total == 0 {
             String::new()
         } else {
@@ -1712,9 +1759,8 @@ async fn procurar_na_loja(
      * também os que já deram "não achei" com as formas de nome antigas: a resposta
      * negativa sem a marca `BUSCA_VERSAO` é de antes e vale procurar de novo, uma vez. */
     let pendentes: Vec<String> = {
-        let snapshot = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut fila: Vec<(bool, String)> = snapshot
-            .titles
+        let titulos = shared.titulos();
+        let mut fila: Vec<(bool, String)> = titulos
             .iter()
             .filter(|e| e.appid == 0 && e.cover_url.is_empty())
             // Console de antes não se pergunta: a loja só tem o jogo de PC de mesmo nome. Eram
@@ -1893,8 +1939,8 @@ async fn buscar_capas_switch_2(shared: &std::sync::Arc<Shared>, catalogue: &Cata
         .is_some_and(|d| d > std::time::Duration::from_secs(24 * 60 * 60));
     let mut mapa = capas_switch_2(catalogue.root());
     let faltam: Vec<String> = {
-        let snapshot = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        snapshot.titles.iter().filter(|t| e_switch_2(t))
+        let titulos = shared.titulos();
+        titulos.iter().filter(|t| e_switch_2(t))
             .filter(|t| match mapa.get(&t.title) { None => true, Some(u) => u.is_empty() && velho })
             .map(|t| t.title.clone()).collect()
     };
@@ -1935,10 +1981,10 @@ async fn capas_e_busca(
     /* A Steam não tem mais nada: o LaunchBox, uma vez (e a cada 30 dias), só se
      * ainda houver cartão sem capa. */
     let faltam = {
-        let snapshot = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        snapshot.titles.iter().any(|t| t.cover_url.is_empty())
+        let titulos = shared.titulos();
+        titulos.iter().any(|t| t.cover_url.is_empty())
             // O índice das caixas de console é novo: quem já tem o geral ainda não o tem.
-            || (!crate::launchbox::consoles_path(catalogue.root()).is_file() && snapshot.titles.iter().any(|t| !t.de_pc()))
+            || (!crate::launchbox::consoles_path(catalogue.root()).is_file() && titulos.iter().any(|t| !t.de_pc()))
     };
     if faltam && crate::launchbox::stale(catalogue.root()) {
         shared.publish(|s| s.working = true);
@@ -2018,18 +2064,7 @@ async fn carregar_lista_da_steam(
 
 /// Baixa a arte dos títulos de catálogo que já têm endereço.
 async fn fetch_catalogue_covers(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue) {
-    let urls: Vec<String> = {
-        let snapshot = shared
-            .snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        snapshot
-            .titles
-            .iter()
-            .map(|entry| entry.cover_url.clone())
-            .filter(|url| !url.is_empty())
-            .collect()
-    };
+    let urls: Vec<String> = shared.titulos().iter().map(|entry| entry.cover_url.clone()).filter(|url| !url.is_empty()).collect();
 
     if urls.is_empty() {
         return;
@@ -3839,4 +3874,23 @@ fn ficha_do_launchbox_traz_a_nota_da_comunidade_e_os_jogadores() {
 fn acento_nao_quebra_o_metacritic() {
     assert_eq!(slug_do_titulo("Pokémon Legends: Z-A"), "pokemon-legends-z-a");
     assert_eq!(so_letras("Pokémon Legends: Z-A"), so_letras("Pokemon Legends: Z-A"));
+}
+
+/// Entrar nas Configurações não remonta o catálogo à toa: a marca só muda quando o disco muda.
+#[cfg(test)]
+#[test]
+fn a_marca_do_catalogo_muda_so_com_o_disco() {
+    let raiz = std::env::temp_dir().join(format!("vitrine-marca-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&raiz);
+    let catalogue = Catalogue::at(raiz.clone());
+    let vazia = catalogue.marca();
+    assert_eq!(vazia, catalogue.marca());
+    std::fs::write(catalogue.list_path(), "https://a/fonte.json\n").unwrap();
+    let com_endereco = catalogue.marca();
+    assert_ne!(vazia, com_endereco);
+    catalogue.store("https://a/fonte.json", br#"{"name":"A","downloads":[]}"#).unwrap();
+    let com_fonte = catalogue.marca();
+    assert_ne!(com_endereco, com_fonte);
+    assert_eq!(com_fonte, catalogue.marca());
+    let _ = std::fs::remove_dir_all(&raiz);
 }

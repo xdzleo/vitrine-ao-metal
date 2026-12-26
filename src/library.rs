@@ -297,6 +297,49 @@ impl Library {
         order
     }
 
+    /// Põe os jogos de `outra` no fim desta, de uma vez.
+    pub fn emendar(&mut self, outra: &Library) {
+        fn textos(de: &str, onde: &[(u32, u32)], para: &mut String, aonde: &mut Vec<(u32, u32)>) {
+            let base = para.len() as u32;
+            para.push_str(de);
+            aonde.extend(onde.iter().map(|&(a, b)| (a + base, b + base)));
+        }
+        textos(&outra.names, &outra.title_span, &mut self.names, &mut self.title_span);
+        textos(&outra.cover_keys, &outra.cover_span, &mut self.cover_keys, &mut self.cover_span);
+        textos(&outra.target_keys, &outra.target_span, &mut self.target_keys, &mut self.target_span);
+        self.source.extend_from_slice(&outra.source);
+        self.minutes.extend_from_slice(&outra.minutes);
+        self.last_played.extend_from_slice(&outra.last_played);
+        self.favorite.extend_from_slice(&outra.favorite);
+        self.completion.extend_from_slice(&outra.completion);
+        self.unlocked.extend_from_slice(&outra.unlocked);
+        self.total.extend_from_slice(&outra.total);
+        self.title_id.extend_from_slice(&outra.title_id);
+        self.cover.extend_from_slice(&outra.cover);
+        self.baixando.extend_from_slice(&outra.baixando);
+        self.plataforma.extend_from_slice(&outra.plataforma);
+        self.appid.extend_from_slice(&outra.appid);
+        self.peso.extend_from_slice(&outra.peso);
+        self.selo.extend_from_slice(&outra.selo);
+    }
+
+    /// `sorted_by_title` depois de um `emendar` em `base`, com a ordem dos emendados já
+    /// pronta: ordena só os de antes e intercala os dois.
+    pub fn ordem_emendada(&self, base: usize, emendados: &[u32]) -> Vec<u32> {
+        let nome = |i: u32| self.title(i as usize).bytes().map(|b| b.to_ascii_lowercase());
+        let mut antes: Vec<u32> = (0..base as u32).collect();
+        antes.sort_by_cached_key(|&i| self.title(i as usize).to_ascii_lowercase());
+        let mut ordem = Vec::with_capacity(base + emendados.len());
+        let mut resto = antes.into_iter().peekable();
+        for i in emendados.iter().map(|i| i + base as u32) {
+            // No empate, o de antes primeiro: a ordenação é estável.
+            while let Some(a) = resto.next_if(|&a| nome(a).le(nome(i))) { ordem.push(a); }
+            ordem.push(i);
+        }
+        ordem.extend(resto);
+        ordem
+    }
+
     /// Índices que sobrevivem ao texto da busca, ao modo e à fonte escolhida.
     pub fn filtered(
         &self,

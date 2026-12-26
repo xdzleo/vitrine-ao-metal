@@ -223,6 +223,8 @@ mod steam_account;
 mod tela_abrindo;
 mod temas;
 mod matrix;
+mod catalogo_pronto;
+mod medida_ajustes;
 mod matrix_inicio;
 mod matrix_intro;
 mod matrix_menu;
@@ -2594,6 +2596,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 segurar = true;
                 scroll_seconds = args.next().and_then(|v| v.parse().ok()).unwrap_or(10);
             }
+            "--medir-ajustes" => { args.next(); }
             "--repro-scroll" => repro_scroll = true,
             "--idle" => {
                 // Mede o peso EM REPOUSO, que e o estado em que um menu de
@@ -4792,7 +4795,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // As opções de download de cada jogo do catálogo, pelo endereço da primeira.
     // Os mesmos títulos do retrato, sem cópia, e onde achar cada um pelo endereço.
     let mut catalogo: std::sync::Arc<Vec<sources::Entry>> = Default::default();
-    let mut catalogo_por_uri: std::collections::HashMap<String, u32> = Default::default();
+    let mut catalogo_pronto = catalogo_pronto::Pronto::default();
     // E o identificador da Steam de cada um, para a ficha pedir nota e lançamento.
 
     let mut cpu_times: Vec<f64> = Vec::with_capacity(4096);
@@ -4926,12 +4929,11 @@ unsafe fn run() -> windows::core::Result<()> {
         }).collect()
     };
     let mut mouse_montagem = 0u64;
-    /* O JOGO DE UM PORT VEM DAS FONTES DO CATÁLOGO: `recomp_fontes` são os títulos delas,
+    /* O JOGO DE UM PORT VEM DAS FONTES DO CATÁLOGO: `catalogo_pronto.nomes` são os títulos delas,
      * prontos para a busca; `recomp_ofertas_de`, o port cujas ofertas estão na tela;
      * `recomp_esperas`, os downloads pedidos (endereço → port), que instalam o port ao
      * chegar; `recomp_esperas_vistas`, os que a fila já mostrou nesta abertura (um que
      * some dela sem ficar pronto foi cancelado). */
-    let mut recomp_fontes = recomp::Fontes::default();
     let mut recomp_ofertas_de = String::new();
     let mut recomp_esperas = recomp::esperas();
     let mut recomp_esperas_vistas: std::collections::HashSet<String> = Default::default();
@@ -5163,7 +5165,9 @@ unsafe fn run() -> windows::core::Result<()> {
             unsafe { let _ = PostMessageW(HWND(janela as *mut _), WM_NULL, WPARAM(0), LPARAM(0)); }
         });
     }
+    let mut medir_ajustes = background_test.then(medida_ajustes::Medida::dos_argumentos).flatten();
     while running {
+        if medir_ajustes.as_mut().is_some_and(medida_ajustes::Medida::comeca) { break; }
         if BENCH_FIM.load(std::sync::atomic::Ordering::Acquire) { break; }
         if frame == 0 { boot_mark("laco: inicio"); }
         /* OS SONS DO TEMA XBOX SAEM AQUI, NO COMEÇO DA VOLTA, e não lá embaixo com os outros:
@@ -5744,7 +5748,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     .map(|l| (l.chave.clone(), if l.jogo.is_empty() { l.titulo.clone() } else { l.jogo.clone() }, l.plataforma.clone()));
                 let chave = quer.as_ref().map(|q| q.0.clone()).unwrap_or_default();
                 if chave != recomp_ofertas_de {
-                    ui.recomp_ofertas = quer.map(|(_, jogo, plataforma)| recomp_fontes.ofertas(&jogo, &plataforma, &catalogo)).unwrap_or_default();
+                    ui.recomp_ofertas = quer.map(|(_, jogo, plataforma)| catalogo_pronto.nomes.ofertas(&jogo, &plataforma, &catalogo)).unwrap_or_default();
                     ui.recomp_oferta = 0;
                     recomp_ofertas_de = chave;
                     // Para a captura de tela (`--shot`): a folha de baixar já aberta.
@@ -7230,6 +7234,7 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty = true;
         }
         if ui.media_demora != palco.demora(Instant::now()) { dirty = true; }
+        if medir_ajustes.as_ref().is_some_and(medida_ajustes::Medida::chegou_a_hora) { dirty = true; }
         if !dirty {
             descartados = 0;
             // Workers publish before signaling an auto-reset event. Check all
@@ -7291,6 +7296,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if idle_seconds>0 { wait.at(wall_at_first_frame.checked_add(std::time::Duration::from_secs(idle_seconds))); }
             // A seção Tela aberta relê as telas (a resposta acorda o laço pelo canal).
             if !telas_pedidas { wait.at(telas_em.map(|t|t+TELAS_A_CADA)); }
+            if let Some(m)=medir_ajustes.as_mut() { m.fecha(std::time::Duration::ZERO); wait.at(Some(m.acorda())); }
             let mut handles=[HANDLE::default();4];let mut count=0;
             for handle in [Some(events.wake_handle()),worker_wake,cli_inbox.as_ref().map(download_cli::Inbox::handle),vigia_links.as_ref().map(deep_link::Vigia::handle)].into_iter().flatten() {
                 if !handle.is_invalid() { handles[count]=handle;count+=1; }
@@ -7338,6 +7344,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         let cpu_start = Instant::now();
+        if let Some(m) = medir_ajustes.as_mut() { m.servicos_prontos(); }
 
         // A memória do quadro anterior volta inteira ao custo de uma atribuição.
         arena.reset();
@@ -7345,6 +7352,7 @@ unsafe fn run() -> windows::core::Result<()> {
         // O que a pessoa acabou de fazer vale para ESTE quadro, não para o
         // próximo — daí a leitura acontecer antes de qualquer decisão.
         let mut pending = PENDING.with(|p| colher(&mut p.borrow_mut()));
+        if medir_ajustes.as_mut().is_some_and(medida_ajustes::Medida::proxima) { pending.tab_next = true; }
         if vigia_links.as_ref().is_some_and(deep_link::Vigia::chegou) {
             pending.link = true;
         }
@@ -7799,6 +7807,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         if frame == 0 { boot_mark("laco: controle"); }
         let mut console_action=console_model::Action::None;
+        if medir_ajustes.as_mut().is_some_and(medida_ajustes::Medida::entrar) { console_action=console_model::Action::Settings; }
         if pending.guide {
             if diag(){eprintln!("diag guia: tratando; tela={:?} pagina={:?} jogo={}",ui.screen,ui.console.page,active_game.is_some());}
             guide_probe.begin(pending.guide_at.unwrap_or_else(input::qpc));
@@ -8844,7 +8853,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 celular::Pedido::Jogo { i } if i < lib.len() => {
                     let mut v = celular::jogo_json(&lib, i);
                     if lib.source[i] == library::Source::Catalogue {
-                        let opcoes: Vec<serde_json::Value> = catalogo_por_uri.get(lib.target(i)).map(|&n| {
+                        let opcoes: Vec<serde_json::Value> = catalogo_pronto.por_uri.get(lib.target(i)).map(|&n| {
                             catalogo[n as usize].options.iter().map(|o| serde_json::json!({
                                 "fonte": o.source_name, "titulo": o.title, "tamanho": o.file_size,
                                 "data": o.upload_date.chars().take(10).collect::<String>(), "uri": o.uri,
@@ -8944,14 +8953,14 @@ unsafe fn run() -> windows::core::Result<()> {
                 celular::Pedido::Baixar { i, titulo, uri } => {
                     // A biblioteca pode ter mudado desde que o celular a leu: confere pelo título
                     // e, havendo o mesmo nome noutro console, pela opção pedida.
-                    let e_dele = |i: usize| uri.as_ref().is_some_and(|uri| opcao_do_cartao(&lib, i, &catalogo, &catalogo_por_uri, |u| u == uri));
+                    let e_dele = |i: usize| uri.as_ref().is_some_and(|uri| opcao_do_cartao(&lib, i, &catalogo, &catalogo_pronto.por_uri, |u| u == uri));
                     let i = if i < lib.len() && lib.title(i) == titulo && (uri.is_none() || e_dele(i)) { Some(i) }
                         else { cartao_do_catalogo(&lib, &titulo, e_dele).filter(|_| uri.is_some()).or_else(|| (0..lib.len()).find(|&g| lib.title(g) == titulo)) };
                     match i {
                         None => serde_json::json!({ "erro": "esse jogo saiu da biblioteca" }),
                         Some(i) if lib.source[i] == library::Source::Catalogue => {
                             // Só uma das opções do próprio jogo: o celular não manda baixar qualquer endereço.
-                            let opcao = catalogo_por_uri.get(lib.target(i))
+                            let opcao = catalogo_pronto.por_uri.get(lib.target(i))
                                 .and_then(|&n| catalogo[n as usize].options.iter().find(|o| Some(&o.uri) == uri.as_ref()).cloned());
                             match opcao {
                                 Some(o) => {
@@ -10323,7 +10332,9 @@ unsafe fn run() -> windows::core::Result<()> {
 
             /* O NÚMERO DE JOGOS NÃO BASTA: quando a busca da loja acha um jogo, ele
              * ganha capa e o total continua igual, e a capa nunca chegaria à grade. */
-            let assinatura = (snapshot.titles.len(), snapshot.titles.iter().filter(|e| !e.cover_url.is_empty()).count());
+            let assinatura = catalogo_pronto::assinatura(&snapshot.titles);
+            // O que veio pronto junto destes títulos. O que não servir é solto fora da tela.
+            let mut entregue = snapshot.pronto.tirar();
             if catalogue_titles != assinatura {
                 catalogue_titles = assinatura;
 
@@ -10340,36 +10351,31 @@ unsafe fn run() -> windows::core::Result<()> {
                 for i in 0..lib.len() {
                     if lib.source[i] != library::Source::Catalogue { lib.copy_entry(i, &mut updated); }
                 }
-                lib = updated;
-                catalogo = snapshot.titles.clone();
-                recomp_fontes = recomp::Fontes::novo(&catalogo);
+                let mut novo = entregue.take().filter(|p| std::sync::Arc::ptr_eq(&p.titulos, &snapshot.titles))
+                    .unwrap_or_else(|| catalogo_pronto::Pronto::novo(snapshot.titles.clone()));
+                let peca = novo.peca.take().unwrap_or_else(|| catalogo_pronto::Peca::nova(&novo.titulos));
+                let velhos = (std::mem::replace(&mut catalogo, snapshot.titles.clone()), std::mem::replace(&mut catalogo_pronto, novo));
                 recomp_ofertas_de.clear();
                 ui.recomp_ofertas.clear();
-                catalogo_por_uri.clear();
-                for (numero, entry) in snapshot.titles.iter().enumerate() {
-                    catalogo_por_uri.insert(entry.uri.clone(), numero as u32);
-                    let index = lib.push(&entry.title, library::Source::Catalogue, 0, 0);
-                    lib.plataforma[index] = library::console_do_codigo(&entry.platform);
-                    // Só o de PC: é por este número que vêm o preço da Steam e as listas do Catálogo.
-                    if entry.de_pc() { lib.appid[index] = entry.appid; }
-                    lib.set_cover_key(index, &entry.cover_url);
-                    lib.set_target(index, &entry.uri);
-                    lib.cover[index] = if entry.cover_url.is_empty() {
-                        -1
-                    } else {
-                        cover_array.slice_of(&entry.cover_url)
-                    };
+                let base = updated.len();
+                lib = updated;
+                lib.emendar(&peca.lib);
+                for (capa, arquivo) in lib.cover[base..].iter_mut().zip(&peca.capas) {
+                    if !arquivo.is_empty() { *capa = cover_array.fatia_do_arquivo(arquivo); }
                 }
 
                 for i in 0..lib.len(){if let Some(p)=ui.play_history.get(lib.target(i)){
                     lib.last_played[i]=p.last_played;lib.minutes[i]=lib.minutes[i].max((p.seconds/60).min(u32::MAX as u64) as u32);
                 }}
                 lib.ordenar_catalogo(ui.ordem_catalogo, &ui.listas);
-                order = lib.sorted_by_title();
+                order = lib.ordem_emendada(base, &peca.ordem);
                 console_layout::refresh_home(&mut ui,&lib,&order);
                 visible = filtrar(&lib, &order, &ui);
                 reencontrar_foco(&mut ui, &lib, &visible, marcas);
+                // Soltar centenas de milhares de textos também demora: não na tela.
+                let _ = std::thread::Builder::new().name("matrix-catalogo-velho".into()).spawn(move || drop((velhos, peca)));
             }
+            if let Some(sobra) = entregue { let _ = std::thread::Builder::new().name("matrix-catalogo-velho".into()).spawn(move || drop(sobra)); }
         }
 
         /* O RETRATO DA FILA. Ele chega JÁ FORMATADO: nada aqui chama
@@ -10385,7 +10391,7 @@ unsafe fn run() -> windows::core::Result<()> {
              * quem baixava a segunda ficava sem capa em Downloads e sem barra no cartão. */
             for linha in snapshot.linhas.iter().filter(|l| !l.titulo.is_empty()) {
                 if !onde_na_lib.contains_key(&linha.id) {
-                    if let Some(i) = cartao_do_catalogo(&lib, &linha.titulo, |i| opcao_do_cartao(&lib, i, &catalogo, &catalogo_por_uri, |u| queue::identidade(u).0 == linha.id)) { onde_na_lib.insert(linha.id, i); }
+                    if let Some(i) = cartao_do_catalogo(&lib, &linha.titulo, |i| opcao_do_cartao(&lib, i, &catalogo, &catalogo_pronto.por_uri, |u| queue::identidade(u).0 == linha.id)) { onde_na_lib.insert(linha.id, i); }
                 }
             }
             // Instalando, o cartão já aponta para o instalador: é por ele que a barra e a capa chegam.
@@ -10485,7 +10491,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 if let Some(i) = (0..lib.len())
                     .find(|&i| !lib.target(i).is_empty()
                         && (lib.target(i) == pronto.uri || (!pronto.antes.is_empty() && lib.target(i) == pronto.antes)))
-                    .or_else(|| cartao_do_catalogo(&lib, &pronto.titulo, |i| opcao_do_cartao(&lib, i, &catalogo, &catalogo_por_uri, |u| u == pronto.uri)).filter(|_| !(0..lib.len()).any(|i| lib.target(i) == pronto.alvo)))
+                    .or_else(|| cartao_do_catalogo(&lib, &pronto.titulo, |i| opcao_do_cartao(&lib, i, &catalogo, &catalogo_pronto.por_uri, |u| u == pronto.uri)).filter(|_| !(0..lib.len()).any(|i| lib.target(i) == pronto.alvo)))
                 {
                     lib.source[i] = library::Source::Local;
                     lib.set_target(i, &pronto.alvo);
@@ -10798,7 +10804,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     .map(|&i| i as usize)
                     .filter(|&g| g < lib.len())
                     .filter_map(|g| match lib.source[g] {
-                        library::Source::Catalogue => catalogo_por_uri.get(lib.target(g)).map(|&n| catalogo[n as usize].appid),
+                        library::Source::Catalogue => catalogo_pronto.por_uri.get(lib.target(g)).map(|&n| catalogo[n as usize].appid),
                         library::Source::Steam => Some(lib.title_id[g] as u32),
                         _ => None,
                     })
@@ -11026,7 +11032,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 .map(|g| match lib.source[g] {
                     /* SEM A STEAM, O LAUNCHBOX: jogo de console do catálogo (PS2, Switch…)
                      * não tem número na Steam; a ficha vem do LaunchBox, pela plataforma. */
-                    library::Source::Catalogue => catalogo_por_uri.get(lib.target(g)).map_or(0, |&n| {
+                    library::Source::Catalogue => catalogo_pronto.por_uri.get(lib.target(g)).map_or(0, |&n| {
                         let e = &catalogo[n as usize];
                         if e.appid > 0 { e.appid } else { nomes_lb.get(&sources::chave_lb(&e.title, &e.platform)).copied().unwrap_or(0) }
                     }),
@@ -11061,7 +11067,7 @@ unsafe fn run() -> windows::core::Result<()> {
             let posicao = if ui.screen == layout::Screen::Detail { Some(ui.detail) } else if ui.screen == layout::Screen::Library { Some(ui.selected) } else { None };
             if let Some(g) = posicao.and_then(|p| visible.get(p)).map(|&g| g as usize).filter(|&g| g < lib.len()) {
                 let pedido = match lib.source[g] {
-                    library::Source::Catalogue => catalogo_por_uri.get(lib.target(g)).map(|&n| &catalogo[n as usize])
+                    library::Source::Catalogue => catalogo_pronto.por_uri.get(lib.target(g)).map(|&n| &catalogo[n as usize])
                         .filter(|e| e.appid == 0).map(|e| (e.title.clone(), e.platform.clone())),
                     library::Source::Steam | library::Source::Xbox => None,
                     library::Source::Classics => Some((lib.title(g).to_string(), lib.plataforma[g].to_string())),
@@ -11201,7 +11207,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     // Catálogo não tem o que sincronizar: o botão (e a posição
                     // dele na navegação) some junto, como em `DetailAction::visible`.
                     ui.steam_unlocked.clear();ui.steam_unlocked_ids.clear();ui.sync_plano=None;
-                    ui.detail_options = catalogo_por_uri
+                    ui.detail_options = catalogo_pronto.por_uri
                         .get(lib.target(g))
                         .map(|&n| {
                             catalogo[n as usize].options
@@ -12154,6 +12160,7 @@ unsafe fn run() -> windows::core::Result<()> {
             &arena, MAX_QUADS, &theme, &atlas, &fonts, &lib, &visible, &ui,
             width as f32, height as f32,
         ).expect("a arena não coube o quadro");
+        if let Some(m) = medir_ajustes.as_mut() { m.fecha(pacing_wait); }
         if preview_notification {
             let t_previa = if sequencia.is_some() { frame.saturating_sub(SEQ_INICIO) as f32 / 30.0 } else { preview_t };
             // Na sequência, um fundo de jogo qualquer atrás do recorte, e não o Início.
@@ -12499,6 +12506,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let cpu_used = process_cpu_ms() - cpu_at_first_frame;
     let wall = wall_at_first_frame.elapsed().as_secs_f64() * 1000.0;
 
+    if let Some(m) = &medir_ajustes { m.relatorio(); }
     if frame_limit.is_some() || scroll_seconds > 0 {
         let mut piores: Vec<(usize, f64)> = cpu_times.iter().copied().enumerate().collect();
         piores.sort_by(|a, b| b.1.total_cmp(&a.1));

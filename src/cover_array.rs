@@ -416,12 +416,10 @@ impl CoverArray {
     }
 
     /// Onde a arte desta chave está, ou -1 quando ainda não subiu.
-    pub fn slice_of(&self, key: &str) -> i32 {
-        self.resident
-            .get(&covers::Cache::file_name(key))
-            .copied()
-            .unwrap_or(-1)
-    }
+    pub fn slice_of(&self, key: &str) -> i32 { self.fatia_do_arquivo(&covers::Cache::file_name(key)) }
+
+    /// O mesmo, com o nome do arquivo da capa já feito.
+    pub fn fatia_do_arquivo(&self, stem: &str) -> i32 { self.resident.get(stem).copied().unwrap_or(-1) }
 
     /// Procura no cache o que ainda não está no vetor e põe na fila.
     ///
