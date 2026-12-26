@@ -27,6 +27,8 @@ mod guia_pc;
 mod mouse_controle;
 mod ponteiro;
 mod aviso_firewall;
+mod prioridade_rede;
+mod reserva_disco;
 mod instalado_onde;
 mod barra_tarefas;
 mod foco_trava;
@@ -116,6 +118,7 @@ mod perfil;
 mod g_estimado;
 mod aparelhos;
 mod jogo_sem_foco;
+mod retomar;
 mod guarda_tv;
 mod steam_overlay;
 mod ponte_steam;
@@ -147,6 +150,9 @@ mod conquistas_extra;
 mod classic_art;
 mod installed_package;
 mod celular;
+mod celular_base;
+mod celular_pc;
+mod celular_servico;
 mod processos;
 mod loja_windows;
 #[cfg(test)]
@@ -449,6 +455,8 @@ fn save_prefs(ui: &layout::UiState) {
         controller_icons: ui.controller_icons,
         bridge_auto: ui.bridge_auto,
         pular_launcher: ui.pular_launcher,
+        quick_resume: ui.quick_resume,
+        avisos_firewall: ui.avisos_firewall,
         monitor: ui.monitor_id.clone(),
         games_follow: ui.games_follow,
         fullscreen_always: ui.fullscreen_always,
@@ -577,6 +585,24 @@ unsafe fn levar_jogo(game:Option<&bridge_model::Target>,to:windows::Win32::Graph
         ui.console.message="O jogo está em tela cheia na outra tela e não pode ser movido com segurança. Nas opções de vídeo dele, escolha tela cheia sem bordas: aí ele acompanha a tela do console.".into();
     }
     r
+}
+/// A tela do console passa a ser `target`, com o jogo junto. `Ok(true)`: era outra, e o Matrix
+/// precisa reabrir nela (o swap chain é do tamanho da tela).
+unsafe fn trocar_tela_do_console(target:&monitors::Monitor,ui:&mut layout::UiState,tem_jogo:bool,janela:Option<&bridge_model::Target>)->Result<bool,String>{
+    let current=monitors::chosen(&ui.monitors,&ui.monitor_id).map(|m|m.id);
+    monitor_activation::enable(&target.id,false)?;
+    ui.monitors=monitors::list();
+    ui.monitor_choices=monitor_activation::available(&ui.monitors);
+    ui.monitor_id=target.id.clone();
+    save_prefs(ui);
+    if ui.games_follow{apply_primary(&target.id,ui);}
+    /* O JOGO VAI JUNTO. Depois de a tela virar a principal (o arranjo muda as coordenadas), a
+     * janela do jogo anda para ela; a Vitrine reinicia lá e o devolve para a frente (`Recovered`). */
+    if ui.games_follow&&tem_jogo{
+        if let Some(tela)=monitors::chosen(&ui.monitors,&target.id){levar_jogo(janela,monitors::monitor_of_rect(tela.rect),ui);}
+    }
+    tela_dos_jogos(ui);
+    Ok(current.as_deref()!=Some(target.id.as_str()))
 }
 unsafe fn park_dashboard(hwnd:HWND){
     DASHBOARD_REQUESTED.with(|v|v.set(false));
@@ -1683,6 +1709,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             if !BACKGROUND_TEST.with(std::cell::Cell::get){let _=ShowWindow(hwnd,SW_RESTORE);}
             LRESULT(0)
         }
+        /* O PC VAI DESLIGAR (ou a pessoa sair da conta). O Matrix é avisado antes dos outros
+         * programas (ver `SetProcessShutdownParameters`) e fecha os jogos guardados: parados, eles
+         * não respondem ao Windows, que ficaria na tela "este aplicativo está impedindo". */
+        WM_QUERYENDSESSION => {
+            const FECHAR_O_APLICATIVO: isize = 1; // ENDSESSION_CLOSEAPP: só o Matrix fecha (o instalador dele).
+            if l.0 & FECHAR_O_APLICATIVO == 0 && !BACKGROUND_TEST.with(std::cell::Cell::get) { retomar::encerrar_todos(); }
+            LRESULT(1)
+        }
         WM_CLOSE => {
             // Closing is an explicit, confirmed Settings/Power action. A launcher
             // mapping B/Escape/Alt-F4 must not tear down the console shell.
@@ -1863,6 +1897,7 @@ fn xbox_loja_linhas(
             fracao: (a.pct / 100.0).clamp(0.0, 1.0),
             cor,
             arquivos: (0, 0),
+            primeiro: None,
             alvo: format!("{}{id}", xbox_loja::PREFIXO),
         }
     }).collect()
@@ -1909,6 +1944,7 @@ fn steam_loja_linhas(
             fracao: (a.pct / 100.0).clamp(0.0, 1.0),
             cor,
             arquivos: (0, 0),
+            primeiro: None,
             alvo: alvo.unwrap_or_else(|| format!("{}{appid}", steam_loja::PREFIXO)),
         }
     }).collect()
@@ -1943,6 +1979,7 @@ fn nexus_linhas(r: &nexus::Retrato, tirada: u64) -> Vec<layout::DownloadRow> {
         fracao: fracao.clamp(0.0, 1.0),
         cor,
         arquivos: (0, 0),
+        primeiro: None,
         alvo: a.alvo.clone(),
     }]
 }
@@ -2051,6 +2088,7 @@ fn fila_de_exemplo(n: usize) -> Vec<layout::DownloadRow> {
                 fracao,
                 cor,
                 arquivos: (2, 3),
+                primeiro: Some(i == 0),
                 alvo: String::new(),
             }
         })
@@ -2790,6 +2828,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 add_source(&url, file.as_deref());
                 return Ok(());
             }
+            "--celular-teste" => {}
             other => eprintln!("argumento ignorado: {other}"),
         }
     }
@@ -3595,6 +3634,8 @@ unsafe fn run() -> windows::core::Result<()> {
     // A arte do jogo em tela cheia, do clique até a janela dele aparecer.
     let mut abrindo: Option<tela_abrindo::Abrindo> = None;
     let mut abrindo_em = Instant::now();
+    // O jogo aberto indo para o SSD antes de o outro abrir (ver `retomar`): o que a tela diz.
+    let mut guardando = String::new();
     let mut ultimo_botao = Instant::now();
     let mut arte_textura: Option<midia::MediaTexture> = None;
     let mut arte_espera: Option<(u32, Vec<u8>)> = None;
@@ -3672,6 +3713,10 @@ unsafe fn run() -> windows::core::Result<()> {
     } else {
         std::path::PathBuf::from(prefs_download.pasta.trim())
     };
+    // Os ports já montados ficam onde nasceram, mesmo com a pasta de downloads trocada.
+    let pasta_do_recomp = prefs_download.pastas_de_jogos(&raiz_vitrine).into_iter().map(|p| p.join("Recomp"))
+        .find(|p| std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_some()))
+        .unwrap_or_else(|| pasta_download.join("Recomp"));
     // A pasta de agora e as de antes da troca: os jogos baixados nelas continuam aqui.
     let installed = installed::scan_com(&prefs_download.pastas_de_jogos(&raiz_vitrine));
     /* AS PASTAS DE JOGOS: um processo com executável dentro delas é jogo,
@@ -3786,6 +3831,13 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.console.selected = std::env::args().skip_while(|a| a != "--dlss5-sel").nth(1).and_then(|v| v.parse().ok()).unwrap_or(1);
         }
     }
+    // O mesmo para o quick resume (`--shot ... --guardados-exemplo`).
+    if shot.is_some() && std::env::args().any(|a| a == "--guardados-exemplo") {
+        ui.running_name="Sekiro: Shadows Die Twice".into(); ui.home_running=0; ui.console_clock="15:10".into(); ui.guardados=retomar::exemplo();
+        ui.screen = layout::Screen::Console;
+        if open_quick { ui.console.selected=console_model::quick_index(console_model::QuickItem::Guardados); }
+        else { ui.console.open(console_model::Page::Guardados); ui.console.selected = 1; }
+    }
     ui.console_art = console_ready;
     ui.controller_art = controller_art_ready;
     /* Sem movimento quando a pessoa desligou animacoes no Windows, e nas
@@ -3843,6 +3895,11 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.steam_overlay_off = preferences.steam_overlay_off;
     ui.pular_launcher = preferences.pular_launcher;
     sem_launcher::escolher(ui.pular_launcher);
+    ui.quick_resume = preferences.quick_resume;
+    ui.avisos_firewall = preferences.avisos_firewall;
+    retomar::ligar(ui.quick_resume);
+    // O primeiro a saber que o PC vai desligar: ver `WM_QUERYENDSESSION`.
+    let _ = windows::Win32::System::Threading::SetProcessShutdownParameters(0x3FF, 0);
     steam_overlay::escolher(ui.steam_overlay_off);
     ui.steam_bridge = preferences.steam_bridge;
     ponte_steam::escolher(ui.steam_bridge);
@@ -3937,9 +3994,14 @@ unsafe fn run() -> windows::core::Result<()> {
     let loja = xbox_loja::Servico::start();
     // A biblioteca e os downloads no celular, pela rede de casa (ver `celular.rs`).
     // Desligado em Configurações > Celular fica desligado: nem a porta abre.
-    let mut celular = if preferences.celular { celular::Servidor::start() } else { None };
+    // Nas fotos e nos testes de tela também não: eles registrariam o serviço no PC da pessoa.
+    // `--celular-teste` (só com `--background-test`, que tem perfil próprio): abre a porta de dentro
+    // sem registrar nem abrir o serviço, para um `matrix_celular --ensaio` falar com este Matrix.
+    let celular_teste = background_test && std::env::args().any(|a| a == "--celular-teste");
+    let com_celular = preferences.celular && !console_test && !background_test && !sample_library && shot.is_none() && frame_limit.is_none() && bench_entrada == 0;
+    let mut celular = if com_celular || celular_teste { celular::Servidor::start(!celular_teste) } else { None };
     if let Some(c) = &celular {
-        eprintln!("celular: {}", c.endereco);
+        eprintln!("celular: {}", c.endereco_curto);
         // O código, e não a chave: seis dígitos se digitam no celular. O endereço completo fica em
         // `celular-endereco.txt`, na pasta do Tungsten.
         ui.status = format!("No celular, na mesma rede: {} · código {}", c.endereco_curto, c.codigo);
@@ -3972,16 +4034,18 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut aviso_atual: Option<aviso::Aviso> = None;
     let mut aviso_olhado = Instant::now();
     let mut aviso_pedido: Option<(isize, Instant)> = None;
-    /* O AVISO DO FIREWALL (ver `aviso_firewall.rs`): um cartão ao lado do diálogo do
-     * Windows, respondido com A (permitir) ou B (recusar), com ou sem jogo na frente. */
-    let firewall = (!background_test && shot.is_none()).then(aviso_firewall::Servico::start);
+    /* O AVISO DO FIREWALL (ver `aviso_firewall.rs`) NÃO APARECE: nem o do Windows, nem o
+     * cartão. Um programa novo fica bloqueado para quem vem de fora, calado. O cartão, que
+     * pergunta com A (permitir) ou B (recusar), só com "avisos_firewall=1" nas preferências. */
+    let de_verdade = !background_test && shot.is_none();
+    let firewall = (de_verdade && preferences.avisos_firewall).then(aviso_firewall::Servico::start);
     let mut firewall_ctl = aviso_firewall::Controle::default();
     let mut firewall_cartao: Option<aviso_firewall::Cartao> = None;
-    /* SEM O AVISO DO WINDOWS: enquanto o Tungsten roda, quem pergunta é o cartão (o objetivo
-     * é nunca precisar de teclado nem mouse). Ao fechar, o aviso do Windows volta. */
+    /* SEM O AVISO DO WINDOWS enquanto o Tungsten roda (o objetivo é nunca precisar de teclado
+     * nem mouse). Ao fechar, ele volta como a pessoa tinha deixado no Windows. */
     struct AvisosDoWindows(bool);
     impl Drop for AvisosDoWindows { fn drop(&mut self) { if self.0 { aviso_firewall::devolver_avisos(); } } }
-    let _avisos_do_windows = AvisosDoWindows(firewall.is_some() && aviso_firewall::assumir_avisos());
+    let _avisos_do_windows = AvisosDoWindows(de_verdade && aviso_firewall::assumir_avisos());
     if !background_test && shot.is_none() {
         let _ = std::thread::Builder::new().name("vitrine-gamebar".into()).spawn(aviso::calar_gamebar);
     }
@@ -3995,6 +4059,8 @@ unsafe fn run() -> windows::core::Result<()> {
     // O alvo da Biblioteca e o jogo que abre quando o save dele estiver pronto.
     let mut save_pendente: Option<(String, game_session::Game)> = None;
     let mut save_jogando: Option<(saves::Jogo, saves::Vistos)> = None;
+    // O save dos jogos que saíram da frente sem fechar (o quick resume): só sincroniza no fim deles.
+    let mut saves_de_fora: std::collections::HashMap<String, (saves::Jogo, saves::Vistos)> = Default::default();
     // A ficha precisa ler os saves de novo (jogou, sincronizou, trocou de conta ou voltou a ela).
     let mut save_reler = false;
     let mut save_conta = String::new();
@@ -4278,7 +4344,7 @@ unsafe fn run() -> windows::core::Result<()> {
         ui.debrid_ok = true;
         ui.download_pick = ui.downloads[0].id;
         ui.download_livre = "312,0 GB livres em D:".into();
-        ui.download_pasta = "D:\\Vitrine".into();
+        ui.download_pasta = "D:\\Matrix".into();
     }
     if open_detail {
         if let Some(app) = preview_game.filter(|_| shot.is_some()) {
@@ -4857,7 +4923,7 @@ unsafe fn run() -> windows::core::Result<()> {
      * (ate 90 s, com o catalogo do GitHub) para a foto mostrar a lista de verdade. */
     if shot.is_some() && ui.screen == layout::Screen::Library && ui.source_filter == recomp_screen::ABA {
         let srv = recomp::Servico::iniciar();
-        srv.enviar(recomp::Comando::Carregar { candidatos: recomp_candidatos(&lib), raiz: pasta_download.join("Recomp"), atualizar: false });
+        srv.enviar(recomp::Comando::Carregar { candidatos: recomp_candidatos(&lib), raiz: pasta_do_recomp.clone(), atualizar: false });
         let fim = Instant::now() + std::time::Duration::from_secs(90);
         while Instant::now() < fim {
             if let Some(r) = srv.poll(&mut recomp_visto) {
@@ -5584,7 +5650,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if iniciar { recomp_srv = Some(recomp::Servico::iniciar()); }
             if iniciar || (na_aba && !recomp_na_aba) {
                 if let Some(srv) = recomp_srv.as_ref() {
-                    srv.enviar(recomp::Comando::Carregar { candidatos: recomp_candidatos(&lib), raiz: pasta_download.join("Recomp"), atualizar: false });
+                    srv.enviar(recomp::Comando::Carregar { candidatos: recomp_candidatos(&lib), raiz: pasta_do_recomp.clone(), atualizar: false });
                 }
             }
             recomp_na_aba = na_aba;
@@ -5613,7 +5679,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     recomp_screen::Pedido::Cancelar(repo) => srv.enviar(recomp::Comando::Cancelar(repo)),
                     recomp_screen::Pedido::Caminho(repo, caminho) => srv.enviar(recomp::Comando::Caminho(repo, caminho)),
                     recomp_screen::Pedido::Atualizar => srv.enviar(recomp::Comando::Carregar {
-                        candidatos: recomp_candidatos(&lib), raiz: pasta_download.join("Recomp"), atualizar: true }),
+                        candidatos: recomp_candidatos(&lib), raiz: pasta_do_recomp.clone(), atualizar: true }),
                     /* BAIXAR É A FILA DE SEMPRE: o mesmo caminho do botão Baixar do
                      * Catálogo (torrent embutido, Real-Debrid se houver conta). O port
                      * que só pede a cópia no menu dele é instalado já; o que precisa
@@ -5780,6 +5846,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     launcher_stage=None;ui.bridge.stage=None;ui.bridge.launch_remaining=None;launcher_escondido=None;
                     if let Some(a)=abrindo.as_mut(){a.abriu.get_or_insert_with(Instant::now);}
                     if game.xbox_account.is_empty(){game.xbox_account=ui.xbox_xuid.clone();}
+                    // Voltou do quick resume: o save anotado na abertura já é o desta partida.
+                    if let Some(s)=saves_de_fora.remove(&game.target){save_jogando.get_or_insert(s);}
                     /* GTA VI (emulador de PC): o título do Xbox é o da loja, para a presença e as
                      * conquistas, venha o jogo da Biblioteca, de um launcher ou adotado. */
                     let gta6 = conquistas_gta6::e_alvo_gta6(&game.target);
@@ -5881,7 +5949,18 @@ unsafe fn run() -> windows::core::Result<()> {
                     else if recovered {ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);sessions.send(game_session::Command::Resume);}
                     else {park_dashboard(hwnd);ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);}
                 }
-                game_session::Event::Ended => {
+                game_session::Event::Guardando(nome) => {
+                    ui.status=format!("Guardando {nome} no SSD…");ui.console.message=ui.status.clone();
+                    guardando=ui.status.clone();
+                }
+                game_session::Event::Guardados => {
+                    // Um guardado que fechou de vez: agora sim o save dele vai para as outras origens.
+                    let fechados:Vec<String>=saves_de_fora.keys().filter(|k|!retomar::guardado(k)&&active_game.as_ref().is_none_or(|g|&g.target!=*k)&&last_game.as_ref().is_none_or(|g|&g.target!=*k)).cloned().collect();
+                    for k in fechados{if let Some((jogo,vistos))=saves_de_fora.remove(&k){saves.send(saves::Comando::Sincronizar{jogo,vistos});}}
+                }
+                fim @ (game_session::Event::Ended|game_session::Event::Guardado(_)) => {
+                    guardando.clear();
+                    let guardado=if let game_session::Event::Guardado(g)=&fim{Some(g.clone())}else{None};
                     saves::fechou();
                     dlss5_srv.send(dlss5::Comando::Fechou);
                     // O fim da sessão anterior não apaga a tela do jogo que acabou de ser pedido.
@@ -5890,7 +5969,11 @@ unsafe fn run() -> windows::core::Result<()> {
                     /* A FICHA ESQUECE O QUE SABIA DESTE JOGO. Ela guardava a lista e a escolha de
                      * antes da partida: com o save do Xbox marcado e a sincronização falhando, o
                      * Jogar seguinte punha o save antigo por cima do progresso que acabou de ser feito. */
-                    if let Some((jogo, vistos)) = save_jogando.take() {
+                    let save_dele = active_game.as_ref().and_then(|g| saves_de_fora.remove(&g.target)).or_else(|| save_jogando.take());
+                    // Guardado, ele ainda tem os arquivos abertos: o save espera o jogo fechar de verdade.
+                    if let Some(g) = &guardado {
+                        if let Some(s) = save_dele { saves_de_fora.insert(g.target.clone(), s); }
+                    } else if let Some((jogo, vistos)) = save_dele {
                         if jogo.alvo == save_pedido {
                             save_lev = None;
                             ui.save_opcoes.clear();
@@ -5914,10 +5997,11 @@ unsafe fn run() -> windows::core::Result<()> {
                     presenca_do_jogo = None;
                     service.send(xbox::Command::PresenceStop);
                     focus_dashboard(hwnd);
-                    ui.status = if was_playing{"O jogo fechou"}else{"O launcher foi fechado"}.into(); ui.screen = layout::Screen::Console;ui.console.open(console_model::Page::Home);
+                    ui.status = if let Some(g)=&guardado{format!("{} está guardado no SSD: volte pelo menu rápido ou pelo Jogar dele",g.name)}else if was_playing{"O jogo fechou".into()}else{"O launcher foi fechado".into()}; ui.screen = layout::Screen::Console;ui.console.open(console_model::Page::Home);
                 }
                 game_session::Event::Error(error) | game_session::Event::TimedOut(error) => {
                     if timed_out{if let Some(stage)=&launcher_stage{stage.request_close();}}
+                    guardando.clear();
                     if let Some(a)=abrindo.as_mut(){a.sair();}
                     if active_game.is_none(){launcher_stage=None;launcher_escondido=None;ui.bridge.stage=None;ui.bridge.launch_remaining=None;bridge.send(ui_bridge::Command::Forget);ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);}
                     ui.console.busy=false;ui.console.message=error.clone();ui.status = error;
@@ -6822,8 +6906,9 @@ unsafe fn run() -> windows::core::Result<()> {
                     bridge.send(ui_bridge::Command::Watch { name: game.name.clone(), target: game.target.clone(), steam_id: 0 });
                     last_game = Some(game.clone());
                     // O save escolhido vai para a nuvem do Xbox antes: o jogo lê de lá.
+                    separar_save(&mut saves_de_fora, &mut save_jogando, active_game.as_ref(), &game.target);
                     save_jogando = partida_com_save(save_lev.as_ref(), &alvo, ui.save_escolha_feita, || jogo_de_save(&lib, i, xbox_title_for(&lib, i, xbox_games.as_deref())));
-                    match save_antes_de_abrir(save_lev.as_ref(), &alvo, ui.save_escolha, ui.save_escolha_feita, save_jogando.as_ref()) {
+                    match save_antes_de_abrir(&game.target, save_lev.as_ref(), &alvo, ui.save_escolha, ui.save_escolha_feita, save_jogando.as_ref()) {
                         _ if save_pendente.as_ref().is_some_and(|p| p.0 == alvo) => ui.status = AINDA_PREPARANDO.into(),
                         Some(comando) => {
                             ui.status = if matches!(comando, saves::Comando::Preparar { .. }) { format!("conferindo o save de {} na nuvem…", game.name) } else { format!("enviando o save de {} para a nuvem do Xbox…", game.name) };
@@ -7859,6 +7944,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     tab_prev:pending.tab_prev,tab_next:pending.tab_next,alternate:pending.favorite,y:pending.toggle_search,filter_prev:pending.filter_prev,filter_next:pending.filter_next,pagina_cima:pending.pagina_cima,pagina_baixo:pending.pagina_baixo,windows:ui.janelas.len(),
                     linhas:painel_pc::linhas(&ui),
                     dlss5:ui.dlss5.is_some(),
+                    guardados:ui.tem_quick_resume,
                     respostas_em_lista:temas::atual()==temas::Tema::Xbox360,
                 };
                 xboxish::entrada_da_pagina(&ui,&mut entrada);
@@ -7897,6 +7983,29 @@ unsafe fn run() -> windows::core::Result<()> {
             match console_action {
                 Action::Dlss5Mudar{linha,delta}=>dlss5_srv.send(dlss5::Comando::Mudar(linha as usize,delta as i32)),
                 Action::Dlss5Acionar(linha)=>dlss5_srv.send(dlss5::Comando::Acionar(linha as usize)),
+                Action::Guardado(linha)|Action::FecharGuardado(linha)=>{
+                    let chave=ui.guardados.linhas.get(linha as usize).and_then(|l|l.textos.as_ref()).map(|t|t.chave.clone()).unwrap_or_default();
+                    ui.console.message.clear();
+                    if chave==retomar::O_ABERTO {
+                        if matches!(console_action,Action::Guardado(_))&&active_game.is_some() {
+                            ui.console.busy=true;
+                            sessions.send(game_session::Command::Guardar);
+                        }
+                    } else if chave.is_empty() {
+                    } else if matches!(console_action,Action::FecharGuardado(_)) {
+                        sessions.send(game_session::Command::Descartar(chave));
+                    } else if let Some(g)=retomar::lista().into_iter().find(|g|g.jogo.target==chave) {
+                        let game=game_session::Game{target:g.jogo.target.clone(),name:g.jogo.name.clone(),steam_id:g.jogo.steam_id,xbox_id:g.jogo.xbox_id,xbox_account:service.account_id()};
+                        // O da loja do Xbox abre por outro endereço que o da Biblioteca: vale o nome.
+                        let i=(0..lib.len()).find(|&i|lib.target(i)==game.target).or_else(||(0..lib.len()).find(|&i|lib.source[i]!=library::Source::Catalogue&&lib.title(i)==game.name));
+                        abrindo=i.and_then(|i|tela_do_jogo(&lib,&nomes_steam,i,active_game.as_ref(),&game.target)).or_else(||Some(tela_abrindo::Abrindo::nova(game.name.clone(),game.steam_id,-1)));
+                        ui.status=format!("Voltando para {}…",game.name);
+                        last_game=Some(game.clone());
+                        separar_save(&mut saves_de_fora,&mut save_jogando,active_game.as_ref(),&game.target);
+                        save_jogando=None;save_pendente=None;
+                        sessions.send(game_session::Command::Launch(game));
+                    }
+                },
                 Action::Screenshot|Action::Record=>{
                     if console_action==Action::Record&&ui.capture.recording{capture.send(game_capture::Command::Stop);}
                     else if active_game.is_some()&&!ui.capture.busy{sessions.send(game_session::Command::Capture(if console_action==Action::Screenshot{game_capture::Kind::Screenshot}else{game_capture::Kind::Record}));}
@@ -8659,6 +8768,12 @@ unsafe fn run() -> windows::core::Result<()> {
         let mut jogo_do_celular: Option<usize> = None;
         while let Some((pedido, resposta)) = celular.as_ref().and_then(|c| c.proximo()) {
             let v = match pedido {
+                celular::Pedido::Lista { aba, desde, n, .. } if aba == "recentes" => {
+                    // A prateleira "Continuar" do Início, na mesma ordem.
+                    let todos: Vec<usize> = ui.home_games[..ui.home_count.min(ui.home_games.len())].iter().map(|&i| i as usize).filter(|&i| i < lib.len()).collect();
+                    let jogos: Vec<serde_json::Value> = todos.iter().skip(desde).take(n).map(|&i| celular::jogo_json(&lib, i)).collect();
+                    serde_json::json!({ "total": todos.len(), "jogos": jogos, "ativos": ui.downloads_ativos })
+                }
                 celular::Pedido::Lista { aba, busca, desde, n } => {
                     let busca = busca.to_lowercase();
                     let todos: Vec<usize> = order.iter().map(|&i| i as usize).filter(|&i| i < lib.len()).filter(|&i| {
@@ -8709,10 +8824,57 @@ unsafe fn run() -> windows::core::Result<()> {
                         }
                     }
                 }
-                celular::Pedido::Agora => serde_json::json!({
-                    "jogo": active_game.as_ref().map(|g| g.name.clone()),
-                    "gravando": ui.capture.recording, "ocupado": ui.capture.busy, "mensagem": ui.capture.message,
-                }),
+                celular::Pedido::Agora => {
+                    let capa = active_game.as_ref().and_then(|g| (0..lib.len()).find(|&i| lib.target(i) == g.target)).map(|i| celular::jogo_json(&lib, i));
+                    let baixando = ui.downloads.iter().find(|l| !l.velocidade.is_empty()).or_else(|| ui.downloads.first()).filter(|_| ui.downloads_ativos > 0);
+                    serde_json::json!({
+                        "jogo": active_game.as_ref().map(|g| g.name.clone()), "capa": capa,
+                        "gravando": ui.capture.recording, "ocupado": ui.capture.busy, "mensagem": ui.capture.message,
+                        "escondido": ESCONDIDA.with(std::cell::Cell::get), "downloads": ui.downloads_ativos,
+                        "baixando": baixando.map(|l| serde_json::json!({ "titulo": l.titulo, "fracao": l.fracao.clamp(0.0, 1.0), "rotulo": l.rotulo })),
+                        "guardados": retomar::lista().iter().map(|g| g.jogo.name.clone()).collect::<Vec<_>>(),
+                    })
+                }
+                celular::Pedido::FecharJogo => match &active_game {
+                    Some(g) => { let nome = g.name.clone(); sessions.send(game_session::Command::Close); serde_json::json!({ "ok": true, "status": format!("Fechando {nome}") }) }
+                    None => serde_json::json!({ "erro": "nenhum jogo aberto no PC" }),
+                },
+                celular::Pedido::Botao(kind) => {
+                    events.push(input::InputEvent::new(kind, input::qpc()));
+                    serde_json::json!({ "ok": true })
+                }
+                celular::Pedido::Janela(o_que) => {
+                    use celular::Janela;
+                    match o_que {
+                        Janela::Mostrar => focus_dashboard(hwnd),
+                        // Como o "Área de trabalho" do menu.
+                        Janela::Esconder => {
+                            ui.console.open(console_model::Page::Home); ui.screen = layout::Screen::Console;
+                            jogo_sem_foco::menu(false);
+                            resume_auto = false; resume_de_novo = None;
+                            DASHBOARD_REQUESTED.with(|v| v.set(false)); FOCUS_RETURN.with(|v| v.set(None));
+                            mouse_controle::LIVRE.store(true, std::sync::atomic::Ordering::Release);
+                            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                            ESCONDIDA.with(|v| v.set(true)); VISIVEL.with(|v| v.set(false));
+                        }
+                        Janela::Reiniciar => { restart_requested = true; running = false; }
+                        Janela::Fechar => running = false,
+                    }
+                    dirty = true;
+                    serde_json::json!({ "ok": true, "status": match o_que { Janela::Mostrar => "Matrix na tela", Janela::Esconder => "Matrix escondido", Janela::Reiniciar => "Reiniciando o Matrix", Janela::Fechar => "Matrix fechado" } })
+                }
+                celular::Pedido::Tela { id } => match ui.monitor_choices.iter().chain(ui.monitors.iter()).find(|m| m.e_a(&id)).cloned().or_else(|| monitor_activation::available(&monitors::list()).into_iter().find(|m| m.e_a(&id))) {
+                    None => serde_json::json!({ "erro": "Essa tela não está mais ligada" }),
+                    Some(alvo) => match trocar_tela_do_console(&alvo, &mut ui, active_game.is_some(), game_window.as_ref()) {
+                        Err(e) => serde_json::json!({ "erro": e }),
+                        Ok(mudou) => {
+                            if mudou { restart_requested = true; running = false; }
+                            dirty = true;
+                            serde_json::json!({ "ok": true, "status": format!("Matrix em {}", alvo.name) })
+                        }
+                    },
+                },
                 celular::Pedido::Capturar { gravar } => {
                     // O mesmo caminho do menu rápido (Action::Screenshot / Action::Record).
                     if gravar && ui.capture.recording {
@@ -8768,6 +8930,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
             };
             let _ = resposta.send(v);
+            // Fechando ou trocando de tela: a resposta sai do PC antes de o programa acabar.
+            if !running { std::thread::sleep(std::time::Duration::from_millis(150)); break; }
             // Uma ação por volta: a ação da ficha e a da fila são uma só cada.
             if jogo_do_celular.is_some() || download_action.is_some() { break; }
         }
@@ -8931,8 +9095,9 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.status = format!("Abrindo {}...", jogo.name);
                             bridge.send(ui_bridge::Command::Watch { name: jogo.name.clone(), target: jogo.target.clone(), steam_id: 0 });
                             last_game = Some(jogo.clone());
+                            separar_save(&mut saves_de_fora, &mut save_jogando, active_game.as_ref(), &jogo.target);
                             save_jogando = partida_com_save(save_lev.as_ref(), &alvo_lib, ui.save_escolha_feita, || jogo_de_save(&lib, indice_lib, xbox_title_for(&lib, indice_lib, xbox_games.as_deref())));
-                            match save_antes_de_abrir(save_lev.as_ref(), &alvo_lib, ui.save_escolha, ui.save_escolha_feita, save_jogando.as_ref()) {
+                            match save_antes_de_abrir(&jogo.target, save_lev.as_ref(), &alvo_lib, ui.save_escolha, ui.save_escolha_feita, save_jogando.as_ref()) {
                                 _ if save_pendente.as_ref().is_some_and(|p| p.0 == alvo_lib) => ui.status = AINDA_PREPARANDO.into(),
                                 Some(comando) => {
                                     ui.status = if matches!(comando, saves::Comando::Preparar { .. }) { format!("conferindo o save de {} na nuvem…", jogo.name) } else { format!("enviando o save de {} para a nuvem do Xbox…", jogo.name) };
@@ -9000,7 +9165,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.download_via_debrid = ui.debrid_ok;
                         } else if !installed {
                             /* SEMPRE PELA FILA, como no Hydra: magnético baixa
-                             * no motor de torrent embutido (aria2) sem conta
+                             * no motor de torrent embutido sem conta
                              * nenhuma. A fila escolhe o caminho — Real-Debrid
                              * se houver conta, senão torrent ou direto — e só
                              * entrega ao navegador quando nada mais serve
@@ -9043,8 +9208,9 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.status = format!("Abrindo {}...", game.name);
                             bridge.send(ui_bridge::Command::Watch {name:game.name.clone(),target:game.target.clone(),steam_id:game.steam_id});
                             last_game=Some(game.clone());
+                            separar_save(&mut saves_de_fora, &mut save_jogando, active_game.as_ref(), &game.target);
                             save_jogando = partida_com_save(save_lev.as_ref(), &alvo_lib, ui.save_escolha_feita, || jogo_de_save(&lib, indice_lib, xbox_title_for(&lib, indice_lib, xbox_games.as_deref())));
-                            match save_antes_de_abrir(save_lev.as_ref(), &alvo_lib, ui.save_escolha, ui.save_escolha_feita, save_jogando.as_ref()) {
+                            match save_antes_de_abrir(&game.target, save_lev.as_ref(), &alvo_lib, ui.save_escolha, ui.save_escolha_feita, save_jogando.as_ref()) {
                                 _ if save_pendente.as_ref().is_some_and(|p| p.0 == alvo_lib) => ui.status = AINDA_PREPARANDO.into(),
                                 Some(comando) => {
                                     ui.status = if matches!(comando, saves::Comando::Preparar { .. }) { format!("conferindo o save de {} na nuvem…", game.name) } else { format!("preparando o save de {}…", game.name) };
@@ -9196,6 +9362,9 @@ unsafe fn run() -> windows::core::Result<()> {
                 layout::DownloadAction::Cancelar(id) => {
                     downloads.send(download::Command::Cancelar(id));
                 }
+                layout::DownloadAction::Priorizar(id) => {
+                    downloads.send(download::Command::Priorizar(id));
+                }
                 layout::DownloadAction::Entrar => {
                     downloads.send(download::Command::Entrar);
                     ui.download_status = "pedindo o codigo ao Real-Debrid".into();
@@ -9228,7 +9397,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         let n = unidades.len() as i32;
                         let proxima = ((atual + passo) % n + n) % n;
                         downloads.send(download::Command::Pasta(format!(
-                            "{}Vitrine",
+                            "{}Matrix",
                             unidades[proxima as usize]
                         )));
                     }
@@ -9585,9 +9754,11 @@ unsafe fn run() -> windows::core::Result<()> {
                     (layout::SettingsSection::Celular, _) => {
                         let quer = !ui.celular_ligado;
                         celular = None;
-                        if quer { celular = celular::Servidor::start(); }
+                        // Gravado antes: o serviço lê a escolha ao abrir.
+                        ui.celular_ligado = quer;
+                        if !console_test { save_prefs(&ui); }
+                        if quer && !console_test { celular = celular::Servidor::start(true); } else if !console_test { celular_servico::desligar(); }
                         mostrar_celular(&mut ui, celular.as_ref(), quer);
-                        save_prefs(&ui);
                     }
                     /* INICIAR COM O WINDOWS: escondida, esperando o botão Xbox/PS. */
                     (layout::SettingsSection::Sistema, 3) => {
@@ -9719,6 +9890,10 @@ unsafe fn run() -> windows::core::Result<()> {
                             Some(layout::Keyboard::new(layout::Typing::DebridToken));
                     }
 
+                    (layout::SettingsSection::Downloads, settings_screen::DOWNLOADS_JUNTOS) => {
+                        ui.download_juntos = ui.download_juntos % queue::MAX_SIMULTANEOS + 1;
+                        downloads.send(download::Command::Juntos(ui.download_juntos));
+                    }
                     (layout::SettingsSection::Downloads, _) => {
                         ui.folder_draft = ui.download_pasta.clone();
                         ui.keyboard =
@@ -9830,6 +10005,11 @@ unsafe fn run() -> windows::core::Result<()> {
                             ponte_steam::escolher(ui.steam_bridge);
                             save_prefs(&ui);
                         }
+                        else if action==5 {
+                            ui.quick_resume=!ui.quick_resume;
+                            retomar::ligar(ui.quick_resume);
+                            save_prefs(&ui);
+                        }
                         else if action==4 {
                             ui.pular_launcher=!ui.pular_launcher;
                             sem_launcher::escolher(ui.pular_launcher);
@@ -9859,28 +10039,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     (layout::SettingsSection::Tela, row) if row < settings_screen::screen_choices(&ui).len() => {
                         let target = settings_screen::screen_choices(&ui)[row].clone();
-                        let current = monitors::chosen(&ui.monitors, &ui.monitor_id).map(|m|m.id);
-                        if let Err(error) = monitor_activation::enable(&target.id, false) {
-                            ui.catalogue_status = error;
-                            continue;
+                        match trocar_tela_do_console(&target, &mut ui, active_game.is_some(), game_window.as_ref()) {
+                            Ok(mudou) => if mudou { restart_requested = true; running = false; },
+                            Err(error) => { ui.catalogue_status = error; continue; }
                         }
-                        ui.monitors = monitors::list();
-                        ui.monitor_choices = monitor_activation::available(&ui.monitors);
-                        ui.monitor_id = target.id.clone();
-                        save_prefs(&ui);
-                        if ui.games_follow {
-                            apply_primary(&target.id, &mut ui);
-                        }
-                        /* O JOGO VAI JUNTO. Depois de a tela virar a principal (o arranjo
-                         * muda as coordenadas), a janela do jogo anda para ela; a Vitrine
-                         * reinicia lá e o devolve para a frente (`Recovered`). */
-                        if ui.games_follow && active_game.is_some() {
-                            if let Some(tela) = monitors::chosen(&ui.monitors, &target.id) {
-                                levar_jogo(game_window.as_ref(), monitors::monitor_of_rect(tela.rect), &mut ui);
-                            }
-                        }
-                        tela_dos_jogos(&ui);
-                        if current.as_deref() != Some(target.id.as_str()) { restart_requested = true; running = false; }
                     }
                     /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
                      * Vitrine pôs; as resoluções corrigidas ficam (há a cópia .vitrine.bak). */
@@ -10193,6 +10355,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     fracao: linha.fracao,
                     cor: linha.cor,
                     arquivos: linha.arquivos,
+                    primeiro: linha.primeiro,
                     alvo: onde_na_lib.get(&linha.id).map(|&i| lib.target(i).to_owned()).unwrap_or_default(),
                 })
                 .collect();
@@ -10204,6 +10367,7 @@ unsafe fn run() -> windows::core::Result<()> {
             ui.download_conta = snapshot.conta.clone();
             ui.download_livre = snapshot.livre.clone();
             ui.download_pasta = snapshot.pasta.clone();
+            if snapshot.juntos > 0 { ui.download_juntos = snapshot.juntos; }
             ui.device_code = snapshot
                 .device
                 .as_ref()
@@ -11746,6 +11910,13 @@ unsafe fn run() -> windows::core::Result<()> {
             if ui.dlss5.is_none() && ui.console.page == console_model::Page::Dlss5 { ui.console.open(console_model::Page::Quick); }
             dirty = true;
         }
+        let tem = retomar::na_tela();
+        if tem != ui.tem_quick_resume { ui.tem_quick_resume = tem; dirty = true; }
+        // As linhas do quick resume: mudam com a lista, com o "Fechar?" armado e com o relógio.
+        if ui.screen == layout::Screen::Console && ui.console.page == console_model::Page::Guardados && shot.is_none() {
+            let vista = retomar::vista(active_game.as_ref().map(|g| g.name.as_str()), ui.console.confirm_yes.then_some(ui.console.selected), &ui.console.message);
+            if vista != ui.guardados { ui.console.selected = ui.console.selected.min(vista.linhas.len().saturating_sub(1)); ui.guardados = vista; dirty = true; }
+        }
         if dlss5_na_tela != (ui.screen == layout::Screen::Console && ui.console.page == console_model::Page::Dlss5 && VISIVEL.with(std::cell::Cell::get)) {
             dlss5_na_tela = !dlss5_na_tela;
             dlss5_srv.send(dlss5::Comando::NaTela(dlss5_na_tela));
@@ -11938,7 +12109,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         if easyfps_preview { easyfps::draw(&mut quads,&atlas,&fonts,&ui.easyfps,notification_scale); }
         if let Some(a) = abrindo.as_ref().filter(|_| abrindo_a_vista) {
-            let recado = if save_pendente.is_some() { ui.status.as_str() } else { "" };
+            let recado = if save_pendente.is_some() { ui.status.as_str() } else { guardando.as_str() };
             tela_abrindo::desenhar(a, &mut quads, &atlas, &fonts, &ui, width as f32, height as f32, recado);
         }
         if abertura.ativa() {
@@ -13785,6 +13956,10 @@ fn apply_input(
                     ui.download_confirm = escolhida;
                 }
             }
+            if pending.toggle_search && ui.downloads[ui.download_sel].primeiro.is_some() {
+                *download_action = Some(layout::DownloadAction::Priorizar(escolhida));
+                ui.download_confirm = 0;
+            }
         } else if pending.up > 0 && tem_alto {
             ui.focus = Focus::Header(layout::H_DOWNLOADS);
         }
@@ -15137,6 +15312,20 @@ mod download_fiacao {
         ));
     }
 
+    /// O Y põe o download na frente, nos temas todos, e só no que é da fila daqui: o da Steam
+    /// e o da loja Xbox não obedecem a ela.
+    #[test]
+    fn o_y_poe_o_download_na_frente() {
+        for tema in [temas::Tema::Tungsten, temas::Tema::Xbox, temas::Tema::Ps5ish, temas::Tema::Xbox360] {
+            let mut ui = UiState { tema, screen: layout::Screen::Downloads, debrid_ok: true, downloads: fila(2), ..Default::default() };
+            ui.downloads[1].primeiro = Some(false);
+            assert_eq!(rodar(&tecla(|p| p.toggle_search = true), &mut ui), None, "{tema:?}");
+            assert!(ui.keyboard.is_none());
+            rodar(&tecla(|p| p.down = 1), &mut ui);
+            assert_eq!(rodar(&tecla(|p| p.toggle_search = true), &mut ui), Some(layout::DownloadAction::Priorizar(ui.downloads[1].id)), "{tema:?}");
+        }
+    }
+
     /// O token vazando pelo canal errado, ou não chegando a lugar nenhum.
     ///
     /// O tratador de entrada NÃO fala com serviço; ele deposita, e o laço age.
@@ -15518,9 +15707,16 @@ fn partida_com_save(lev: Option<&saves::Levantamento>, alvo: &str, escolha_feita
     }
 }
 
+/// Vai abrir outro jogo com um aberto: o save do que sai da frente fica anotado à parte.
+fn separar_save(de_fora: &mut std::collections::HashMap<String, (saves::Jogo, saves::Vistos)>, atual: &mut Option<(saves::Jogo, saves::Vistos)>, aberto: Option<&game_session::Game>, novo: &str) {
+    if let Some((g, s)) = aberto.filter(|g| g.target != novo).zip(atual.take()) { de_fora.entry(g.target.clone()).or_insert(s); }
+}
+
 /// O que o serviço de saves faz antes de este jogo abrir: pôr o save escolhido, ou só conferir a
 /// nuvem da pessoa. `None`: abre já.
-fn save_antes_de_abrir(lev: Option<&saves::Levantamento>, alvo: &str, escolha: usize, a_mao: bool, partida: Option<&(saves::Jogo, saves::Vistos)>) -> Option<saves::Comando> {
+fn save_antes_de_abrir(jogo: &str, lev: Option<&saves::Levantamento>, alvo: &str, escolha: usize, a_mao: bool, partida: Option<&(saves::Jogo, saves::Vistos)>) -> Option<saves::Comando> {
+    // Guardado no SSD, ele volta com a partida na memória: o save dele não muda por baixo.
+    if retomar::guardado(jogo) { return None; }
     if let Some(jogo) = save_a_aplicar(lev, alvo, escolha) {
         let origem = lev.and_then(|l| l.fontes.get(escolha)).map(|f| f.origem);
         return Some(saves::Comando::Aplicar { jogo, escolha, origem, a_mao });

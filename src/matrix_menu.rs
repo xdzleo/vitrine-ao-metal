@@ -21,6 +21,7 @@ fn glifo(item: QuickItem, ui: &UiState) -> char {
         QuickItem::Resume => icon::PLAY,
         QuickItem::Overlay => icon::MONITOR,
         QuickItem::Dlss5 => icon::VIDEO,
+        QuickItem::Guardados => icon::REFRESH,
         QuickItem::Home => icon::HOME,
         QuickItem::Volume => icon::VOLUME,
         QuickItem::Mute => if ui.audio.muted { icon::VOLUME } else { icon::MUTE },
@@ -175,6 +176,7 @@ pub fn desenha(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, ui:
         Some(Err(motivo)) => format!("Conquistas não funcionam · {motivo}"),
         None => "Conquistas do jogo · verificando…".to_string(),
     };
+    let rotulo_guardados = match crate::retomar::resumo() { r if r.is_empty() => "Quick resume (experimental)".to_string(), r => format!("Quick resume · {r}") };
     let label_of = |item: QuickItem| match item {
         QuickItem::Resume => "Retomar jogo",
         QuickItem::Overlay => "Overlay do jogo · RenoDX e DLSS",
@@ -183,6 +185,7 @@ pub fn desenha(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, ui:
             Some("Desligado") => "DLSS 5 · desligado",
             _ => "DLSS 5",
         },
+        QuickItem::Guardados => rotulo_guardados.as_str(),
         QuickItem::Home => "Ir para Home",
         QuickItem::Volume => "Volume",
         QuickItem::Mute => if ui.audio.muted { "Reativar áudio" } else { "Silenciar áudio" },
@@ -202,6 +205,7 @@ pub fn desenha(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, ui:
         // Só com o jogo aberto e o ReShade na pasta dele.
         QuickItem::Overlay => !sem_jogo && ui.overlay_jogo,
         QuickItem::Dlss5 => !sem_jogo && ui.dlss5.is_some(),
+        QuickItem::Guardados => ui.tem_quick_resume,
         QuickItem::Achievements => !sem_jogo && matches!(ui.conquistas_estado, Some(Ok(()))),
         _ => true,
     };

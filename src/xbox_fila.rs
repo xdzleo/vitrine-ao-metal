@@ -200,6 +200,7 @@ pub fn passo_da_fila(ui: &mut UiState, p: &crate::Pending, acao: &mut Option<Dow
                 if ui.download_pick != id { ui.download_confirm = 0; }
                 ui.download_pick = id;
                 if p.accept { (*acao, ui.download_confirm) = (Some(DownloadAction::Principal(id)), 0); }
+                if p.toggle_search && ui.downloads[ui.download_sel].primeiro.is_some() { (*acao, ui.download_confirm) = (Some(DownloadAction::Priorizar(id)), 0); }
                 if p.favorite {
                     // São dois apertos, como nos outros temas.
                     if ui.downloads[ui.download_sel].na_steam() { *acao = Some(DownloadAction::Principal(id)); }
@@ -320,7 +321,8 @@ fn corpo(t: &mut Tela, lib: &Library) {
     if let Some((x, y, w, h)) = anel { t.borda(x, y, w, h, 8.0, 5.0); }
 
     let na_linha = ui.downloads.get(sel).filter(|_| f.zona == Zona::Lista);
-    t.dica(match na_linha {
+    let y = na_linha.filter(|l| ui.download_confirm != l.id).and_then(|l| l.do_y()).map_or(String::new(), |y| format!("   [Y] {y}"));
+    let dica = match na_linha {
         Some(l) if l.na_steam() => "[A] Abrir na Steam",
         Some(l) if ui.download_confirm == l.id => "[X] Cancelar mesmo   [B] Deixar",
         Some(l) if pausavel(l) => "[A] Pausar   [X] Cancelar",
@@ -329,7 +331,8 @@ fn corpo(t: &mut Tela, lib: &Library) {
         Some(l) if l.rotulo == crate::download::ROTULO_ENTREGAR => "[A] Abrir em outro programa   [X] Cancelar",
         Some(_) => "[A] Tentar agora   [X] Cancelar",
         None => "",
-    });
+    };
+    t.dica(&format!("{dica}{y}"));
 }
 
 fn cartao(t: &mut Tela, lib: &Library, l: &DownloadRow, jogo: Option<u32>, y: f32, foco: bool) {

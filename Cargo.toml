@@ -50,6 +50,8 @@ reqwest = { version = "0.12", default-features = false, features = [
 # arvore pelo xau-core; declarar aqui so torna o uso direto explicito.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# O motor de torrent do `torrent_host.exe` (só ele usa). Sem a API web nem a página dele.
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
 # O manifesto do Ludusavi (saves de PC por jogo, o mesmo que o Hydra usa) é YAML.
 serde_yaml = "0.9"
 
@@ -206,6 +208,8 @@ features = [
   "Win32_Foundation",
   "Win32_System_LibraryLoader",
   "Win32_System_Environment",
+  # O contrato com a peça do quick resume (`native/retomar/src/ponte.rs`).
+  "Win32_System_Threading",
 ]
 
 [profile.release]

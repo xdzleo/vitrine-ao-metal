@@ -10,6 +10,9 @@ pub enum Page {
     Fans,
     /// Os ajustes do DLSS 5 do jogo aberto (ver `dlss5.rs`): uma linha para cada um.
     Dlss5,
+    /// Os jogos guardados no SSD (ver `retomar.rs`): o A volta para um, o X fecha. `confirm_yes`
+    /// é o "Fechar?" armado na linha em foco.
+    Guardados,
     Confirm(PowerAction),
     /// As conquistas do jogo aberto, por cima dele.
     Achievements,
@@ -116,6 +119,10 @@ pub enum Action {
     /// DLSS 5: os lados numa linha, e o A nela.
     Dlss5Mudar { linha: u8, delta: i8 },
     Dlss5Acionar(u8),
+    /// Quick resume: o A na linha (guardar o jogo aberto, ou voltar para um guardado), e fechar o
+    /// guardado dela, já confirmado.
+    Guardado(u8),
+    FecharGuardado(u8),
     /// Abriu a página de conquistas: carregar as do jogo aberto.
     Achievements,
     /// Troca de aplicativo: ir para o cartão. 0 é a própria Tungsten; `n` é a janela
@@ -148,6 +155,8 @@ pub enum QuickItem {
     Overlay,
     /// O submenu do DLSS 5 do jogo aberto.
     Dlss5,
+    /// Os jogos guardados no SSD.
+    Guardados,
     Home,
     Volume,
     Mute,
@@ -162,7 +171,7 @@ pub enum QuickItem {
     Screenshot,
     Record,
 }
-pub const QUICK_ITEMS: [QuickItem; 15] = [
+pub const QUICK_ITEMS: [QuickItem; 16] = [
     QuickItem::Resume,
     QuickItem::Home,
     QuickItem::Volume,
@@ -172,6 +181,7 @@ pub const QUICK_ITEMS: [QuickItem; 15] = [
     QuickItem::Social,
     // Depois dos sete de sempre (o som abre no volume, o EasyFPS e o Social ficam à vista).
     QuickItem::Achievements,
+    QuickItem::Guardados,
     QuickItem::Dlss5,
     QuickItem::Overlay,
     QuickItem::Settings,
@@ -216,6 +226,8 @@ pub struct Input {
     pub linhas: usize,
     /// O jogo aberto tem DLSS 5: o menu rápido abre o submenu dele.
     pub dlss5: bool,
+    /// O quick resume está ligado, ou há jogo guardado: o menu rápido abre a lista deles.
+    pub guardados: bool,
 }
 #[derive(Clone, Debug, Default)]
 pub struct State {
@@ -322,6 +334,12 @@ impl State {
                 Page::Dlss5 => {
                     self.open(Page::Quick);
                     self.selected = quick_index(QuickItem::Dlss5);
+                }
+                // Com o "Fechar?" armado, o B só desarma.
+                Page::Guardados if self.confirm_yes => self.confirm_yes = false,
+                Page::Guardados => {
+                    self.open(Page::Quick);
+                    self.selected = quick_index(QuickItem::Guardados);
                 }
                 Page::Achievements => {
                     self.open(Page::Quick);
@@ -434,6 +452,7 @@ impl State {
                         }
                         QuickItem::Overlay if playing => return Overlay,
                         QuickItem::Dlss5 if playing && input.dlss5 => self.open(Page::Dlss5),
+                        QuickItem::Guardados if input.guardados => self.open(Page::Guardados),
                         QuickItem::Achievements if playing => {
                             self.open(Page::Achievements);
                             return Achievements;
@@ -468,6 +487,16 @@ impl State {
                 let delta = input.right.min(20) as i8 - input.left.min(20) as i8;
                 if delta != 0 { return Dlss5Mudar { linha, delta }; }
                 if input.accept { return Dlss5Acionar(linha); }
+            }
+            Page::Guardados => {
+                let antes = self.selected;
+                self.selected = self.selected.saturating_add(input.down as usize).saturating_sub(input.up as usize).min(input.linhas.saturating_sub(1));
+                // Andou: o "Fechar?" era da outra linha.
+                if self.selected != antes { self.confirm_yes = false; }
+                if input.linhas == 0 { return None; }
+                let linha = self.selected as u8;
+                if input.accept { return if std::mem::take(&mut self.confirm_yes) { FecharGuardado(linha) } else { Guardado(linha) }; }
+                if input.alternate { self.confirm_yes = true; }
             }
             Page::Power => {
                 self.selected = (self.selected.saturating_add(input.down as usize))
@@ -611,6 +640,32 @@ mod tests {
         assert_eq!(s.step(Input { accept: true, ..Default::default() }, 0, true), Action::None);
         s.step(Input { back: true, ..i }, 0, true);
         assert_eq!((s.page, s.selected), (Page::Quick, quick_index(QuickItem::Dlss5)));
+    }
+
+    /// O quick resume: o A volta para o jogo; fechar um guardado pede o X e depois o A.
+    #[test]
+    fn os_guardados_se_usam_so_pelo_controle_e_nenhum_fecha_sem_querer() {
+        let mut s = State::default();
+        s.open(Page::Quick);
+        s.selected = quick_index(QuickItem::Guardados);
+        let a = Input { accept: true, linhas: 3, ..Default::default() };
+        s.step(a, 0, false);
+        assert_eq!(s.page, Page::Quick, "desligado e sem guardados, não abre");
+        s.step(Input { guardados: true, ..a }, 0, false);
+        assert_eq!(s.page, Page::Guardados);
+        let (x, b) = (Input { accept: false, alternate: true, ..a }, Input { accept: false, back: true, ..a });
+        assert_eq!(s.step(Input { accept: false, down: 1, ..a }, 0, false), Action::None);
+        assert_eq!(s.step(a, 0, false), Action::Guardado(1));
+        assert_eq!((s.step(x, 0, false), s.confirm_yes), (Action::None, true));
+        s.step(b, 0, false);
+        assert_eq!((s.page, s.confirm_yes), (Page::Guardados, false), "o B só desarma");
+        s.step(x, 0, false);
+        s.step(Input { accept: false, down: 1, ..a }, 0, false);
+        assert!(!s.confirm_yes, "mudar de linha desarma");
+        s.step(x, 0, false);
+        assert_eq!((s.step(a, 0, false), s.confirm_yes), (Action::FecharGuardado(2), false));
+        s.step(b, 0, false);
+        assert_eq!((s.page, s.selected), (Page::Quick, quick_index(QuickItem::Guardados)));
     }
 
     #[test]

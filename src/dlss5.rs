@@ -580,14 +580,42 @@ pub struct Linha {
     pub na_hora: bool,
     /// Desligado só na imagem: o modelo continua rodando até o jogo fechar.
     pub pesa: bool,
+    /// A linha de outra página com o mesmo desenho (a do quick resume): o que ela diz.
+    pub textos: Option<Textos>,
+}
+/// O que uma linha diz quando não é do DLSS 5.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Textos {
+    pub nome: String,
+    pub explica: String,
+    pub no_a: &'static str,
+    /// O que o X faz nela. Vazio: nada.
+    pub no_x: &'static str,
+    /// A quem o aperto se refere, para o laço principal.
+    pub chave: String,
 }
 impl Linha {
+    /// Uma linha de outra página.
+    pub fn de_fora(valor: String, textos: Textos) -> Self {
+        Linha { id: Id::Padrao, valor, fracao: None, ligada: None, na_hora: false, pesa: false, textos: Some(textos) }
+    }
+    pub fn nome(&self) -> &str { self.textos.as_ref().map_or(self.id.nome(), |t| &t.nome) }
+    pub fn explica(&self) -> &str { self.textos.as_ref().map_or(self.id.explica(), |t| &t.explica) }
+    pub fn no_x(&self) -> &'static str { self.textos.as_ref().map_or("", |t| t.no_x) }
+    /// As dicas do pé: "[A] Padrão   [B] Voltar".
+    pub fn dicas(&self) -> String {
+        let lados = if self.quando().is_empty() { "" } else { "[DPAD] Mudar   " };
+        let a = if self.no_a().is_empty() { String::new() } else { format!("[A] {}   ", self.no_a()) };
+        let x = if self.no_x().is_empty() { String::new() } else { format!("[X] {}   ", self.no_x()) };
+        format!("{lados}{a}{x}[B] Voltar")
+    }
     /// Quando a mudança vale. Vazio nas ações.
     pub fn quando(&self) -> &'static str {
         if matches!(self.id, Id::Menu | Id::Padrao) { "" } else if self.pesa { "Saiu da imagem. Reabra o jogo para aliviar a placa" } else if self.na_hora { "Muda na hora" } else { "Vale quando o jogo abrir de novo" }
     }
     /// O que o A faz nela.
     pub fn no_a(&self) -> &'static str {
+        if let Some(t) = &self.textos { return t.no_a; }
         match self.id {
             Id::Menu => "Abrir",
             Id::Padrao => "Voltar tudo ao padrão",
@@ -618,6 +646,14 @@ impl Vista {
         p.exemplo = true;
         p.vista()
     }
+}
+
+/// A página de linhas aberta agora: o título, o que vai junto dele e as linhas. A do quick resume
+/// (`retomar.rs`) tem o mesmo desenho.
+pub fn pagina(ui: &crate::layout::UiState) -> (&'static str, &str, &Vista) {
+    static VAZIA: Vista = Vista { linhas: Vec::new(), aviso: String::new() };
+    if ui.console.page == crate::console_model::Page::Guardados { return ("Quick resume", "Experimental", &ui.guardados); }
+    ("DLSS 5", &ui.running_name, ui.dlss5.as_ref().unwrap_or(&VAZIA))
 }
 
 struct Partida {
@@ -881,10 +917,10 @@ impl Partida {
                 Tipo::Forca { max, .. } => (format!("{:.0}%", v * 100.0), Some((v / max).min(1.0)), None),
             };
             let na_hora = self.na_hora(id);
-            Linha { id, valor, fracao, ligada, na_hora, pesa: id == Id::Ligado && v < 0.5 && na_hora && self.a.tecla.is_none() }
+            Linha { id, valor, fracao, ligada, na_hora, pesa: id == Id::Ligado && v < 0.5 && na_hora && self.a.tecla.is_none(), textos: None }
         }).collect();
         for (id, tem) in [(Id::Menu, self.a.menu), (Id::Padrao, true)] {
-            if tem { linhas.push(Linha { id, valor: String::new(), fracao: None, ligada: None, na_hora: true, pesa: false }); }
+            if tem { linhas.push(Linha { id, valor: String::new(), fracao: None, ligada: None, na_hora: true, pesa: false, textos: None }); }
         }
         let aviso = if f == Familia::Outro { "Este mod não deixa guardar por aqui: as mudanças valem até o jogo fechar." }
             else if self.atende() { "" }

@@ -19,13 +19,60 @@ credencial de renovação. O aplicativo não insiste indefinidamente com a chave
 
 ## Torrent e fila
 
-Magnets e URLs `.torrent` também baixam dentro da Vitrine sem Real-Debrid.
-Magnet usa a libtorrent, pela mesma ponte do Hydra, e URL `.torrent` usa o
-executável oficial aria2 com comunicação local autenticada. Os dois rodam em processo
-separado, sem terminal, e só são iniciados quando há transferência. O encerramento da
-Vitrine encerra o transporte; os blocos verificados permanecem no destino. A
-semeadura termina ao concluir. Retomar um magnet confere o disco antes de continuar,
-e a linha mostra CONFERINDO enquanto isso.
+Magnets e URLs `.torrent` também baixam dentro do Matrix sem Real-Debrid. O motor é o
+rqbit (`src/torrent_rqbit.rs`), em Rust, dentro do `torrent_host.exe`. Se em 60 segundos ele
+não receber nada, ou der erro, a libtorrent (`native/torrent`) continua do mesmo ponto: ela
+alcança pares que só aceitam conversa cifrada e torrents mantidos por servidor web, que o
+rqbit não alcança. O processo é separado, sem terminal, e só existe enquanto há
+transferência. A semeadura termina ao concluir.
+
+Parar por bem guarda a lista do que já foi conferido, e retomar continua dali. A lista vale
+uma vez só: se o PC cair ou o Matrix for encerrado à força, o disco é conferido inteiro, e a
+linha mostra CONFERINDO enquanto isso.
+
+### Velocidade medida
+
+Em 25/12/2026, internet de 1 Gbps atrás de CGNAT, sem IPv6 no PC. MB baixados nos primeiros
+25 segundos a partir do magnet, duas rodadas intercaladas por torrent (ISOs oficiais):
+
+| Motor | Ubuntu 26.04 | Debian 13.8 DVD | Ubuntu Server 26.04 | Ubuntu 25.10 |
+|---|---|---|---|---|
+| libtorrent de fábrica (até a 3.1) | 1105 e 1312 | 461 e 495 | 366 e 335 | 485 e 170 |
+| libtorrent ajustada (reserva) | 2368 e 1650 | 679 e 649 | 623 e 705 | 515 e 508 |
+| rqbit de fábrica, 128 pares | 1701 e 1308 | 252 e 217 | 241 e 317 | 173 e 173 |
+| **rqbit com 600 pares (em uso)** | **2410 e 2365** | **1051 e 867** | **1179 e 1116** | **748 e 445** |
+
+Com o IPv6 ligado no PC (26/12/2026, uma rodada, em outro momento): 2438, 1267, 1612 e 1353 MB,
+com 18 a 50 pares por IPv6 em cada um.
+
+Os trackers do Ubuntu seguram quem repete o pedido em seguida: para repetir a medida,
+reveze os torrents e espere entre um e outro.
+
+### Vários ao mesmo tempo
+
+Até 3 jogos baixam juntos, e Configurações > Downloads muda de 1 a 5 na hora (diminuir não para
+quem já começou). Cada torrent roda no seu processo, com porta própria (26881 em diante), e os
+novos levam menos pares quando já há outros: 600, 600, 400, 300 e 240. O espaço que falta aos
+que estão andando é descontado do livre antes de outro começar no mesmo disco.
+
+Medido em 26/12/2026: três torrents juntos por 40 segundos deram 2897, 639 e 280 MB:
+3816 MB no total, uns 95 MB/s numa internet de 1 Gbps.
+
+### Um na frente dos outros
+
+Y numa linha de Downloads põe aquele jogo na frente; Y de novo devolve ao normal. Com as vagas
+cheias, o último que entrou volta para a fila e continua depois. Os outros só são segurados se
+isso apressar o escolhido: o Matrix mede com eles seguros e com eles soltos, fica com o melhor e
+mede de novo a cada minuto e meio. Um torrent lento por falta de gente não segura ninguém à toa.
+
+Medido em 26/12/2026 pela fila inteira: Ubuntu 25.10 ao lado do Ubuntu 26.04 fazia 16 a 25 MB/s;
+com prioridade, assentou entre 53 e 71 MB/s, e o outro ficou em 7 a 9 MB/s.
+
+### A pasta
+
+O programa cria `Matrix` (ou `MatrixGames`) na raiz do disco. Quem usava `Vitrine` ou
+`VitrineGames` passa a baixar na pasta nova; os jogos da antiga ficam onde estão e continuam na
+biblioteca.
 
 Antes dos metadados não há tamanho: a linha mostra BUSCANDO O TORRENT e quantos pares
 respondem. Depois, percentual, tamanho, velocidade, tempo e pares. Sem receber nada

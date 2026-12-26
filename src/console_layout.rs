@@ -655,7 +655,7 @@ pub fn draw(
     let fio = s(1.).max(1.);
 
     let por_cima = crate::jogo_atras::desenhar(list, ui, w, h);
-    if por_cima && ui.console.page == Page::Dlss5 {
+    if por_cima && matches!(ui.console.page, Page::Dlss5 | Page::Guardados) {
         // O DLSS 5 se ajusta olhando para o jogo: só a coluna da lista escurece.
         let p = enter(0);
         list.ramp(0., 0., x + s(1060.), h, alpha(glass::INK, 0.92 * p), alpha(glass::INK, 0.), 0.);
@@ -756,14 +756,13 @@ pub fn draw(
             }
             text(list, small, x + s(32.), s(766.), "Ligado, o FPS e as temperaturas ficam no canto do jogo quando você volta para ele.", s(1700.), glass::SOFT);
         }
-        Page::Dlss5 => {
+        Page::Dlss5 | Page::Guardados => {
             /* O DLSS 5 DO JOGO: um ajuste por linha, com a barra ou a chave dele; ao lado, o que
              * a linha em foco faz e quando a mudança vale. */
-            let vazia = crate::dlss5::Vista::default();
-            let d = ui.dlss5.as_ref().unwrap_or(&vazia);
+            let (titulo, sob, d) = crate::dlss5::pagina(ui);
             let at = list.mark();
-            text(list, title, x, s(130.), "DLSS 5", s(1720.), glass::TEXT);
-            text(list, body, x, s(130.) + title.line_height + s(2.), &ui.running_name, s(1720.), glass::SOFT);
+            text(list, title, x, s(130.), titulo, s(1720.), glass::TEXT);
+            text(list, body, x, s(130.) + title.line_height + s(2.), sob, s(1720.), glass::SOFT);
             let p = enter(0);
             list.shift_fade(at, 0., lift(p), p);
             const A_VISTA: usize = 9;
@@ -786,8 +785,9 @@ pub fn draw(
                     let e = (1. - (i as f32 - sel_at).abs()).clamp(0., 1.);
                     let ink = glass::letra(glass::TEXT, e);
                     let ly = y + (th - body.line_height) * 0.5;
-                    text(list, body, x + s(32.), ly, l.id.nome(), s(290.), ink);
                     let vw = body.measure(&l.valor).min(s(260.));
+                    // O nome de um jogo vai até o valor; o de um ajuste, até a barra.
+                    text(list, body, x + s(32.), ly, l.nome(), if l.textos.is_some() { lw - s(88.) - vw } else { s(290.) }, ink);
                     if let Some(on) = l.ligada {
                         glass::switch(list, x + lw - s(92.), y + (th - s(32.)) * 0.5, if on { 1. } else { 0. }, e, scale);
                         text(list, body, x + lw - s(116.) - vw, ly, &l.valor, vw + 1., ink);
@@ -806,7 +806,7 @@ pub fn draw(
             let (cx, cw) = (x + lw + s(60.), s(900.));
             let (dx, dw) = (cx + folga, cw - folga * 2.);
             let foco = d.linhas.get(ui.console.selected);
-            let explica = foco.map(|l| body.wrap(l.id.explica(), dw, 4)).unwrap_or_default();
+            let explica = foco.map(|l| body.wrap(l.explica(), dw, 4)).unwrap_or_default();
             let aviso = small.wrap(&d.aviso, dw, 3);
             let tem_quando = foco.is_some_and(|l| !l.quando().is_empty());
             let ch = folga * 2. + forte.line_height + s(10.) + explica.len() as f32 * body.line_height
@@ -816,7 +816,7 @@ pub fn draw(
             glass::panel(list, cx, y, cw, ch, s(10.), scale);
             y += folga;
             if let Some(l) = d.linhas.get(ui.console.selected) {
-                text(list, forte, dx, y, l.id.nome(), dw, glass::TEXT);
+                text(list, forte, dx, y, l.nome(), dw, glass::TEXT);
                 y += forte.line_height + s(10.);
                 for linha in &explica { list.text(body, dx, y, linha, glass::SOFT); y += body.line_height; }
                 if tem_quando {
@@ -902,7 +902,7 @@ pub fn draw(
                 let note = match action {
                     PowerAction::Exit => "O painel será encerrado. Seu jogo permanece aberto.",
                     PowerAction::CloseGame => "Salve seu progresso antes de fechar o jogo.",
-                    _ => "Salve seu progresso. Os aplicativos receberão o pedido de encerramento.",
+                    _ => &crate::retomar::nota_ao_desligar(),
                 };
                 text(list, body, x, s(240.) + title.line_height + s(10.), note, s(1660.), glass::SOFT);
                 let (by, bw, bh, pitch) = (s(420.), s(420.), s(88.), s(440.));
@@ -941,9 +941,9 @@ pub fn draw(
             text(list, small, x, s(800.), &ui.console.message, s(1640.), t.yellow);
         }
     }
-    if let Some(l) = ui.dlss5.as_ref().filter(|_| ui.console.page == Page::Dlss5).and_then(|d| d.linhas.get(ui.console.selected)) {
-        let lados = if l.quando().is_empty() { "" } else { "[DPAD] Mudar   " };
-        list.prompt(small, ui, x, h - s(44.), &format!("{lados}[A] {}   [B] Voltar", l.no_a()), glass::SOFT);
+    let linhas = matches!(ui.console.page, Page::Dlss5 | Page::Guardados).then(|| &crate::dlss5::pagina(ui).2.linhas);
+    if let Some(l) = linhas.and_then(|d| d.get(ui.console.selected)) {
+        list.prompt(small, ui, x, h - s(44.), &l.dicas(), glass::SOFT);
         return;
     }
     list.prompt(small, ui, x, h - s(44.), "[DPAD] Navegar   [A] Confirmar   [B] Voltar", glass::SOFT);

@@ -796,8 +796,7 @@ mod tests {
         assert!(!root.exists(),"Never reuse an update store for this test");
         let slot=stage(&root,&package,&sha256(&package).unwrap(),"1.8.0").unwrap();
         verify_slot(&root,&slot).unwrap();let manifest=manifest(&root,&slot).unwrap();
-        assert!(manifest.files.contains_key("media/aria2c.exe"));
-        assert!(!manifest.files.contains_key("aria2c.exe"));
+        assert!(manifest.files.contains_key("media/hydra_torrent_bridge.dll"));
         assert!(load(&root).unwrap().active.is_none());
         println!("verified_release_package={} files={} minimum_supervisor={} activated=false",manifest.version,manifest.files.len(),manifest.minimum_supervisor);
     }

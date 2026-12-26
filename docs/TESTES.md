@@ -16,6 +16,11 @@ roubar foco nem capturar o controle físico do usuário durante trabalho automá
   Precisa de duas telas; `--simulate-second-monitor` permite substituir apenas a
   consulta de monitor dentro do executável de teste quando só há uma. O relatório
   distingue `physical` de `simulated`. Não instala monitor virtual nem toca em jogos.
+- `native/retomar/prova.ps1`: guarda e traz de volta jogos de mentira na placa integrada, conferindo a
+  RAM e a memória da placa a cada volta. Como rodar: `native/retomar/LEIAME.md`.
+- O celular: `matrix_celular.exe --porta 18370 --ensaio` atende só dentro do PC e responde tudo sem
+  mudar telas, som, música, energia nem programas. A chave de entrar é a de
+  `%LOCALAPPDATA%\Vitrine\celular.txt`, no cookie `t`.
 - O teste do instalador usa identidade separada, instalação silenciosa e render
   oculto do aplicativo instalado. Não inicia a interface Recovery na área de trabalho.
 

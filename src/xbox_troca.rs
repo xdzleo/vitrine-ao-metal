@@ -401,8 +401,7 @@ pub fn ventoinhas(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiStat
 /// extenso no pé (ver `dlss5.rs`). O jogo fica à vista ao lado: é olhando para ele que se ajusta.
 pub fn dlss5(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, w: f32, h: f32) {
     const W: f32 = 800.0;
-    let vazia = crate::dlss5::Vista::default();
-    let d = ui.dlss5.as_ref().unwrap_or(&vazia);
+    let (titulo, sobre, d) = crate::dlss5::pagina(ui);
     let n = d.linhas.len();
     let sel = ui.console.selected.min(n.saturating_sub(1));
     let por_cima = crate::jogo_atras::desenhar(list, ui, w, h);
@@ -416,7 +415,7 @@ pub fn dlss5(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, w:
             t.list.rect(0.0, 0.0, w, h, FUNDO_P, 0.0);
         }
         let at = t.list.mark();
-        t.titulo_da_pagina(X0 - 1.0, 88.0, if ui.running_name.is_empty() { "Jogo" } else { &ui.running_name }, "DLSS 5");
+        t.titulo_da_pagina(X0 - 1.0, 88.0, if sobre.is_empty() { "Jogo" } else { sobre }, titulo);
         let vista = janela(t.r.h, n, sel);
         let mut anel = None;
         for (pos, i) in vista.clone().enumerate() {
@@ -424,9 +423,10 @@ pub fn dlss5(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, w:
             let cy = y + LH * 0.5;
             t.ret(X0, y, W, LH, 3.0, if foco { BLOCO_FOCO } else { BLOCO });
             if foco { anel = Some(y); }
-            t.fala_ate(R26, X0 + 28.0, cy, l.id.nome(), 290.0, TEXTO);
             let fim = X0 + W - 28.0;
             let lw = t.mede(R26, &l.valor);
+            // O nome de um jogo vai até o valor; o de um ajuste, até a barra.
+            t.fala_ate(R26, X0 + 28.0, cy, l.nome(), if l.textos.is_some() { W - 80.0 - lw } else { 290.0 }, TEXTO);
             t.fala(R26, fim - lw, cy, &l.valor, if l.ligada == Some(false) { CINZA } else { TEXTO });
             if let Some(f) = l.fracao {
                 let (x, larg) = (X0 + 330.0, 270.0);
@@ -448,21 +448,20 @@ pub fn dlss5(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, w:
             let x = X0 + W + 70.0;
             let larg = (t.r.w - x - 98.0).max(300.0);
             let dentro = larg - 56.0;
-            let explica = t.quebra(R26, l.id.explica(), dentro, 4);
+            let explica = t.quebra(R26, l.explica(), dentro, 4);
             let aviso = t.quebra(R20, &d.aviso, dentro, 4);
             let quando = l.quando();
             let alto = 84.0 + explica.len() as f32 * 35.0 + if quando.is_empty() { 0.0 } else { 46.0 } + if aviso.is_empty() { 0.0 } else { 12.0 + aviso.len() as f32 * 28.0 };
             let mut y = t.r.h - 150.0 - alto;
             t.ret(x, y, larg, alto, 3.0, BLOCO);
             y += 36.0;
-            t.fala_ate(S26, x + 28.0, y, l.id.nome(), dentro, TEXTO);
+            t.fala_ate(S26, x + 28.0, y, l.nome(), dentro, TEXTO);
             y += 42.0;
             for li in &explica { t.fala(R26, x + 28.0, y, li, CINZA); y += 35.0; }
             if !quando.is_empty() { t.fala_ate(R26, x + 28.0, y + 8.0, quando, dentro, if l.na_hora { argb(0xff5ad168) } else { argb(0xffffd34d) }); y += 46.0; }
             y += 8.0;
             for li in &aviso { t.fala(R20, x + 28.0, y, li, CINZA); y += 28.0; }
-            let lados = if quando.is_empty() { "" } else { "[DPAD] Mudar   " };
-            t.dica(&format!("{lados}[A] {}   [B] Voltar", l.no_a()));
+            t.dica(&l.dicas());
         } else {
             t.dica("[B] Voltar");
         }

@@ -26,9 +26,13 @@
 //! teste). Agora a tela de cada barra é a que ela cobre (`tela_da_barra`), e a de nenhuma
 //! tela fica como o Explorer deixou.
 //!
-//! A CÓPIA: a DLL fica carregada no Explorer até ele reiniciar. Carregada de
+//! A CÓPIA: a DLL fica carregada no Explorer enquanto segura uma barra. Carregada de
 //! `media/`, ela travaria o arquivo e a próxima atualização do Tungsten falharia. O Explorer
-//! carrega uma cópia com o começo do SHA-256 no nome, e uma versão nova nunca briga com a velha.
+//! carrega uma cópia com o começo do SHA-256 no nome, e uma versão nova nunca briga com a velha:
+//! a nova manda a anterior soltar, e a solta sai da memória.
+//!
+//! SÓ O MATRIX INSTALADO ENTRA NO EXPLORER. Cada compilação e cada perfil de teste carregava a
+//! sua cópia lá, na barra de quem está usando o PC: 108 num Explorer de quatro dias (ver `liberado`).
 use std::path::PathBuf;
 use std::sync::Mutex;
 use windows::core::{s, w, PCWSTR};
@@ -90,8 +94,49 @@ fn limpar(dir: &std::path::Path, atual: &std::path::Path) {
     }
 }
 
+/// Este programa pode entrar no Explorer? Não quando saiu da pasta do cargo, nem com os dados
+/// noutro lugar que não o da pessoa (os perfis de teste trocam `LOCALAPPDATA`).
+/// `VITRINE_BARRA_DE_VERDADE=1` libera, para quem vai testar de propósito na própria barra.
+fn liberado(do_cargo: bool, dados: Option<&std::path::Path>, da_pessoa: Option<&std::path::Path>, de_proposito: bool) -> bool {
+    let igual = |a: &std::path::Path, b: &std::path::Path| {
+        let inteiro = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.into()).to_string_lossy().trim_end_matches('\\').to_lowercase();
+        inteiro(a) == inteiro(b)
+    };
+    // Sem a pasta da pessoa não há com o que comparar.
+    de_proposito || !do_cargo && da_pessoa.is_none_or(|p| dados.is_some_and(|d| igual(d, p)))
+}
+
+fn pode_entrar() -> bool {
+    #[cfg(test)]
+    if tests::AREA_ISOLADA.get() {
+        return true;
+    }
+    static PODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PODE.get_or_init(|| {
+        use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+        let da_pessoa = unsafe {
+            SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None).ok().and_then(|p| {
+                let texto = p.to_string().ok();
+                windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+                texto.map(PathBuf::from)
+            })
+        };
+        // O cargo deixa `.cargo-lock` na pasta de saída (os testes ficam um nível abaixo).
+        let do_cargo = cfg!(test) || std::env::current_exe().is_ok_and(|e| e.ancestors().skip(1).take(2).any(|d| d.join(".cargo-lock").exists()));
+        let pode = liberado(do_cargo, std::env::var_os("LOCALAPPDATA").map(PathBuf::from).as_deref(), da_pessoa.as_deref(),
+            std::env::var_os("VITRINE_BARRA_DE_VERDADE").is_some_and(|v| v == "1"));
+        if !pode {
+            eprintln!("barra: compilação ou perfil de teste, a barra do Windows fica como está");
+        }
+        pode
+    })
+}
+
 fn carregar() -> Option<Estado> {
-    let caminho = copia()?;
+    carregar_de(&copia()?)
+}
+
+fn carregar_de(caminho: &std::path::Path) -> Option<Estado> {
     let largo: Vec<u16> = caminho.as_os_str().encode_wide_z();
     unsafe {
         let modulo = LoadLibraryW(PCWSTR(largo.as_ptr())).ok()?;
@@ -185,7 +230,7 @@ pub fn tem_barra(tela: windows::Win32::Graphics::Gdi::HMONITOR) -> bool {
 
 /* O GANCHO SÓ LEVA A GUARDA PARA DENTRO, E SAI. Enquanto existe, toda mensagem que a thread da
  * barra recebe passa por ele, e o Explorer inteiro paga. A guarda fica presa à barra (a DLL se
- * segura lá dentro) e ouve sozinha o pedido de soltar. */
+ * segura lá dentro até soltar) e ouve sozinha o pedido de soltar. */
 unsafe fn prender(e: &Estado, barra: HWND, thread: u32, dono: usize) -> windows::core::Result<bool> {
     let gancho = SetWindowsHookExW(WH_CALLWNDPROC, e.gancho, e.modulo, thread)?;
     let respondeu = mandar(barra, w!("Tungsten.Barra.Prender"), dono);
@@ -206,6 +251,9 @@ pub fn manter(telas: &[windows::Win32::Graphics::Gdi::HMONITOR]) {
         return;
     }
     if guarda.is_none() {
+        if !pode_entrar() {
+            return;
+        }
         if DESISTIU.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -225,7 +273,8 @@ pub fn manter(telas: &[windows::Win32::Graphics::Gdi::HMONITOR]) {
     let mut ficam = Vec::new();
     for b in std::mem::take(&mut e.presas) {
         match todas.iter().find(|(h, _)| h.0 as isize == b) {
-            Some((h, m)) if telas.contains(m) => ficam.push(h.0 as isize),
+            // À vista: outra cópia a soltou (dois abertos ao mesmo tempo). Prende de novo abaixo.
+            Some((h, m)) if telas.contains(m) => if !unsafe { IsWindowVisible(*h).as_bool() } { ficam.push(h.0 as isize) },
             Some((h, _)) => unsafe { mandar(*h, w!("Tungsten.Barra.Soltar"), 0); },
             None => {}
         }
@@ -268,14 +317,147 @@ pub fn manter(telas: &[windows::Win32::Graphics::Gdi::HMONITOR]) {
 /// Solta todas: o Tungsten está fechando.
 pub fn soltar_tudo() {
     manter(&[]);
-    // A DLL do nosso processo fica: o Explorer usa a cópia dele.
+    // A DLL do nosso processo fica: o Explorer larga a dele sozinho.
     *ESTADO.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 #[cfg(test)]
 mod tests {
+    thread_local! {
+        /// Esta thread está na área de trabalho separada do teste, onde não há Explorer.
+        pub static AREA_ISOLADA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn so_o_instalado_entra_no_explorer() {
+        use super::liberado;
+        let p = |s: &'static str| Some(std::path::Path::new(s));
+        let casa = p(r"C:\Users\a\AppData\Local");
+        assert!(liberado(false, casa, casa, false), "o instalado");
+        assert!(liberado(false, p(r"c:\users\A\appdata\local\\"), casa, false), "a mesma pasta, escrita de outro jeito");
+        assert!(!liberado(true, casa, casa, false), "uma compilação");
+        assert!(!liberado(false, p(r"E:\vtmp\g1\perfil"), casa, false), "um perfil de teste");
+        assert!(!liberado(false, None, casa, false));
+        assert!(liberado(true, p(r"E:\vtmp"), casa, true), "de propósito");
+        assert!(!super::pode_entrar() || std::env::var_os("VITRINE_BARRA_DE_VERDADE").is_some(), "os testes não entram");
+    }
+
+    const AREA: &str = "matrix-teste-barra";
+
+    /// O programa do teste abaixo: uma janela da classe da barra. Só na área separada, porque
+    /// na de verdade outro programa a tomaria pela barra do Windows.
+    #[test]
+    #[ignore = "é aberto pelo teste a_guarda_numa_area_isolada"]
+    fn hospedeiro() {
+        use windows::core::w;
+        use windows::Win32::Foundation::*;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        if std::env::var_os("MATRIX_TESTE_BARRA_HOSPEDEIRO").is_none() { return; }
+        unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            // Quantas mensagens de mouse e teclado chegaram: a guarda não pode ficar com nenhuma.
+            static ENTRADAS: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+            use std::sync::atomic::Ordering::Relaxed;
+            match m {
+                WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_KEYDOWN => { ENTRADAS.fetch_add(1, Relaxed); LRESULT(0) }
+                WM_APP => LRESULT(ENTRADAS.load(Relaxed)),
+                WM_DESTROY => { PostQuitMessage(0); LRESULT(0) }
+                _ => DefWindowProcW(h, m, w, l),
+            }
+        }
+        unsafe {
+            let c = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
+            RegisterClassW(&c);
+            let t = crate::encaixe::telas()[0].tudo;
+            CreateWindowExW(WS_EX_TOOLWINDOW, c.lpszClassName, w!(""), WS_POPUP | WS_VISIBLE, t.left, t.bottom - 48, t.right - t.left, 48, None, None, None, None).unwrap();
+            let mut m = MSG::default();
+            while GetMessageW(&mut m, None, 0, 0).0 > 0 { DispatchMessageW(&m); }
+        }
+    }
+
+    /// A guarda inteira, sem o Explorer: noutra área de trabalho, que ninguém vê, num processo
+    /// com uma janela da classe da barra. Prende, deixa o mouse e o teclado passarem, troca de
+    /// cópia sem empilhar, solta, e no fim nenhuma DLL sobra na memória dele.
+    #[test]
+    fn a_guarda_numa_area_isolada() {
+        use windows::core::{HSTRING, PWSTR};
+        use windows::Win32::Foundation::*;
+        use windows::Win32::System::Diagnostics::ToolHelp::*;
+        use windows::Win32::System::StationsAndDesktops::*;
+        use windows::Win32::System::Threading::*;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let espera = |o_que: &str, f: &dyn Fn() -> bool| {
+            let ate = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !f() {
+                assert!(std::time::Instant::now() < ate, "não aconteceu: {o_que}");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        let pasta = std::env::temp_dir().join(format!("matrix-barra-isolada-{}", std::process::id()));
+        std::fs::create_dir_all(&pasta).unwrap();
+        let copias = ["tungsten_barra-a.dll", "tungsten_barra-b.dll"].map(|n| pasta.join(n));
+        for c in &copias { std::fs::copy(super::dll_de_fabrica().expect("a DLL da barra"), c).unwrap(); }
+        unsafe {
+            let area = CreateDesktopW(&HSTRING::from(AREA), windows::core::PCWSTR::null(), None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, None).expect("área separada");
+            SetThreadDesktop(area).expect("entrar na área separada");
+            AREA_ISOLADA.set(true);
+            let largo = |s: String| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+            let mut onde = largo(format!("WinSta0\\{AREA}"));
+            let mut linha = largo(format!("\"{}\" --ignored --exact barra_tarefas::tests::hospedeiro", std::env::current_exe().unwrap().display()));
+            let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(onde.as_mut_ptr()), ..Default::default() };
+            let mut pi = PROCESS_INFORMATION::default();
+            std::env::set_var("MATRIX_TESTE_BARRA_HOSPEDEIRO", "1");
+            let abriu = CreateProcessW(None, PWSTR(linha.as_mut_ptr()), None, None, false, CREATE_NO_WINDOW, None, None, &si, &mut pi);
+            std::env::remove_var("MATRIX_TESTE_BARRA_HOSPEDEIRO");
+            abriu.expect("hospedeiro");
+            struct Fim(HANDLE);
+            impl Drop for Fim { fn drop(&mut self) { unsafe { let _ = TerminateProcess(self.0, 0); } } }
+            let _fim = Fim(pi.hProcess);
+            espera("a janela do hospedeiro", &|| !super::barras().is_empty());
+            let (barra, tela) = super::barras()[0];
+            let mut pid = 0;
+            GetWindowThreadProcessId(barra, Some(&mut pid));
+            assert_eq!(pid, pi.dwProcessId, "nunca a barra de verdade");
+            let visivel = || IsWindowVisible(barra).as_bool();
+            let na_memoria = || {
+                let Ok(s) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid) else { return 99 };
+                let mut m = MODULEENTRY32W { dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32, ..Default::default() };
+                let (mut n, mut tem) = (0, Module32FirstW(s, &mut m).is_ok());
+                while tem {
+                    n += String::from_utf16_lossy(&m.szModule).starts_with("tungsten_barra-") as i32;
+                    tem = Module32NextW(s, &mut m).is_ok();
+                }
+                let _ = CloseHandle(s);
+                n
+            };
+            let ouve = || {
+                let antes = SendMessageW(barra, WM_APP, WPARAM(0), LPARAM(0)).0;
+                for (m, w) in [(WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, 1), (WM_KEYDOWN, 0x0D)] { PostMessageW(barra, m, WPARAM(w), LPARAM(0)).unwrap(); }
+                espera("o mouse e o teclado chegarem", &|| SendMessageW(barra, WM_APP, WPARAM(0), LPARAM(0)).0 >= antes + 3);
+            };
+            *super::ESTADO.lock().unwrap() = super::carregar_de(&copias[0]);
+            super::manter(&[tela]);
+            assert!(!visivel(), "presa e escondida");
+            ouve();
+            // Outra cópia entra com esta ainda viva: fica uma só.
+            let outra = super::carregar_de(&copias[1]).unwrap();
+            assert!(super::prender(&outra, barra, GetWindowThreadProcessId(barra, None), std::process::id() as usize).unwrap());
+            espera("a anterior sair da memória", &|| na_memoria() == 1);
+            assert!(!visivel());
+            // Ela solta (o outro fechou), e o que ainda quer a barra presa a prende de novo.
+            super::mandar(barra, windows::core::w!("Tungsten.Barra.Soltar"), 0);
+            assert!(visivel(), "nada ficou por baixo segurando");
+            super::manter(&[tela]);
+            assert!(!visivel(), "presa de novo");
+            super::soltar_tudo();
+            assert!(visivel());
+            ouve();
+            espera("nenhuma cópia na memória", &|| na_memoria() == 0);
+        }
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
     /// A guarda de verdade, no Explorer desta máquina: prende, confere que a barra não
-    /// volta nem com `ShowWindow`, e solta. `-- --ignored barra_de_verdade --nocapture`.
+    /// volta nem com `ShowWindow`, e solta. `VITRINE_BARRA_DE_VERDADE=1`, `-- --ignored barra_de_verdade --nocapture`.
     #[test]
     #[ignore = "mexe na barra de tarefas da máquina"]
     fn barra_de_verdade() {
@@ -298,7 +480,7 @@ mod tests {
     }
 
     /// O dono cai com a barra presa: ela volta sozinha em até um segundo, sem ninguém
-    /// mexer nela. `-- --ignored dono_que_cai --nocapture`.
+    /// mexer nela. `VITRINE_BARRA_DE_VERDADE=1`, `-- --ignored dono_que_cai --nocapture`.
     #[test]
     #[ignore]
     fn dono_que_cai() {
@@ -326,7 +508,7 @@ mod tests {
         assert!(voltou, "o dono caiu, a barra volta sozinha");
     }
 
-    /// A faixa da barra do Windows continua reservada com ela presa? `-- --ignored faixa_reservada --nocapture`.
+    /// A faixa da barra do Windows continua reservada com ela presa? `VITRINE_BARRA_DE_VERDADE=1`, `-- --ignored faixa_reservada --nocapture`.
     #[test]
     #[ignore]
     fn faixa_reservada() {

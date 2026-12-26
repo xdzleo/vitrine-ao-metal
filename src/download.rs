@@ -116,6 +116,8 @@ pub struct Linha {
     /// viaja: mandar duas `String` por arquivo para não usar nenhuma seria
     /// incoerente num arquivo que faz barulho sobre alocação.
     pub arquivos: (u8, u8),
+    /// Dá para pôr na frente dos outros? `Some(true)`: já está. `None`: não é da fila.
+    pub primeiro: Option<bool>,
 }
 
 /// Um download que terminou e virou jogo.
@@ -156,6 +158,8 @@ pub struct Snapshot {
     pub device: Option<DeviceCode>,
     /// Onde os jogos são gravados, para a tela poder dizer e trocar.
     pub pasta: String,
+    /// Quantos baixam ao mesmo tempo.
+    pub juntos: usize,
 }
 
 /* ------------------------------------------------------------------ */
@@ -193,6 +197,10 @@ pub enum Command {
     ColarToken(String),
     /// Troca a pasta de destino. Uma lista fechada de unidades, sem digitar.
     Pasta(String),
+    /// Põe este download na frente dos outros; de novo, volta ao normal.
+    Priorizar(u64),
+    /// Quantos baixam ao mesmo tempo. Diminuir não para quem já começou.
+    Juntos(usize),
     TorrentSize(u64,u64),
     /// Instala em silêncio o repack baixado, apagando cada parte já lida.
     Instalar {
@@ -336,7 +344,7 @@ pub struct Prefs {
 impl Prefs {
     pub fn ler(raiz: &Path) -> Self {
         let mut out = Prefs {
-            simultaneos: 1,
+            simultaneos: queue::PADRAO_SIMULTANEOS,
             ..Default::default()
         };
         let texto=std::fs::read_to_string(raiz.join("baixar.txt")).unwrap_or_default();
@@ -352,7 +360,11 @@ impl Prefs {
             match chave.trim() {
                 "pasta" => out.pasta = valor,
                 "pasta_antiga" if !valor.is_empty() => out.antigas.push(valor),
-                "simultaneos" => out.simultaneos = queue::slots_from(&valor),
+                /* `simultaneos=1` NUNCA FOI ESCOLHA: até a 3.1 não havia onde mudar, e todo
+                 * arquivo dizia 1. Só vale o que alguém pôs à mão; a escolha da tela tem
+                 * nome novo. */
+                "simultaneos" if queue::slots_from(&valor) > 1 => out.simultaneos = queue::slots_from(&valor),
+                "baixando_juntos" => out.simultaneos = queue::slots_from(&valor),
                 "rd_client_id" => out.rd_client_id = valor,
                 "rd_client_secret" => out.rd_client_secret = valor,
                 "rd_refresh" => out.rd_refresh = valor,
@@ -378,7 +390,7 @@ impl Prefs {
     pub fn gravar(&self, raiz: &Path) -> Result<(), String> {
         let credentials=serde_json::json!({"client_id":self.rd_client_id,"client_secret":self.rd_client_secret,"refresh":self.rd_refresh,"token":self.rd_token});
         crate::secrets::save_account(&raiz.join("real-debrid.dpapi"),&credentials.to_string())?;
-        let mut corpo=format!("# Preferências de download. Credenciais protegidas pelo Windows.\npasta={}\nsimultaneos={}\n",self.pasta,self.simultaneos);
+        let mut corpo=format!("# Preferências de download. Credenciais protegidas pelo Windows.\npasta={}\nbaixando_juntos={}\n",self.pasta,self.simultaneos);
         for antiga in &self.antigas { corpo.push_str(&format!("pasta_antiga={}\n", antiga.replace(['\n', '\r'], " "))); }
         crate::update_store::atomic(&raiz.join("baixar.txt"), corpo.as_bytes())
     }
@@ -419,6 +431,24 @@ impl Prefs {
         }
         self.antigas.truncate(16);
     }
+}
+
+/// Os nomes que o programa dava à pasta no tempo em que se chamava Vitrine, e os de agora.
+pub const PASTAS_NOSSAS: [(&str, &str); 2] = [("Vitrine", "Matrix"), ("VitrineGames", "MatrixGames")];
+
+/// `C:\VitrineGames` vira `C:\MatrixGames`. Só a que o próprio programa criou, na raiz do
+/// disco: a que a pessoa digitou fica com o nome que ela deu.
+fn com_nome_novo(pasta: &str) -> Option<String> {
+    let (disco, nome) = pasta.trim().trim_end_matches(['\\', '/']).split_once(":\\")?;
+    let (_, novo) = PASTAS_NOSSAS.iter().find(|(velho, _)| velho.eq_ignore_ascii_case(nome))?;
+    Some(format!("{disco}:\\{novo}"))
+}
+
+/// As pastas que o programa cria na raiz dos discos, as de hoje e as de antes.
+pub fn pastas_nos_discos() -> Vec<PathBuf> {
+    ['C', 'D', 'E', 'F'].iter()
+        .flat_map(|d| PASTAS_NOSSAS.iter().flat_map(move |(velho, novo)| [novo, velho].map(|n| PathBuf::from(format!("{d}:\\{n}")))))
+        .collect()
 }
 
 /// O mesmo caminho para o Windows: sem diferença de maiúsculas nem barra no fim.
@@ -545,6 +575,11 @@ struct Mundo {
     cancelar: std::collections::HashMap<u64, Arc<AtomicBool>>,
     /// Fase, pares e velocidade de cada torrent vivo.
     vivos: std::collections::HashMap<u64, Arc<crate::torrent::Vivo>>,
+    /// O limite de velocidade de cada HTTP vivo (o do torrent mora no `Vivo`); zero, sem limite.
+    limites: std::collections::HashMap<u64, Arc<AtomicU64>>,
+    /// Quem segura os outros para o primeiro andar, e os bytes de cada HTTP na última olhada.
+    controle: crate::prioridade_rede::Controle,
+    olhada: (std::time::Instant, std::collections::HashMap<u64, u64>),
     /// Quanto do que falta já estava no disco quando a transferência parou (pausa, espera,
     /// Tungsten fechado). Sem isto a linha pausada voltaria a 0%, no torrent e no HTTP.
     torrent_parado: std::collections::HashMap<u64, u64>,
@@ -654,6 +689,9 @@ impl Mundo {
             progresso: std::collections::HashMap::new(),
             cancelar: std::collections::HashMap::new(),
             vivos: std::collections::HashMap::new(),
+            limites: std::collections::HashMap::new(),
+            controle: Default::default(),
+            olhada: (std::time::Instant::now(), std::collections::HashMap::new()),
             torrent_parado: std::collections::HashMap::new(),
             ultimo_byte: 0,
             olhando: false,
@@ -740,6 +778,16 @@ impl Service {
                      * respondem que outra cópia está com a fila. */
                     let _trava = tomar_a_trava(&mundo.tarefas_dir());
                     mundo.dona_da_fila = _trava.is_some();
+                    /* A PASTA COM O NOME ANTIGO DEIXA DE RECEBER JOGOS NOVOS. Ela não é renomeada:
+                     * jogo instalado guarda o caminho dele no registro, em atalhos e em saves.
+                     * Os de lá continuam na biblioteca, como em qualquer troca de pasta. */
+                    if let Some(nova) = com_nome_novo(&mundo.prefs.pasta).filter(|_| mundo.dona_da_fila) {
+                        let antes = mundo.prefs.clone();
+                        mundo.prefs.trocar_pasta(&raiz, nova);
+                        if mundo.prefs.gravar(&raiz).is_err() {
+                            mundo.prefs = antes;
+                        }
+                    }
 
                     loop {
                         /* O prazo mais próximo de TODOS os relógios — um só
@@ -822,6 +870,34 @@ fn proximo_prazo(mundo: &Mundo) -> Option<Duration> {
     menor.map(|s| Duration::from_millis(if mundo.olhando&&mundo.fila.should_tick(){(s*1000).min(PUBLICA_MS)}else{(s*1000).max(PUBLICA_MS.min(1000))}))
 }
 
+/// Os outros cedem a internet ao primeiro, quando isso o ajuda (ver `prioridade_rede`).
+fn ceder_ao_primeiro(mundo: &mut Mundo) {
+    let dt = mundo.olhada.0.elapsed().as_secs_f64();
+    if dt < 0.25 {
+        return;
+    }
+    let antes = std::mem::take(&mut mundo.olhada.1);
+    let (mut primeiro, mut outros) = (None, Vec::new());
+    for job in mundo.fila.jobs().iter().filter(|j| j.state == State::Transferindo) {
+        let velocidade = match mundo.vivos.get(&job.id) {
+            // Procurando pares ou conferindo o disco, o primeiro ainda não usa a internet.
+            Some(v) if job.primeiro && v.fase.load(Ordering::Relaxed) != crate::torrent::FASE_BAIXANDO => continue,
+            Some(v) => v.velocidade.load(Ordering::Relaxed) as f64,
+            None => {
+                let bytes = mundo.progresso.get(&job.id).map_or(0, |b| b.load(Ordering::Relaxed));
+                mundo.olhada.1.insert(job.id, bytes);
+                antes.get(&job.id).map_or(0.0, |a| bytes.saturating_sub(*a) as f64 / dt)
+            }
+        };
+        if job.primeiro { primeiro = Some((job.id, velocidade)); } else { outros.push((job.id, velocidade)); }
+    }
+    mundo.olhada.0 = std::time::Instant::now();
+    let limites = mundo.controle.passo(mundo.inicio.elapsed().as_secs_f64(), primeiro, &outros);
+    for (id, limite) in mundo.vivos.iter().map(|(id, v)| (id, &v.limite)).chain(mundo.limites.iter().map(|(id, l)| (id, &**l))) {
+        limite.store(limites.get(id).copied().unwrap_or(0), Ordering::Relaxed);
+    }
+}
+
 /// Há descompactação ou instalação em andamento?
 fn trabalhando(mundo: &Mundo) -> bool {
     !mundo.extracoes.is_empty() || mundo.instalacoes.iter().any(|i| i.fim.is_none())
@@ -839,6 +915,7 @@ async fn tique(
     if mundo.validar_em.is_some_and(|quando| agora >= quando) {
         validar_conta(mundo).await;
     }
+    ceder_ao_primeiro(mundo);
     poll_debrid(mundo).await;
     poll_device(mundo).await;
     // O progresso de descompactar e instalar não muda o resumo da fila.
@@ -882,7 +959,7 @@ fn publicar(mundo: &Mundo, worker: &Arc<Shared>, forcado: bool) {
             }
         }
         (&mundo.status, &mundo.conta, mundo.rd_checked, mundo.device.is_some(), mundo.prontos_pendentes.len()).hash(&mut h);
-        (mundo.extracao_erro.len(), mundo.instalacoes.len(), mundo.olhando).hash(&mut h);
+        (mundo.extracao_erro.len(), mundo.instalacoes.len(), mundo.olhando, mundo.prefs.simultaneos).hash(&mut h);
         h.finish()
     };
     /* O RESUMO NUNCA ERA GUARDADO, e a comparação dava sempre "mudou": baixando com a
@@ -940,6 +1017,7 @@ fn publicar(mundo: &Mundo, worker: &Arc<Shared>, forcado: bool) {
         endereco: "real-debrid.com/device".into(),
     });
     let pasta = destino.to_string_lossy().to_string();
+    let juntos = mundo.prefs.simultaneos;
     let prontos = mundo.prontos_pendentes.clone();
     let instalando: Vec<(u64, String)> = mundo.instalacoes.iter().filter(|i| i.fim.is_none())
         .map(|i| (LINHA_INSTALACAO | i.n, i.setup.to_string_lossy().into_owned())).collect();
@@ -956,6 +1034,7 @@ fn publicar(mundo: &Mundo, worker: &Arc<Shared>, forcado: bool) {
         s.debrid_ok = debrid_ok;
         s.device = device;
         s.pasta = pasta;
+        s.juntos = juntos;
     });
 }
 
@@ -1116,8 +1195,10 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
             String::new()
         };
 
+        let primeiro = (!entregar && !matches!(job.state, State::Pronta | State::Entregue)).then_some(job.primeiro);
         linhas.push(Linha {
             id,
+            primeiro,
             titulo: job.titulo.clone(),
             rotulo: rotulo.into(),
             tamanho,
@@ -1126,7 +1207,10 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
             falta,
             motivo,
             caminho: {
-                let caminho = job.degrau_atual().map(|d| d.frase().to_string()).unwrap_or_default();
+                let mut caminho = job.degrau_atual().map(|d| d.frase().to_string()).unwrap_or_default();
+                if primeiro == Some(true) {
+                    caminho = if caminho.is_empty() { "Prioridade".into() } else { format!("Prioridade · {caminho}") };
+                }
                 if vivo.is_some() && pares > 0 {
                     format!("{caminho} · {}", pares_texto(pares))
                 } else {
@@ -1175,6 +1259,7 @@ fn linha_da_instalacao(i: &Instalacao) -> Linha {
      * diz isso, e não "instalando 0%". */
     if i.fim.is_none() && p.esperando.load(Ordering::Acquire) {
         return Linha {
+            primeiro: None,
             id: LINHA_INSTALACAO | i.n,
             titulo: i.titulo.clone(),
             rotulo: "NA FILA".into(),
@@ -1199,6 +1284,7 @@ fn linha_da_instalacao(i: &Instalacao) -> Linha {
     if i.fim.is_none() && etapa == 1 {
         let fracao = fracao_do_instalador.unwrap_or(0.0);
         return Linha {
+            primeiro: None,
             id: LINHA_INSTALACAO | i.n,
             titulo: i.titulo.clone(),
             rotulo: "INSTALANDO".into(),
@@ -1236,6 +1322,7 @@ fn linha_da_instalacao(i: &Instalacao) -> Linha {
         None => 0.0,
     };
     Linha {
+        primeiro: None,
         id: LINHA_INSTALACAO | i.n,
         titulo: i.titulo.clone(),
         rotulo: rotulo.into(),
@@ -1355,27 +1442,7 @@ async fn tratar(
         /* RETOMAR SÓ O QUE ESTÁ PARADO. Mandar para a fila uma tarefa que está
          * baixando soltava a vaga com o motor ainda rodando: a linha dizia "na
          * fila", outro download começava junto e o primeiro ficava sem dono. */
-        Command::Retomar(id) | Command::TentarAgora(id) => {
-            let parada = mundo.fila.get(id).is_some_and(|j| {
-                matches!(j.state, State::Pausada | State::Esperando { .. } | State::Travada { .. } | State::Falhou { .. })
-            });
-            if parada && !mundo.cancelar.contains_key(&id) {
-                if let Some(job) = mundo.fila.get_mut(id) {
-                    job.tentativas = 0;
-                    // Acabaram os caminhos: tentar de novo é tentar todos.
-                    if matches!(job.state, State::Falhou { .. }) {
-                        let degraus = job.degraus.clone();
-                        job.trocar_degraus(degraus);
-                    }
-                }
-                mundo.fila.set_state(id, State::Fila);
-                gravar_tarefa(mundo, id);
-            } else if parada {
-                // Ainda soltando o arquivo da pausa: volta para a fila e começa quando ele soltar.
-                mundo.fila.set_state(id, State::Fila);
-                gravar_tarefa(mundo, id);
-            }
-        }
+        Command::Retomar(id) | Command::TentarAgora(id) => retomar(mundo, id),
         /* CANCELAR NO MEIO DA DESCOMPACTAÇÃO SÓ A PARA. Ela apaga o arquivo baixado à
          * medida que o jogo sai: tirar a tarefa da fila agora deixaria nem o arquivo
          * inteiro nem o jogo, e nada para retomar. Parada, a linha fica com "A tenta
@@ -1431,6 +1498,31 @@ async fn tratar(
                 Err(_)=>{mundo.prefs=previous;mundo.status="Não foi possível salvar a pasta de download".into();}
             }
         }
+        Command::Priorizar(id) => {
+            let Some(job) = mundo.fila.get(id).filter(|j| !matches!(j.state, State::Pronta | State::Entregue)) else { return };
+            let (sim, titulo) = (!job.primeiro, job.titulo.clone());
+            for mudou in mundo.fila.priorizar(id, sim) {
+                gravar_tarefa(mundo, mudou);
+            }
+            // Pôr na frente quem estava pausado é mandar baixar.
+            if sim {
+                retomar(mundo, id);
+            }
+            mundo.status = if sim { format!("{titulo} vai na frente") } else { "Sem prioridade: todos iguais".into() };
+        }
+        Command::Juntos(quantos) => {
+            let antes = mundo.prefs.simultaneos;
+            mundo.prefs.simultaneos = quantos.clamp(1, queue::MAX_SIMULTANEOS);
+            mundo.status = match mundo.prefs.gravar(&mundo.raiz) {
+                Ok(()) if mundo.prefs.simultaneos == 1 => "Um jogo baixando por vez".into(),
+                Ok(()) => format!("Até {} jogos baixando ao mesmo tempo", mundo.prefs.simultaneos),
+                Err(_) => {
+                    mundo.prefs.simultaneos = antes;
+                    "Não foi possível salvar quantos baixam ao mesmo tempo".into()
+                }
+            };
+            mundo.fila.set_teto(mundo.prefs.simultaneos);
+        }
         Command::Fim { id, resultado } => terminou(mundo, id, resultado).await,
         Command::Conhecido { id, nome, bytes } => conhecido(mundo, id, &nome, bytes),
         Command::ExtracaoFim { id, fim } => extracao_terminou(mundo, id, fim),
@@ -1476,6 +1568,29 @@ fn desde_1970() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// Volta para a fila quem estava parado. Quem já anda fica como está.
+fn retomar(mundo: &mut Mundo, id: u64) {
+    let parada = mundo.fila.get(id).is_some_and(|j| {
+        matches!(j.state, State::Pausada | State::Esperando { .. } | State::Travada { .. } | State::Falhou { .. })
+    });
+    if parada && !mundo.cancelar.contains_key(&id) {
+        if let Some(job) = mundo.fila.get_mut(id) {
+            job.tentativas = 0;
+            // Acabaram os caminhos: tentar de novo é tentar todos.
+            if matches!(job.state, State::Falhou { .. }) {
+                let degraus = job.degraus.clone();
+                job.trocar_degraus(degraus);
+            }
+        }
+        mundo.fila.set_state(id, State::Fila);
+        gravar_tarefa(mundo, id);
+    } else if parada {
+        // Ainda soltando o arquivo da pausa: volta para a fila e começa quando ele soltar.
+        mundo.fila.set_state(id, State::Fila);
+        gravar_tarefa(mundo, id);
+    }
+}
+
 fn marcar_cancelamento(mundo: &mut Mundo, id: u64) {
     if let Some(bandeira) = mundo.cancelar.get(&id) {
         bandeira.store(true, Ordering::Release);
@@ -1489,6 +1604,7 @@ async fn terminou(mundo: &mut Mundo, id: u64, resultado: Fim) {
     mundo.cancelar.remove(&id);
     let comecou = mundo.velocidade.remove(&id).map_or(0, |(ja, _)| ja);
     mundo.vivos.remove(&id);
+    mundo.limites.remove(&id);
     match (&resultado, bytes) {
         (Fim::TorrentPronto(_) | Fim::SlotPronto { .. } | Fim::Degrau(_), _) | (_, None) => mundo.torrent_parado.remove(&id),
         (_, Some(n)) => mundo.torrent_parado.insert(id, n),
@@ -1678,6 +1794,13 @@ async fn agendar(
     let teto = mundo.fila.jobs().len() * 6 + 6;
     for _ in 0..teto {
         dar_arquivo_e_preparar(mundo).await;
+        /* O PRIMEIRO NÃO ESPERA VAGA. Com todas ocupadas, a última a entrar volta para a fila,
+         * sem perder o que baixou, e continua quando sobrar lugar. */
+        if let Some(cede) = mundo.fila.quem_cede() {
+            marcar_cancelamento(mundo, cede);
+            mundo.fila.ceder_a_vaga(cede, State::Fila, mundo.agora());
+            gravar_tarefa(mundo, cede);
+        }
         let Some(id) = mundo.fila.proxima() else { break };
         let retrato = |m: &Mundo| m.fila.get(id).map(|j| (j.state.clone(), j.degrau, j.debrid_id.clone()));
         let antes = retrato(mundo);
@@ -1778,8 +1901,11 @@ async fn comecar(
         let progresso=Arc::new(AtomicU64::new(ja));let cancelar=Arc::new(AtomicBool::new(false));
         mundo.progresso.insert(id,progresso.clone());mundo.cancelar.insert(id,cancelar.clone());mundo.velocidade.insert(id,(ja,agora));
         let vivo=Arc::new(crate::torrent::Vivo::default());mundo.vivos.insert(id,vivo.clone());
+        // O tamanho entra quando o torrent disser (ver `torrent::nao_cabe`).
+        let reserva=crate::reserva_disco::abrir(&pasta,0,progresso.clone());
         let devolver=devolver.clone();
         tokio::spawn(async move{
+            let _reserva=reserva;
             let result=crate::torrent::transfer(&uri,&pasta,&progresso,&cancelar,&vivo,|total|{let _=devolver.send(Command::TorrentSize(id,total));}).await;
             let resultado=match result {
                 Ok(files)=>Fim::TorrentPronto(files),
@@ -1817,8 +1943,9 @@ async fn comecar(
     let ja = std::fs::metadata(pasta.join(format!("{}.parcial", slot.nome)))
         .map(|m| m.len())
         .unwrap_or(0);
+    let falta_gravar = total.saturating_sub(job.feitos());
     if let Some(livre) = livre_no_volume(&pasta) {
-        if !mundo.fila.cabe(id, livre, ja) {
+        if !mundo.fila.cabe(id, livre.saturating_sub(crate::reserva_disco::dos_outros(&pasta)), ja) {
             let ate = agora + mundo.espera_disco;
             mundo.espera_disco = (mundo.espera_disco * 2).min(ESPERA_DISCO_TETO_S);
             mundo.fila.ceder_a_vaga(
@@ -1899,7 +2026,9 @@ async fn comecar(
     mundo.progresso.insert(id, progresso.clone());
     mundo.cancelar.insert(id, cancelar.clone());
     mundo.velocidade.insert(id, (ja, agora));
-    let _ = total;
+    let limite = Arc::new(AtomicU64::new(0));
+    mundo.limites.insert(id, limite.clone());
+    let reserva = crate::reserva_disco::abrir(&pasta, falta_gravar, progresso.clone());
 
     let http = mundo.http.clone();
     let devolver = devolver.clone();
@@ -1919,7 +2048,8 @@ async fn comecar(
      * publicador lê sem esperar trava) e a bandeira de cancelamento (lida
      * entre pedaços). A FILA TEM UM DONO SÓ, E É O LAÇO. */
     tokio::spawn(async move {
-        let resultado = transferir(&http, &endereco, &alvo, &esperado, direto, &progresso, &cancelar, &saber).await;
+        let _reserva = reserva;
+        let resultado = transferir(&http, &endereco, &alvo, &esperado, direto, &progresso, &cancelar, &limite, &saber).await;
         let fim = match resultado {
             Ok(bytes) => Fim::SlotPronto { nome, bytes },
             /* LINK MORTO NÃO RESSUSCITA: no direto, um 404 vai logo para o caminho seguinte,
@@ -2636,6 +2766,7 @@ async fn transferir(
     recomecar_se_mudou: bool,
     progresso: &Arc<AtomicU64>,
     cancelar: &Arc<AtomicBool>,
+    limite: &AtomicU64,
     saber: &(dyn Fn(u64) + Sync),
 ) -> Result<u64, Parada> {
     /* O `.parcial` é o nome FINAL mais o sufixo, e não o nome com a extensão
@@ -2789,6 +2920,11 @@ async fn transferir(
         escritos += pedaco.len() as u64;
         desde_o_sync += pedaco.len() as u64;
         progresso.store(escritos, Ordering::Relaxed);
+        // Cedendo a internet a outro download: a espera depois de cada pedaço segura o servidor.
+        let teto = limite.load(Ordering::Relaxed);
+        if teto > 0 {
+            tokio::time::sleep(Duration::from_secs_f64(pedaco.len() as f64 / teto as f64)).await;
+        }
         if desde_o_sync >= queue::SINCRONIZA_BYTES {
             let _ = arquivo.sync_data();
             desde_o_sync = 0;
@@ -2860,7 +2996,7 @@ pub fn baixar_uma_vez(url: &str, alvo: &Path, esperado_bytes: u64) -> Result<u64
     };
     runtime
         .block_on(transferir(
-            &http, url, alvo, &esperado, false, &progresso, &cancelar, &|_| {},
+            &http, url, alvo, &esperado, false, &progresso, &cancelar, &AtomicU64::new(0), &|_| {},
         ))
         .map_err(|parada| match parada {
             Parada::Cancelada => "cancelada".to_string(),
@@ -3870,9 +4006,14 @@ mod tests {
         assert_eq!(lido.rd_token, "TOKEN123");
 
         // Um arquivo estragado à mão cai nos padrões, não derruba nada.
-        std::fs::write(dir.join("baixar.txt"), "isto nao tem igual\nsimultaneos=0\n").unwrap();
+        std::fs::write(dir.join("baixar.txt"), "isto nao tem igual\nbaixando_juntos=0\n").unwrap();
         let lido = Prefs::ler(&dir);
-        assert_eq!(lido.simultaneos, 1, "zero literal congelaria a fila");
+        assert_eq!(lido.simultaneos, queue::PADRAO_SIMULTANEOS, "zero literal congelaria a fila");
+        // O 1 que a versão antiga gravava sozinha não é escolha; o 1 da tela é.
+        for (texto, vale) in [("simultaneos=1", queue::PADRAO_SIMULTANEOS), ("simultaneos=2", 2), ("baixando_juntos=1", 1), ("baixando_juntos=9", queue::MAX_SIMULTANEOS)] {
+            std::fs::write(dir.join("baixar.txt"), texto).unwrap();
+            assert_eq!(Prefs::ler(&dir).simultaneos, vale, "{texto}");
+        }
         assert_eq!(lido.rd_token,"TOKEN123","public settings corruption cannot erase protected credentials");
         assert!(!std::fs::read_to_string(dir.join("baixar.txt")).unwrap().contains("TOKEN123"));
         std::fs::write(dir.join("real-debrid.dpapi"),b"corrupt").unwrap();assert!(Prefs::ler(&dir).rd_token.is_empty());
@@ -3949,6 +4090,7 @@ mod tests {
             criada: 1,
             tentativas: 0,
             caiu: Vec::new(),
+            primeiro: false,
         };
         let pronto = escrever_marcador(&job);
         assert_eq!(pronto.estado, "jogavel");
@@ -4030,6 +4172,7 @@ mod tests {
             criada: 0,
             tentativas: 0,
             caiu: Vec::new(),
+            primeiro: false,
         };
         assert_eq!(
             job.parcial(),
@@ -4136,6 +4279,7 @@ mod tests {
             true,
             &Arc::new(AtomicU64::new(0)),
             &Arc::new(AtomicBool::new(false)),
+            &AtomicU64::new(0),
             &|_| {},
         ));
         assert!(matches!(resultado, Err(Parada::Recusada { why: Why::Pagina, .. })));
@@ -4323,6 +4467,7 @@ mod tests {
     #[test]
     fn tentar_de_novo_nao_mexe_em_quem_ja_baixa() {
         let raiz = temp("tentar-de-novo");
+        std::fs::write(raiz.join("baixar.txt"), "baixando_juntos=1\n").unwrap();
         let porta = servidor_lento(64 * 1024 * 1024);
         let servico = Service::start(raiz.clone());
         servico.send(Command::Carregar);
@@ -5126,6 +5271,7 @@ mod testes_download_e_instalacao {
             recomecar,
             &Arc::new(AtomicU64::new(0)),
             &Arc::new(AtomicBool::new(false)),
+            &AtomicU64::new(0),
             &|b| soube.lock().unwrap().push(b),
         ));
         (r, soube.into_inner().unwrap())
@@ -5292,6 +5438,16 @@ mod testes_download_e_instalacao {
         let _ = std::fs::remove_dir_all(&raiz);
     }
 
+    #[test]
+    fn a_pasta_com_o_nome_antigo_vira_matrix() {
+        assert_eq!(com_nome_novo(r"C:\VitrineGames").as_deref(), Some(r"C:\MatrixGames"));
+        assert_eq!(com_nome_novo(r"d:\vitrine\").as_deref(), Some(r"d:\Matrix"));
+        // As que a pessoa escolheu, e as já trocadas.
+        for fica in [r"D:\Jogos\Vitrine", r"D:\Vitrine\Jogos", r"C:\MatrixGames", r"\\nas\Vitrine", ""] {
+            assert_eq!(com_nome_novo(fica), None, "{fica}");
+        }
+    }
+
     /// O jogo instalado na pasta de antes da troca continua na biblioteca, e o repack de lá
     /// que espera instalar ainda é achado na abertura.
     #[test]
@@ -5345,6 +5501,142 @@ mod testes_download_e_instalacao {
         assert_ne!(mundo.fila.get(primeira).unwrap().state, State::Fila);
         assert_eq!(mundo.fila.get(sem_conta).unwrap().degrau_atual(), Some(Degrau::Entregar));
         let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Vários baixam ao mesmo tempo, e a escolha vale na hora: mais vagas puxam a fila, menos
+    /// vagas não param quem já começou.
+    #[test]
+    fn varios_jogos_baixam_ao_mesmo_tempo() {
+        let raiz = temp("juntos");
+        let (mut mundo, _caixa) = mundo_de_teste(&raiz);
+        let jogos = mundo.pasta_destino();
+        for n in 0..6 {
+            mundo.fila.enfileirar(&format!("Jogo {n}"), &format!("http://127.0.0.1:1/{n}.zip"), &jogos, false, 0);
+        }
+        let (eu, _fins) = tokio::sync::mpsc::unbounded_channel();
+        let shared = um_shared();
+        let andando = |m: &Mundo| m.fila.jobs().iter().filter(|j| j.state == State::Transferindo).count();
+        um_runtime().block_on(async {
+            agendar(&mut mundo, &shared, &eu).await;
+            assert_eq!(andando(&mundo), queue::PADRAO_SIMULTANEOS);
+            for (pedido, fica) in [(5, 5), (1, 5), (99, 5)] {
+                tratar(&mut mundo, &shared, &eu, Command::Juntos(pedido)).await;
+                agendar(&mut mundo, &shared, &eu).await;
+                assert_eq!(andando(&mundo), fica, "pedido {pedido}");
+                assert_eq!(Prefs::ler(&raiz).simultaneos, pedido.min(queue::MAX_SIMULTANEOS), "gravado");
+            }
+        });
+        assert_eq!(shared.snapshot.lock().unwrap().juntos, queue::MAX_SIMULTANEOS);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// O Y numa linha: ela passa na frente mesmo com as vagas ocupadas, quem cedeu volta
+    /// sozinho, só um vai na frente, e a escolha sobrevive a fechar o programa.
+    #[test]
+    fn o_primeiro_toma_a_vaga_e_quem_cedeu_volta() {
+        let raiz = temp("primeiro");
+        std::fs::write(raiz.join("baixar.txt"), "baixando_juntos=2\n").unwrap();
+        let (mut mundo, _caixa) = mundo_de_teste(&raiz);
+        let jogos = mundo.pasta_destino();
+        let ids: Vec<u64> = (0..4).map(|n| mundo.fila.enfileirar(&format!("Jogo {n}"), &format!("http://127.0.0.1:1/{n}.zip"), &jogos, false, n)).collect();
+        let (eu, _fins) = tokio::sync::mpsc::unbounded_channel();
+        let shared = um_shared();
+        let andando = |m: &Mundo| -> Vec<usize> { (0..4).filter(|&n| m.fila.get(ids[n]).unwrap().state == State::Transferindo).collect() };
+        let gravado = |n: usize| std::fs::read_to_string(raiz.join("baixando").join(format!("{:016x}.tarefa", ids[n]))).is_ok_and(|t| queue::parse(&t).unwrap().primeiro);
+        um_runtime().block_on(async {
+            agendar(&mut mundo, &shared, &eu).await;
+            assert_eq!(andando(&mundo), [0, 1]);
+
+            tratar(&mut mundo, &shared, &eu, Command::Priorizar(ids[3])).await;
+            agendar(&mut mundo, &shared, &eu).await;
+            assert_eq!(andando(&mundo), [0, 3], "o último a começar cede");
+            assert_eq!(mundo.fila.get(ids[1]).unwrap().state, State::Fila, "e espera, sem ficar pausado");
+            assert!(mundo.cancelar[&ids[1]].load(Ordering::Acquire));
+            assert!(gravado(3));
+            let linha = |m: &Mundo, n: usize| montar_linhas(m).into_iter().find(|l| l.id == ids[n]).unwrap();
+            assert!(linha(&mundo, 3).primeiro == Some(true) && linha(&mundo, 3).caminho.starts_with("Prioridade"));
+            assert_eq!(montar_linhas(&mundo)[0].id, ids[3], "e aparece no alto");
+
+            // Outro na frente: um de cada vez. O pausado volta a baixar.
+            mundo.fila.set_state(ids[2], State::Pausada);
+            tratar(&mut mundo, &shared, &eu, Command::Priorizar(ids[2])).await;
+            agendar(&mut mundo, &shared, &eu).await;
+            assert_eq!(mundo.fila.get(ids[2]).unwrap().state, State::Transferindo);
+            assert!(gravado(2) && !gravado(3));
+
+            // De novo no mesmo: todos iguais, e ninguém para por isso.
+            let antes = andando(&mundo);
+            tratar(&mut mundo, &shared, &eu, Command::Priorizar(ids[2])).await;
+            agendar(&mut mundo, &shared, &eu).await;
+            assert_eq!(andando(&mundo), antes);
+            assert!(!gravado(2) && linha(&mundo, 2).primeiro == Some(false));
+        });
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Na internet de verdade: `VITRINE_DOIS=<magnet que vai na frente>|<o outro>`. Mostra a
+    /// velocidade de cada um antes e depois do Y.
+    #[test]
+    #[ignore = "usa a internet"]
+    fn o_primeiro_na_internet_de_verdade() {
+        let dois = std::env::var("VITRINE_DOIS").unwrap();
+        let raiz = temp("dois-torrents");
+        let servico = Service::start(raiz.clone());
+        servico.send(Command::Carregar);
+        servico.send(Command::Olhando(true));
+        for (n, uri) in dois.split('|').enumerate() {
+            servico.send(Command::Enfileirar { titulo: format!("Jogo {n}"), uri: uri.into() });
+        }
+        let (mut visto, mut ultimo, comeco, mut pediu) = (0, Snapshot::default(), std::time::Instant::now(), false);
+        for segundo in 1..=130u64 {
+            while comeco.elapsed().as_secs() < segundo {
+                if let Some(r) = servico.poll(&mut visto) { ultimo = r; }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if segundo >= 25 && !pediu {
+                servico.send(Command::Priorizar(ultimo.linhas.iter().find(|l| l.titulo == "Jogo 0").unwrap().id));
+                pediu = true;
+            }
+            if segundo % 5 == 0 {
+                let mut linhas: Vec<_> = ultimo.linhas.iter().map(|l| format!("{} {} {} [{}]", l.titulo, l.rotulo, l.velocidade, l.caminho)).collect();
+                linhas.sort();
+                println!("{segundo:>3} s  {}", linhas.join("  |  "));
+            }
+        }
+        for l in &ultimo.linhas { servico.send(Command::Cancelar(l.id)); }
+        std::thread::sleep(Duration::from_secs(20));
+        drop(servico);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// O HTTP também cede: com limite, o servidor é segurado.
+    #[test]
+    fn o_http_respeita_o_limite() {
+        let raiz = temp("limite-http");
+        let porta = servidor_de_arquivo(3 * 1024 * 1024);
+        let baixar = |limite: u64| {
+            let http = reqwest::Client::builder().no_gzip().build().unwrap();
+            let comeco = std::time::Instant::now();
+            um_runtime().block_on(transferir(&http, &format!("http://127.0.0.1:{porta}/a"), &raiz.join(format!("{limite}.bin")), &Esperado::default(), false,
+                &Arc::new(AtomicU64::new(0)), &Arc::new(AtomicBool::new(false)), &AtomicU64::new(limite), &|_| {})).unwrap_or_else(|_| panic!("a cópia parou"));
+            comeco.elapsed().as_secs_f64()
+        };
+        let (solto, preso) = (baixar(0), baixar(2 * 1024 * 1024));
+        assert!(preso >= 1.4 && solto < preso, "3 MB a 2 MB/s: {preso:.2} s; solto: {solto:.2} s");
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    fn servidor_de_arquivo(tamanho: usize) -> u16 {
+        let ouvinte = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let porta = ouvinte.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut fluxo in ouvinte.incoming().flatten() {
+                let _ = std::io::Read::read(&mut fluxo, &mut [0u8; 4096]);
+                let _ = write!(fluxo, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{tamanho}\r\nContent-Length: {tamanho}\r\nConnection: close\r\n\r\n", tamanho - 1);
+                let _ = fluxo.write_all(&vec![7u8; tamanho]);
+            }
+        });
+        porta
     }
 
     /// Sem internet na abertura, a conta continua ligada e é conferida depois.

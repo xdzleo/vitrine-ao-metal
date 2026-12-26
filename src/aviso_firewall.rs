@@ -1,5 +1,9 @@
 //! O AVISO DO FIREWALL RESPONDIDO PELO CONTROLE: A permite, B recusa.
 //!
+//! DESLIGADO DE FÁBRICA: nada aparece, nem o aviso do Windows nem o cartão, e o programa novo
+//! fica bloqueado para conexões que vêm de fora. "avisos_firewall=1" em `preferencias.txt`
+//! religa a pergunta. Só `assumir_avisos` roda sempre. O resto vale com ela ligada.
+//!
 //! Na primeira vez que um programa abre uma porta (um jogo com multijogador, um servidor
 //! de mídia), o Windows pergunta "Permitir que redes públicas e privadas acessem este
 //! app?". Num console ninguém tem mouse para clicar, e o aviso ficava na tela, escurecendo

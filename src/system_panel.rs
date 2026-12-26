@@ -550,7 +550,7 @@ pub fn read(page: Page) -> Snapshot {
                         crate::queue::tamanho(free),
                         crate::queue::tamanho(total)
                     ),
-                    action: Action::Folder(format!("{path}VitrineGames")),
+                    action: Action::Folder(format!("{path}MatrixGames")),
                     enabled: free > 0,
                 });
             }

@@ -243,7 +243,7 @@ pub fn desenha(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib
             list.text_centered_y(tiny_b, *cx + s(13.), y, ficha_h, texto, cor);
             *cx += fw + s(8.);
         };
-        ficha(list, &mut cx, if running { "Aberto agora" } else if no_catalogo { "No Catálogo" } else { "Instalado" }, if running { glass::BRASA } else { glass::TEXT });
+        ficha(list, &mut cx, if running { "Aberto agora" } else if crate::retomar::guardado(lib.target(i)) { "Guardado no SSD" } else if no_catalogo { "No Catálogo" } else { "Instalado" }, if running { glass::BRASA } else { glass::TEXT });
         if !no_catalogo { ficha(list, &mut cx, lib.source[i].label(), glass::TEXT); }
         let nota = ui.listas.notas.get(&lib.appid[i]).copied().unwrap_or_default();
         let critica = info.map_or(0, |i| i.metacritic as u32).max(nota.meta as u32);

@@ -467,7 +467,7 @@ fn separar_programas(nomes: &[String]) -> [Vec<usize>; 3] {
 /// O que o guia tem.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Item {
-    Retomar, Conquistas, Dlss5, Overlay, Capturar, Gravar, Fechar,
+    Retomar, Conquistas, Dlss5, Guardados, Overlay, Capturar, Gravar, Fechar,
     Inicio, Biblioteca, Catalogo, Downloads, Amigos, Perfil, Conta, Volume, Mudo, EasyFps, Ventoinhas, Ajustes, Temas, Energia, Apps, Tarefas, Area,
     /* só no guia do Metro */
     Pontos, Atividade, Grupo, Mensagens, Conversas, Ultimo, Recentes, Video, Musica,
@@ -1485,6 +1485,7 @@ fn itens(ui: &UiState, aba: usize) -> Vec<Item> {
             let mut v = vec![Pontos, Recentes, Biblioteca, Downloads, Catalogo, Apps, Tarefas];
             if jogo && ui.overlay_jogo { v.insert(1, Overlay); }
             if jogo && ui.dlss5.is_some() { v.insert(1, Dlss5); }
+            if ui.tem_quick_resume { v.insert(1, Guardados); }
             v
         }
         G_CASA => {
@@ -1546,6 +1547,7 @@ pub(crate) fn pode(ui: &UiState, item: Item) -> bool {
         Item::Volume | Item::Mudo => ui.audio.available,
         Item::Overlay => jogando(ui) && ui.overlay_jogo,
         Item::Dlss5 => jogando(ui) && ui.dlss5.is_some(),
+        Item::Guardados => ui.tem_quick_resume,
         Item::Conquistas => jogando(ui) && matches!(ui.conquistas_estado, Some(Ok(()))),
         _ => true,
     }
@@ -1559,6 +1561,7 @@ pub(crate) fn rotulo(ui: &UiState, item: Item) -> (char, String, String) {
         Item::Conquistas => s(icon::STAR, "Conquistas"),
         Item::Overlay => s(icon::MONITOR, "Overlay do jogo"),
         Item::Dlss5 => (icon::MONITOR, "DLSS 5".into(), ui.dlss5.as_ref().map(|d| d.resumo().to_lowercase()).unwrap_or_default()),
+        Item::Guardados => (icon::REFRESH, "Quick resume".into(), crate::retomar::resumo()),
         Item::Capturar => s(icon::CAMERA, "Capturar imagem"),
         Item::Gravar => if ui.capture.recording { s(icon::STOP, "Parar a gravação") } else { s(icon::VIDEO, "Gravar vídeo") },
         Item::Fechar => s(icon::CLOSE, "Fechar o jogo"),
@@ -1674,6 +1677,7 @@ pub(crate) fn fazer(ui: &mut UiState, item: Item) -> Action {
         Item::Conquistas => { c.open(Page::Achievements); return Action::Achievements; }
         Item::Overlay => return Action::Overlay,
         Item::Dlss5 => c.open(Page::Dlss5),
+        Item::Guardados => c.open(Page::Guardados),
         Item::Capturar => return Action::Screenshot,
         Item::Gravar => return Action::Record,
         Item::Fechar => c.open(Page::Confirm(PowerAction::CloseGame)),
@@ -2596,6 +2600,7 @@ mod tests {
         u.running_name = "Jogo".into();
         u.overlay_jogo = true;
         u.dlss5 = Some(crate::dlss5::Vista::exemplo());
+        u.tem_quick_resume = true;
         u.conquistas_estado = Some(Ok(()));
         let (mut acoes, mut paginas) = (Vec::new(), Vec::new());
         for aba in 0..=G_AJUSTES {
@@ -2610,7 +2615,7 @@ mod tests {
             Action::Profile, Action::Downloads, Action::Catalogue, Action::Desktop, Action::ListaDeApps, Action::Tarefas] {
             assert!(acoes.contains(&a), "{a:?} sumiu do guia");
         }
-        for p in [Page::Home, Page::Performance, Page::Fans, Page::Power, Page::Achievements, Page::Confirm(PowerAction::CloseGame), Page::Apps, Page::Tarefas, Page::Dlss5] {
+        for p in [Page::Home, Page::Performance, Page::Fans, Page::Power, Page::Achievements, Page::Confirm(PowerAction::CloseGame), Page::Apps, Page::Tarefas, Page::Dlss5, Page::Guardados] {
             assert!(paginas.contains(&p), "{p:?} sumiu do guia");
         }
         u.console.open(Page::Quick);

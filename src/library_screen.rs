@@ -1202,12 +1202,17 @@ pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: 
     let p = enter(2);
     list.shift_fade(at, 0.0, (1.0 - p) * 28.0 * s, p);
 
+    let com_y;
     let hints = if ui.downloads.get(ui.download_sel).is_some_and(|l| l.na_steam()) {
         "[A] Abrir na Steam   [LB] [RB] Pasta   [B] Voltar"
     } else if ui.download_confirm != 0 {
         "[X] De novo para cancelar   [A] Manter"
     } else {
-        "[A] Pausar / retomar   [X] Cancelar   [LB] [RB] Pasta   [B] Voltar"
+        com_y = match ui.downloads.get(ui.download_sel).and_then(|l| l.do_y()) {
+            Some(y) => format!("[A] Pausar / retomar   [X] Cancelar   [Y] {y}   [LB] [RB] Pasta   [B] Voltar"),
+            None => "[A] Pausar / retomar   [X] Cancelar   [LB] [RB] Pasta   [B] Voltar".into(),
+        };
+        &com_y
     };
     footer(list, atlas, fonts, ui, f, height, if ui.download_confirm != 0 { theme.yellow } else { accent }, hints);
 }

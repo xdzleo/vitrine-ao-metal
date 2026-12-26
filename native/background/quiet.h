@@ -57,8 +57,21 @@ struct Rest {
     void see(double v) { if (v > .42 && v < .58) ++middle; else if (v < .02) ++end; }
     double value() const { return end.load() > middle.load() ? 0. : .5; }
 };
+// ONE MATRIX COMPONENT AT A TIME. MinHook suspends every other thread while it writes; the quick
+// resume component (native/retomar) hooks the same process, and two of them at once would suspend
+// each other forever.
+struct HooksTurn {
+    HANDLE mutex{};
+    HooksTurn() {
+        wchar_t name[64]{}; swprintf_s(name, L"Local\\Matrix.Ganchos.%lu", GetCurrentProcessId());
+        mutex = CreateMutexW(nullptr, FALSE, name);
+        if (mutex) WaitForSingleObject(mutex, 5000);
+    }
+    ~HooksTurn() { if (mutex) { ReleaseMutex(mutex); CloseHandle(mutex); } }
+};
 template<typename T> static bool quiet_hook(void* target, T replacement, T* original) {
     if (*original) return true;
+    HooksTurn turn;
     if (MH_CreateHook(target, reinterpret_cast<void*>(replacement), reinterpret_cast<void**>(original)) != MH_OK) { *original = nullptr; return false; }
     if (MH_EnableHook(target) == MH_OK) return true;
     MH_RemoveHook(target); *original = nullptr; return false;

@@ -257,10 +257,17 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
             icon::KEY,
             End::Arrow,
         ),
-        (Section::Downloads, _) => (
+        (Section::Downloads, 0) => (
             "Pasta de downloads",
             "Escolha onde salvar os arquivos dos jogos.",
             icon::FOLDER,
+            End::Arrow,
+        ),
+        // O texto de verdade, com o número, vem de `textos_da_linha`.
+        (Section::Downloads, _) => (
+            "Jogos baixando ao mesmo tempo",
+            "Aperte para mudar.",
+            icon::DOWNLOAD,
             End::Arrow,
         ),
         (Section::Som, 0) => (
@@ -360,6 +367,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
             icon::PLAY,
             End::Toggle(ui.pular_launcher),
         ),
+        (Section::Aplicativos, 5) => (
+            "Quick resume (experimental)",
+            "Ao abrir outro jogo, o anterior vai para o SSD e depois volta de onde parou. Desligar o PC fecha os guardados.",
+            icon::REFRESH,
+            End::Toggle(ui.quick_resume),
+        ),
         (Section::Aplicativos, _) => (
             "Assistente automático",
             "Ativar a navegação por controle ao abrir um launcher.",
@@ -449,7 +462,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         ),
         (Section::Celular, _) => (
             "Acessar pelo celular",
-            "No mesmo Wi-Fi, abra o endereço no navegador do celular e digite o código.",
+            "No mesmo Wi-Fi. Funciona com o Matrix fechado: liga ele, troca de tela e mexe no som.",
             icon::PHONE,
             End::Toggle(ui.celular_ligado),
         ),
@@ -674,6 +687,8 @@ pub const FONTES_ACTIONS: usize = 3;
 pub const CONTROLE_ZONA: usize = 4;
 /// A linha da opacidade do teclado da área de trabalho.
 pub const CONTROLE_TECLADO: usize = 5;
+/// A linha de quantos jogos baixam ao mesmo tempo, em Downloads.
+pub const DOWNLOADS_JUNTOS: usize = 1;
 /// As linhas fixas de Controle e aparelhos; depois delas, uma por aparelho.
 pub const CONTROLE_FIXAS: usize = 6;
 
@@ -1004,11 +1019,11 @@ fn estado_da_secao<'a>(section: Section, ui: &'a UiState, in_actions: bool, valu
                 (true, false) => ui.celular_endereco.as_str(),
             },
             if !ui.celular_ligado {
-                "Ligue para abrir a biblioteca e os downloads no celular."
+                "Ligue para comandar o PC pelo celular, até com o Matrix fechado."
             } else if ui.celular_endereco.is_empty() {
-                "A porta 8370 está ocupada por outro programa. Desligue e ligue para tentar de novo."
+                "Não abriu uma porta neste PC. Desligue e ligue para tentar de novo."
             } else {
-                let _ = write!(meta, "Código {} · o celular precisa estar no mesmo Wi-Fi do PC", ui.celular_codigo);
+                let _ = write!(meta, "Abra no navegador do celular, no mesmo Wi-Fi do PC, e digite o código {}", ui.celular_codigo);
                 meta.text()
             },
         ),
@@ -1077,6 +1092,11 @@ fn textos_da_linha<'a>(section: Section, i: usize, ui: &'a UiState, row: &Action
             (Section::Controle, _) if i == CONTROLE_ZONA => {
                 let _ = write!(aparelho_titulo, "Zona morta do mouse do controle: {}%", ui.zona_morta);
                 let _ = write!(screen_detail, "{} · aperte para mudar", if ui.zona_morta == 0 { "O ponteiro responde ao menor toque" } else { "Aumente se o ponteiro andar sozinho" });
+                (aparelho_titulo.text(), screen_detail.text())
+            }
+            (Section::Downloads, _) if i == DOWNLOADS_JUNTOS => {
+                let _ = write!(aparelho_titulo, "Jogos baixando ao mesmo tempo: {}", ui.download_juntos);
+                let _ = write!(screen_detail, "{} · aperte para mudar", if ui.download_juntos == 1 { "Um por vez, na ordem da fila" } else { "Eles dividem a velocidade da internet" });
                 (aparelho_titulo.text(), screen_detail.text())
             }
             (Section::Controle, _) if i == CONTROLE_TECLADO => {

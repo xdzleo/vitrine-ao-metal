@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#030605">
+<title>Entrar no Matrix</title>
+<link rel="icon" href="/icone.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icone-180.png">
+<style>
+@font-face{font-family:Titulo;src:url(/letra/titulo.ttf);font-weight:700;font-display:swap}
+@font-face{font-family:Corpo;src:url(/letra/media.ttf);font-weight:500;font-display:swap}
+*{box-sizing:border-box}
+body{margin:0;min-height:100dvh;display:flex;flex-direction:column;justify-content:center;background:#030605;color:#ecf8f1;font:500 17px/1.45 Corpo,system-ui,sans-serif;padding:32px 24px}
+form{width:100%;max-width:360px;margin:0 auto}
+img{width:84px;height:84px;margin:0 0 26px;display:block}
+h1{font:700 32px/1.1 Titulo,sans-serif;margin:0 0 10px}
+p{color:#93aa9e;margin:0 0 26px}
+input{width:100%;height:72px;border-radius:12px;border:1px solid #1d2d25;background:#121e18;color:#ecf8f1;font:700 34px Titulo,ui-monospace,monospace;letter-spacing:.28em;text-align:center;text-indent:.28em;outline:0}
+input:focus,input:focus-visible{border-color:#2cf085;outline:0}
+button{margin-top:14px;width:100%;height:54px;border:0;border-radius:12px;background:#2cf085;color:#01140a;font:700 18px Titulo,sans-serif;cursor:pointer}
+button:active{background:#b5ffd5}
+button:focus-visible{outline:2px solid #b5ffd5;outline-offset:3px}
+.erro{color:#ff7a70;margin:16px 0 0}
+</style>
+</head>
+<body>
+<form method="get" action="/">
+<img src="/icone.svg" alt="">
+<h1>Entrar no Matrix</h1>
+<p>Digite o código de 6 números que está no Matrix, em Configurações, Celular.</p>
+<input name="codigo" inputmode="numeric" pattern="[0-9 ]*" maxlength="6" autocomplete="one-time-code" aria-label="Código de 6 números" autofocus required>
+<button>Entrar</button>
+<!--aviso-->
+</form>
+<script>
+// O sexto número já entra.
+document.querySelector("input").addEventListener("input", (e) => { if (/^\d{6}$/.test(e.target.value)) e.target.form.submit(); });
+</script>
+</body>
+</html>

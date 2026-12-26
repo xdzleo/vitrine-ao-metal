@@ -21,10 +21,15 @@
 // posição a guarda confere se esse processo ainda existe; se fechou ou caiu, ela se solta
 // sozinha e devolve a barra. Nada é gravado: reiniciar o Explorer também desfaz tudo.
 //
-// O módulo fica preso na memória do Explorer (GET_MODULE_HANDLE_EX_FLAG_PIN): o tratador
-// pode ser chamado depois de o gancho sair, e descarregar o código dele derrubaria o
-// Explorer. Por isso o Tungsten carrega uma cópia com o nome do conteúdo, e uma versão
-// nova nunca precisa substituir o arquivo em uso.
+// SOLTA, A DLL SAI DA MEMÓRIA. O tratador pode ser chamado depois de o gancho sair, então cada
+// guarda segura o módulo (`segurar_modulo`). Antes ele ficava preso até o Explorer reiniciar, e
+// cada compilação somava uma cópia: um Explorer de quatro dias foi achado com 108. Agora a guarda
+// solta larga o módulo, mas só depois que a thread da barra saiu do código daqui (`sair`):
+// descarregar antes derrubaria o Explorer.
+//
+// UMA GUARDA SÓ. Quem prende manda soltar, antes, a de qualquer outra cópia (cada uma tem o seu
+// tratador e não enxerga o das outras). Duas empilhadas deixavam a barra escondida depois de a
+// nova soltar, enquanto o dono da antiga vivesse.
 #include <windows.h>
 #include <commctrl.h>
 
@@ -48,10 +53,52 @@ static bool eh_barra(HWND hwnd) {
     return lstrcmpW(classe, L"Shell_TrayWnd") == 0 || lstrcmpW(classe, L"Shell_SecondaryTrayWnd") == 0;
 }
 
-static void prender_modulo() {
+// Uma referência a mais a este módulo, de quem chama.
+static HMODULE segurar_modulo() {
     HMODULE m = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                       reinterpret_cast<LPCWSTR>(&prender_modulo), &m);
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&segurar_modulo), &m);
+    return m;
+}
+
+// Quantas chamadas daqui estão em andamento (uma pode atender outra no meio).
+static volatile LONG chamadas = 0;
+struct Chamada {
+    Chamada() { InterlockedIncrement(&chamadas); }
+    ~Chamada() { InterlockedDecrement(&chamadas); }
+};
+
+struct Saida {
+    HWND hwnd;
+    HMODULE modulo;
+};
+
+// Numa thread à parte: espera a thread da barra sair deste código, e larga o módulo. A primeira
+// resposta diz que ela voltou a atender mensagens; sem chamada em andamento, a segunda diz que até
+// o fim da última função já passou. Na dúvida (a barra sumiu ou não responde), a DLL fica.
+static DWORD WINAPI sair(LPVOID dado) {
+    const Saida s = *static_cast<Saida*>(dado);
+    HeapFree(GetProcessHeap(), 0, dado);
+    auto respondeu = [&] {
+        DWORD_PTR r = 0;
+        return SendMessageTimeoutW(s.hwnd, WM_NULL, 0, 0, SMTO_NORMAL, 1000, &r) != 0;
+    };
+    for (int i = 0; i < 600; i++) {
+        if (!IsWindow(s.hwnd)) return 0;
+        if (respondeu() && InterlockedCompareExchange(&chamadas, 0, 0) == 0 && respondeu()) {
+            FreeLibraryAndExitThread(s.modulo, 0);
+        }
+        Sleep(100);
+    }
+    return 0;
+}
+
+static void largar_modulo(HWND hwnd, HMODULE modulo) {
+    auto* s = static_cast<Saida*>(HeapAlloc(GetProcessHeap(), 0, sizeof(Saida)));
+    if (!s) return;
+    *s = {hwnd, modulo};
+    HANDLE t = CreateThread(nullptr, 0, sair, s, 0, nullptr);
+    if (t) CloseHandle(t);
+    else HeapFree(GetProcessHeap(), 0, s);
 }
 
 // Cada barra presa: quem a prendeu, e como ela deve ficar quando for solta.
@@ -60,6 +107,7 @@ struct Guarda {
     // O último pedido de alguém (o Explorer, quase sempre) enquanto a guarda segurava:
     // à vista ou escondida. Começa como a barra estava ao ser presa.
     bool a_vista;
+    HMODULE modulo;
 };
 
 // A guarda está mexendo na barra ela mesma (escondendo ao prender): isso não é pedido de
@@ -91,6 +139,7 @@ static bool numa_tela(HWND hwnd) {
 static void soltar(HWND hwnd, Guarda* g);
 
 static LRESULT CALLBACK tratador(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR dado) {
+    Chamada chamada;
     auto* g = reinterpret_cast<Guarda*>(dado);
     if (msg == WM_WINDOWPOSCHANGING && l) {
         auto* pos = reinterpret_cast<WINDOWPOS*>(l);
@@ -101,6 +150,10 @@ static LRESULT CALLBACK tratador(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_P
         // O Explorer responde primeiro e a guarda por último: ele também mexe nestes campos,
         // e desfaria o que fosse decidido antes dele.
         LRESULT r = DefSubclassProc(hwnd, msg, w, l);
+        // Ele pode atender outras mensagens no meio, e uma delas soltar a barra: a guarda já não
+        // existe, e a mudança passa como foi pedida.
+        DWORD_PTR ainda = 0;
+        if (!GetWindowSubclass(hwnd, tratador, ID, &ainda) || ainda != dado) return r;
         if (!dono_vivo(g->dono)) {
             // O Tungsten fechou ou caiu: esta mudança passa como foi pedida, e a guarda sai
             // logo depois dela, nunca no meio. w = 1: só se o dono ainda estiver morto quando
@@ -121,6 +174,7 @@ static LRESULT CALLBACK tratador(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_P
         if (!dono_vivo(g->dono)) soltar(hwnd, g);
         return 0;
     } else if (msg == WM_NCDESTROY) {
+        // Sem janela não há como saber quando a thread saiu daqui: o módulo fica.
         KillTimer(hwnd, ID);
         RemoveWindowSubclass(hwnd, tratador, ID);
         if (g->dono) CloseHandle(g->dono);
@@ -137,9 +191,11 @@ static void soltar(HWND hwnd, Guarda* g) {
     KillTimer(hwnd, ID);
     RemoveWindowSubclass(hwnd, tratador, ID);
     const bool mostrar = g->a_vista && !IsWindowVisible(hwnd) && numa_tela(hwnd);
+    const HMODULE modulo = g->modulo;
     if (g->dono) CloseHandle(g->dono);
     HeapFree(GetProcessHeap(), 0, g);
     if (mostrar) ShowWindow(hwnd, SW_SHOWNA);
+    largar_modulo(hwnd, modulo);
 }
 
 static void esconder(HWND hwnd) {
@@ -166,6 +222,9 @@ static void prender(HWND hwnd, DWORD pid) {
         }
         return;
     }
+    // A guarda de outra cópia sai, e devolve a barra como o Explorer a queria. Só um tratador
+    // nosso responde 1; o limite é para nunca prender o Explorer aqui.
+    for (int i = 0; i < 256 && SendMessageW(hwnd, msg_soltar(), 0, 0) == 1; i++) {}
     // A barra de um monitor que saiu é do Explorer, e fica como ele deixou.
     if (!numa_tela(hwnd)) return;
     HANDLE dono = OpenProcess(SYNCHRONIZE, FALSE, pid);
@@ -177,8 +236,10 @@ static void prender(HWND hwnd, DWORD pid) {
     }
     g->dono = dono;
     g->a_vista = IsWindowVisible(hwnd) != FALSE;
-    prender_modulo();
-    if (!SetWindowSubclass(hwnd, tratador, ID, reinterpret_cast<DWORD_PTR>(g))) {
+    g->modulo = segurar_modulo();
+    if (!g->modulo || !SetWindowSubclass(hwnd, tratador, ID, reinterpret_cast<DWORD_PTR>(g))) {
+        // O gancho em andamento segura o módulo: largar aqui não descarrega.
+        if (g->modulo) FreeLibrary(g->modulo);
         CloseHandle(dono);
         HeapFree(GetProcessHeap(), 0, g);
         return;
@@ -189,6 +250,7 @@ static void prender(HWND hwnd, DWORD pid) {
 
 // O gancho: só olha as duas mensagens do Tungsten, enviadas à janela da barra.
 extern "C" __declspec(dllexport) LRESULT CALLBACK TungstenBarraGancho(int codigo, WPARAM w, LPARAM l) {
+    Chamada chamada;
     if (codigo == HC_ACTION && l) {
         auto* m = reinterpret_cast<CWPSTRUCT*>(l);
         if (m->message == msg_prender() && eh_barra(m->hwnd)) {

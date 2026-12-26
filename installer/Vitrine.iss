@@ -59,7 +59,7 @@ DisableWelcomePage=no
 Compression=lzma2/ultra64
 SolidCompression=yes
 CloseApplications=yes
-CloseApplicationsFilter=vitrine_shell.exe,vitrine.exe,steam_achievements.exe,ui_bridge.exe,vitrine_sensor.exe,vitrine_toast.exe,trophynx_host.exe
+CloseApplicationsFilter=vitrine_shell.exe,vitrine.exe,steam_achievements.exe,ui_bridge.exe,vitrine_sensor.exe,vitrine_toast.exe,trophynx_host.exe,matrix_celular.exe,matrix_retomar_host.exe
 RestartApplications=no
 ChangesAssociations=yes
 

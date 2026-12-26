@@ -1,11 +1,9 @@
 //! Lazy, isolated BitTorrent transport. An engine runs only while a job transfers;
 //! verified pieces survive pause and power loss. No browser/UI.
 //!
-//! DOIS MOTORES. Magnet vai pela libtorrent, a mesma ponte do Hydra, em
-//! `torrent_host.exe`. O aria2 não servia para isso: medido no mesmo magnet real e
-//! ao mesmo tempo, com os mesmos 94 trackers, a libtorrent trouxe os metadados em
-//! 1,5 s e o aria2 não trouxe em 150 s. Link `.torrent` por HTTP continua no aria2,
-//! porque a ponte só recebe magnet.
+//! QUEM BAIXA É O `torrent_host.exe`: o rqbit, com a libtorrent de reserva, para magnet e
+//! para link `.torrent`. O link ia para o aria2; hoje o arquivo é baixado aqui e entregue ao
+//! mesmo motor do magnet. As medidas estão em `docs/DOWNLOADS-CLASSICOS.md`.
 use serde_json::{json, Value};
 use std::os::windows::{io::AsRawHandle, process::CommandExt};
 use std::{
@@ -13,12 +11,12 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
 };
-use windows::Win32::{Foundation::*, Security::Cryptography::*, System::JobObjects::*};
+use windows::Win32::{Foundation::*, System::JobObjects::*};
 
 /// Tempo sem receber um byte até a tentativa ser dada por perdida. Longo de
 /// propósito: um torrent frio demora a achar alguém, e recomeçar a busca atrapalha.
@@ -45,6 +43,8 @@ pub struct Vivo {
     pub pares: AtomicU32,
     pub fontes: AtomicU32,
     pub velocidade: AtomicU64,
+    /// O máximo de bytes por segundo; zero, sem limite. Quem escreve é a fila.
+    pub limite: AtomicU64,
 }
 pub const FASE_BUSCANDO: u8 = 0;
 pub const FASE_CONFERINDO: u8 = 1;
@@ -107,160 +107,6 @@ pub fn esperar_preso(comando: &mut std::process::Command) -> std::io::Result<std
     fim
 }
 
-pub struct Engine {
-    child: Child,
-    job: HANDLE,
-    http: reqwest::Client,
-    endpoint: String,
-    secret: String,
-}
-// HANDLE operations are thread-safe; Child mutation requires &mut self, and
-// Drop cannot race a borrowed RPC future.
-unsafe impl Send for Engine {}
-unsafe impl Sync for Engine {}
-impl Drop for Engine {
-    fn drop(&mut self) {
-        // Kill-on-close also covers dashboard failure and an unwinding task.
-        unsafe {
-            let _ = CloseHandle(self.job);
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-fn binary() -> PathBuf {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let parent = exe.parent().unwrap_or(Path::new("."));
-    let path = parent.join("media/aria2c.exe");
-    #[cfg(test)]
-    if !path.is_file() {
-        return PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/aria2/aria2c.exe");
-    }
-    path
-}
-impl Engine {
-    pub async fn start() -> Result<Self, Error> {
-        let path = binary();
-        let expected: Value = serde_json::from_str(include_str!("../vendor/aria2/provenance.json"))
-            .map_err(|_| Error::Invalid)?;
-        use sha2::{Digest, Sha256};
-        let bytes = std::fs::read(&path).map_err(|_| Error::Missing)?;
-        if format!("{:x}", Sha256::digest(bytes))
-            != expected["files"]["aria2c.exe"]["sha256"]
-                .as_str()
-                .unwrap_or("")
-        {
-            return Err(Error::Invalid);
-        }
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|_| Error::Network)?;
-        let port = listener.local_addr().map_err(|_| Error::Network)?.port();
-        let mut random = [0u8; 32];
-        unsafe {
-            BCryptGenRandom(None, &mut random, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
-                .ok()
-                .map_err(|_| Error::Invalid)?;
-        }
-        let secret = random
-            .iter()
-            .map(|v| format!("{v:02x}"))
-            .collect::<String>();
-        drop(listener);
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(3))
-            .build()
-            .map_err(|_| Error::Network)?;
-        let mut command = std::process::Command::new(path);
-        #[cfg(test)]
-        if std::env::var_os("VITRINE_TORRENT_FIXTURE").is_some() {
-            command.args(["--enable-dht=false", "--enable-dht6=false"]);
-        }
-        let mut child = command
-            .args([
-                "--no-conf",
-                "--no-proxy=127.0.0.1,localhost",
-                "--enable-rpc=true",
-                "--rpc-listen-all=false",
-                "--rpc-allow-origin-all=false",
-                "--seed-time=0",
-                "--seed-ratio=0",
-                "--max-concurrent-downloads=1",
-                "--file-allocation=none",
-                "--auto-file-renaming=false",
-                "--allow-overwrite=false",
-                "--check-integrity=true",
-                "--bt-save-metadata=true",
-                "--bt-load-saved-metadata=true",
-                "--bt-enable-lpd=false",
-                "--console-log-level=error",
-                "--summary-interval=0",
-                "--auto-save-interval=1",
-            ])
-            .arg(format!("--rpc-listen-port={port}"))
-            .arg(format!("--rpc-secret={secret}"))
-            .arg(format!("--stop-with-process={}", std::process::id()))
-            .creation_flags(0x08000000)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| Error::Missing)?;
-        let job = prender(&mut child)?;
-        let engine = Self {
-            child,
-            job,
-            http,
-            endpoint: format!("http://127.0.0.1:{port}/jsonrpc"),
-            secret,
-        };
-        for _ in 0..100 {
-            if engine.rpc("getVersion", vec![]).await.is_ok() {
-                return Ok(engine);
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        Err(Error::Network)
-    }
-    async fn rpc(&self, method: &str, mut params: Vec<Value>) -> Result<Value, Error> {
-        params.insert(0, json!(format!("token:{}", self.secret)));
-        let body=serde_json::to_vec(&json!({"jsonrpc":"2.0","id":"vitrine","method":format!("aria2.{method}"),"params":params})).map_err(|_|Error::Invalid)?;
-        let mut response = self
-            .http
-            .post(&self.endpoint)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|_| Error::Network)?;
-        if !response.status().is_success() {
-            return Err(Error::Network);
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Network)? {
-            if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
-                return Err(Error::Invalid);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let value: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
-        if value.get("error").is_some() {
-            return Err(Error::Invalid);
-        }
-        Ok(value["result"].clone())
-    }
-    async fn stop(&mut self, gid: &str) {
-        let _ = self.rpc("forcePause", vec![json!(gid)]).await;
-        let _ = self.rpc("shutdown", vec![]).await;
-        // aria2 saves its piece bitmap during pause/shutdown. Drop remains the
-        // fallback for an unresponsive child, never the normal pause path.
-        for _ in 0..100 {
-            if self.child.try_wait().ok().flatten().is_some() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-}
 fn number(value: &Value, key: &str) -> u64 {
     value[key]
         .as_str()
@@ -276,7 +122,27 @@ fn enchimento(caminho: &str) -> bool {
 /// O que falta não cabe no volume? O que já está na pasta não conta: a retomada é dele.
 fn nao_cabe(root: &Path, total: u64) -> bool {
     let falta = total.saturating_sub(crate::download::ocupado_em(root));
-    crate::download::livre_no_volume(root).is_some_and(|livre| livre < falta.saturating_add(crate::queue::FOLGA_DISCO))
+    crate::download::livre_no_volume(root).is_some_and(|livre| !crate::reserva_disco::prometer(root, total, falta, livre))
+}
+
+/// Quantos motores estão abertos agora.
+static ABERTOS: AtomicUsize = AtomicUsize::new(0);
+struct Aberto;
+impl Aberto {
+    /// Conta mais um, e diz com quantos ele divide a casa (ele incluído).
+    fn novo() -> (Self, usize) {
+        (Self, ABERTOS.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+}
+impl Drop for Aberto {
+    fn drop(&mut self) {
+        ABERTOS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+/// Quantos pares o motor pode ter. Um torrent só usa 600 (medido em `docs/DOWNLOADS-CLASSICOS.md`);
+/// com vários juntos cada novo leva menos, para a soma não afogar o roteador.
+fn pares_para(juntos: usize) -> usize {
+    (1200 / juntos.max(1)).clamp(200, 600)
 }
 fn completed_files(status: &Value, root: &Path) -> Result<Vec<crate::queue::Slot>, Error> {
     let canonical = std::fs::canonicalize(root).map_err(|_| Error::Disk)?;
@@ -313,7 +179,7 @@ fn completed_files(status: &Value, root: &Path) -> Result<Vec<crate::queue::Slot
 
 /// Componentes conferidos: o `torrent_host.exe` ao lado da Vitrine e a ponte em
 /// `media`, só se for byte a byte a publicada em `provenance.json`.
-fn motor_de_magnet() -> Result<PathBuf, Error> {
+fn motor_de_torrent() -> Result<PathBuf, Error> {
     use sha2::{Digest, Sha256};
     let exe = std::env::current_exe().map_err(|_| Error::Missing)?;
     // `cargo test` roda de `release/deps`, que tem um `torrent_host.exe` sem a
@@ -356,7 +222,7 @@ struct Hospede {
     job: HANDLE,
     entrada: Option<ChildStdin>,
 }
-// Mesma justificativa do Engine.
+// HANDLE pode ser usado de qualquer linha, e mexer no `Child` exige `&mut self`.
 unsafe impl Send for Hospede {}
 unsafe impl Sync for Hospede {}
 impl Drop for Hospede {
@@ -375,7 +241,8 @@ impl Hospede {
         if let Some(mut entrada) = self.entrada.take() {
             let _ = entrada.write_all(b"pare\n");
         }
-        for _ in 0..500 {
+        // Fechar inclui descarregar no disco o que veio, e num HD isso passa de dez segundos.
+        for _ in 0..1500 {
             if self.child.try_wait().ok().flatten().is_some() {
                 return;
             }
@@ -384,8 +251,8 @@ impl Hospede {
     }
 }
 
-async fn por_libtorrent(
-    magnet: &str,
+async fn pelo_hospedeiro(
+    origem: &std::ffi::OsStr,
     pasta: &Path,
     root: &Path,
     progress: &Arc<AtomicU64>,
@@ -393,11 +260,14 @@ async fn por_libtorrent(
     vivo: &Arc<Vivo>,
     size: &mut impl FnMut(u64),
 ) -> Result<Vec<crate::queue::Slot>, Error> {
-    let host = motor_de_magnet()?;
+    let host = motor_de_torrent()?;
     tirar_restos_do_aria2(root);
+    let (_aberto, juntos) = Aberto::novo();
     let mut child = std::process::Command::new(host)
-        .arg(magnet)
+        .env("MATRIX_TORRENT_PARES", pares_para(juntos).to_string())
+        .arg(origem)
         .arg(pasta)
+        .args(arquivo_da_dht())
         .creation_flags(0x08000000)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -416,9 +286,16 @@ async fn por_libtorrent(
             }
         }
     });
-    let (mut anterior, mut total) = (0, 0);
+    let (mut anterior, mut total, mut limite) = (0, 0, 0);
     let mut ultimo_byte = Instant::now();
     loop {
+        let pedido = vivo.limite.load(Ordering::Relaxed);
+        if pedido != limite {
+            limite = pedido;
+            if let Some(entrada) = hospede.entrada.as_mut() {
+                let _ = entrada.write_all(format!("limite {limite}\n").as_bytes());
+            }
+        }
         if cancel.load(Ordering::Acquire) {
             hospede.parar().await;
             return Err(Error::Cancelled);
@@ -437,6 +314,10 @@ async fn por_libtorrent(
         if let Some(erro) = valor.get("erro") {
             eprintln!("torrent host: {erro}");
             return Err(Error::Invalid);
+        }
+        if let Some(aviso) = valor.get("aviso") {
+            eprintln!("torrent host: {aviso}");
+            continue;
         }
         if let Some(lista) = valor["fim"].as_array() {
             let _ = hospede.child.wait();
@@ -505,124 +386,51 @@ pub async fn transfer(
         || uri.to_owned(),
         |hash| format!("magnet:?xt=urn:btih:{hash}"),
     );
-    if uri.starts_with("magnet:") {
-        let resultado = por_libtorrent(&uri, pasta, &root, progress, cancel, vivo, &mut size).await;
-        if let Err(erro) = &resultado {
-            eprintln!("torrent: magnet parou: {erro:?}");
+    let resultado = if uri.starts_with("magnet:") {
+        pelo_hospedeiro(uri.as_ref(), pasta, &root, progress, cancel, vivo, &mut size).await
+    } else {
+        // Guardado na primeira vez: depois da pausa vale o mesmo torrent, ainda que o link mude.
+        let arquivo = root.join(".vitrine-source.torrent");
+        if !arquivo.is_file() {
+            buscar_torrent(&uri, &arquivo).await?;
         }
-        return resultado;
+        // Sem o `\\?\` do Windows, que a ponte não precisa entender.
+        pelo_hospedeiro(pasta.join(".vitrine-source.torrent").as_os_str(), pasta, &root, progress, cancel, vivo, &mut size).await
+    };
+    if let Err(erro) = &resultado {
+        eprintln!("torrent: parou: {erro:?}");
     }
-    let mut engine = Engine::start().await?;
-    let mut options = json!({"dir":root.to_string_lossy(),"pause-metadata":"false"});
-    #[cfg(test)]
-    if let Ok(limit) = std::env::var("VITRINE_TORRENT_TEST_MAX_SPEED") {
-        options["max-download-limit"] = json!(limit);
+    resultado
+}
+
+/// Baixa o arquivo `.torrent` do link. Página de erro ou de aviso não é torrent: um torrent
+/// é sempre um dicionário, que começa com `d`.
+async fn buscar_torrent(uri: &str, destino: &Path) -> Result<(), Error> {
+    const MAIOR: usize = 10 * 1024 * 1024;
+    let cliente = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().map_err(|_| Error::Network)?;
+    let mut resposta = cliente.get(uri).send().await.map_err(|_| Error::Network)?;
+    if !resposta.status().is_success() {
+        return Err(if matches!(resposta.status().as_u16(), 401 | 403 | 404 | 410) { Error::Invalid } else { Error::Network });
     }
-    let metadata = root.join(".vitrine-source.torrent");
-    let http_torrent = uri.starts_with("http://") || uri.starts_with("https://");
-    // Reuse the exact metadata after pause. Re-downloading its HTTP URL would
-    // fail on the already existing .torrent or accidentally select new content.
-    let added = if http_torrent && metadata.is_file() {
-        use base64::Engine as _;
-        if std::fs::metadata(&metadata).map_err(|_| Error::Disk)?.len() > 4 * 1024 * 1024 {
+    let mut bytes = Vec::new();
+    while let Some(parte) = resposta.chunk().await.map_err(|_| Error::Network)? {
+        if bytes.len() + parte.len() > MAIOR {
             return Err(Error::Invalid);
         }
-        let data = std::fs::read(&metadata).map_err(|_| Error::Disk)?;
-        engine
-            .rpc(
-                "addTorrent",
-                vec![
-                    json!(base64::engine::general_purpose::STANDARD.encode(data)),
-                    json!([]),
-                    options,
-                ],
-            )
-            .await?
-    } else {
-        if http_torrent {
-            options["out"] = json!(".vitrine-source.torrent");
-            options["follow-torrent"] = json!("true");
-        }
-        engine.rpc("addUri", vec![json!([uri]), options]).await?
-    };
-    let mut gid = added.as_str().ok_or(Error::Invalid)?.to_owned();
-    let mut previous = 0;
-    let mut total = 0;
-    let mut last_byte = Instant::now();
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            engine.stop(&gid).await;
-            return Err(Error::Cancelled);
-        }
-        let status = engine.rpc("tellStatus", vec![json!(gid)]).await?;
-        if let Some(next) = status["followedBy"]
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-        {
-            gid = next.into();
-            continue;
-        }
-        let is_torrent = status.get("bittorrent").is_some();
-        if is_torrent {
-            let bytes = number(&status, "completedLength");
-            let length = number(&status, "totalLength");
-            if length != total {
-                total = length;
-                size(total);
-                if nao_cabe(&root, total) {
-                    engine.stop(&gid).await;
-                    return Err(Error::Disk);
-                }
-            }
-            // Conferindo o que já estava no disco, nenhum byte novo chega: não é rede parada.
-            if status.get("verifiedLength").is_some() || status.get("verifyIntegrityPending").is_some() {
-                last_byte = Instant::now();
-            }
-            if bytes != previous {
-                previous = bytes;
-                last_byte = Instant::now();
-            }
-            progress.store(bytes, Ordering::Relaxed);
-            vivo.anotar(
-                if length == 0 { FASE_BUSCANDO } else { FASE_BAIXANDO },
-                number(&status, "connections"),
-                number(&status, "numSeeders"),
-                number(&status, "downloadSpeed"),
-            );
-            if let Some(free) = crate::download::livre_no_volume(&root) {
-                if free < crate::queue::FOLGA_DISCO {
-                    engine.stop(&gid).await;
-                    return Err(Error::Disk);
-                }
-            }
-        }
-        match status["status"].as_str() {
-            Some("complete") if is_torrent => {
-                let files = completed_files(&status, &root)?;
-                engine.stop(&gid).await;
-                return Ok(files);
-            }
-            Some("error") => {
-                eprintln!(
-                    "torrent transport error code={}",
-                    number(&status, "errorCode")
-                );
-                return Err(if number(&status, "errorCode") == 9 {
-                    Error::Disk
-                } else {
-                    Error::Network
-                });
-            }
-            Some("removed") => return Err(Error::Cancelled),
-            _ => {}
-        }
-        if last_byte.elapsed() > Duration::from_secs(120) {
-            engine.stop(&gid).await;
-            return Err(Error::Network);
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        bytes.extend_from_slice(&parte);
     }
+    if bytes.first() != Some(&b'd') {
+        return Err(Error::Invalid);
+    }
+    let espera = destino.with_extension("novo");
+    std::fs::write(&espera, bytes).and_then(|_| std::fs::rename(&espera, destino)).map_err(|_| Error::Disk)
+}
+
+/// Onde ficam os contatos da rede de pares entre um download e outro.
+fn arquivo_da_dht() -> Option<PathBuf> {
+    let pasta = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Vitrine");
+    std::fs::create_dir_all(&pasta).ok()?;
+    Some(pasta.join("torrent-dht.dat"))
 }
 
 #[cfg(test)]

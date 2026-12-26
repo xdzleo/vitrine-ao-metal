@@ -25,6 +25,8 @@ pub const TAREFA_NOME: &str = "Abrir";
 /// A tarefa do "Iniciar com o Windows": dispara no login, já elevada, sem a fila
 /// do Run (que só chama os programas uns 40 s depois da área de trabalho).
 pub const TAREFA_LOGIN: &str = "Login";
+/// A tarefa do serviço do celular: no login e SEM administrador (ver `celular_servico`).
+pub const TAREFA_CELULAR: &str = "Celular";
 /// Argumento que a tarefa passa: a cópia aberta por ela não tenta de novo.
 pub const ARG_ELEVADO: &str = "--elevado";
 
@@ -208,6 +210,17 @@ pub fn xml_do_login(sid: &str, shell: &Path) -> String {
         &format!("<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger></Triggers>"))
 }
 
+/// A tarefa do serviço do celular: a mesma conta, no logon dela, com os direitos comuns, um só
+/// por vez, e de volta sozinho se cair.
+pub fn xml_do_celular(sid: &str, exe: &Path, shell: &Path) -> String {
+    let argumentos = escapar_xml(&format!("--shell \"{}\"", shell.display()));
+    xml(sid, exe, &argumentos, "Deixa a página do Matrix no celular no ar, mesmo com ele fechado (Configurações > Celular).",
+        &format!("<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger></Triggers>"))
+        .replace("<RunLevel>HighestAvailable</RunLevel>", "<RunLevel>LeastPrivilege</RunLevel>")
+        .replace("<MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>", "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n    <RestartOnFailure><Interval>PT1M</Interval><Count>10</Count></RestartOnFailure>")
+        .replace("<Priority>4</Priority>", "<Priority>6</Priority>")
+}
+
 fn xml(sid: &str, shell: &Path, argumentos: &str, descricao: &str, gatilhos: &str) -> String {
     format!(r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -266,7 +279,23 @@ pub fn tem_login() -> bool {
     schtasks(&["/Query".as_ref(), "/TN".as_ref(), nome.as_ref()]).is_ok()
 }
 
-fn criar(shell: &Path, tarefa: &str, montar: fn(&str, &Path) -> String) -> Result<(), String> {
+/// Registra (ou refaz) a tarefa do serviço do celular.
+pub fn registrar_celular(exe: &Path, shell: &Path) -> Result<(), String> {
+    criar(exe, TAREFA_CELULAR, |sid, exe| xml_do_celular(sid, exe, shell))
+}
+fn nome_do_celular() -> String { format!("{}\\{}", TAREFA_PASTA.trim_start_matches('\\'), TAREFA_CELULAR) }
+/// Abre o serviço agora, pela tarefa: nasce sem administrador, mesmo pedido daqui.
+pub fn rodar_celular() -> Result<(), String> {
+    schtasks(&["/Run".as_ref(), "/TN".as_ref(), nome_do_celular().as_ref()])
+}
+pub fn tem_celular() -> bool {
+    schtasks(&["/Query".as_ref(), "/TN".as_ref(), nome_do_celular().as_ref()]).is_ok()
+}
+pub fn remover_celular() {
+    let _ = schtasks(&["/Delete".as_ref(), "/TN".as_ref(), nome_do_celular().as_ref(), "/F".as_ref()]);
+}
+
+fn criar(shell: &Path, tarefa: &str, montar: impl Fn(&str, &Path) -> String) -> Result<(), String> {
     if !elevado() { return Err("precisa rodar como administrador".into()); }
     if !em_program_files(shell) { return Err(format!("{} não está em Program Files", shell.display())); }
     let sid = sid_atual().ok_or("sem a conta do Windows")?;
@@ -283,10 +312,23 @@ fn criar(shell: &Path, tarefa: &str, montar: fn(&str, &Path) -> String) -> Resul
 
 /// Remove a tarefa (pelo desinstalador).
 pub fn remover() {
-    for tarefa in [TAREFA_NOME, TAREFA_LOGIN] {
+    for tarefa in [TAREFA_NOME, TAREFA_LOGIN, TAREFA_CELULAR] {
         let nome = format!("{}\\{}", TAREFA_PASTA.trim_start_matches('\\'), tarefa);
         let _ = schtasks(&["/Delete".as_ref(), "/TN".as_ref(), nome.as_ref(), "/F".as_ref()]);
     }
+    fechar_celular();
+}
+
+/// O serviço do celular aberto prende o próprio arquivo, e a pasta sobraria na desinstalação.
+/// A janela dele é a `celular_base::CLASSE_DO_SERVICO`; espera até 5 s ela sumir.
+fn fechar_celular() {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+    let janela = || unsafe { FindWindowW(w!("Matrix.Celular"), PCWSTR::null()).ok().filter(|h| !h.0.is_null()) };
+    let Some(h) = janela() else { return };
+    unsafe { let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0)); }
+    for _ in 0..50 { if janela().is_none() { break; } std::thread::sleep(std::time::Duration::from_millis(100)); }
 }
 
 /// Pede ao Agendador para abrir a Vitrine elevada. `true`: a cópia elevada está
@@ -389,6 +431,16 @@ mod tests {
         assert!(xml.contains(r#"<Command>"C:\Program Files\Vitrine\vitrine_shell.exe"</Command>"#));
         assert!(xml.contains("<Arguments>--elevado</Arguments>"));
         assert!(!xml.contains("LogonTrigger"), "a de abrir nunca roda sozinha");
+    }
+
+    #[test]
+    fn a_do_celular_nao_e_administradora() {
+        let xml = xml_do_celular("S-1-5-21-1-2-3-1001", Path::new(r"C:\Program Files\Vitrine\media\celular\matrix_celular.exe"), Path::new(r"C:\Program Files\Vitrine\vitrine_shell.exe"));
+        assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>") && !xml.contains("HighestAvailable"));
+        assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>") && xml.contains("<RestartOnFailure>"));
+        assert!(xml.contains(r"<Arguments>--shell &quot;C:\Program Files\Vitrine\vitrine_shell.exe&quot;</Arguments>"));
+        assert!(xml.contains("<LogonTrigger><Enabled>true</Enabled><UserId>S-1-5-21-1-2-3-1001</UserId></LogonTrigger>"));
+        assert!(xml.contains("<Priority>6</Priority>"));
     }
 
     #[test]

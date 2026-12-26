@@ -94,7 +94,7 @@ fn qual(ui: &UiState) -> Option<Qual> {
             Page::Confirm(_) => Qual::Confirma,
             Page::Fans => Qual::Ventoinhas,
             Page::Performance => Qual::Desempenho,
-            Page::Dlss5 => Qual::Dlss5,
+            Page::Dlss5 | Page::Guardados => Qual::Dlss5,
             Page::Tarefas => Qual::Tarefas,
             Page::Apps => Qual::Apps,
             _ => return None,
@@ -123,7 +123,7 @@ fn onde(ui: &UiState, q: Qual) -> (usize, usize) {
         Qual::Confirma => (c.confirm_yes as usize, 2),
         Qual::Ventoinhas => (c.selected, 2),
         Qual::Desempenho => (0, 1),
-        Qual::Dlss5 => (c.selected, ui.dlss5.as_ref().map_or(0, |d| d.linhas.len())),
+        Qual::Dlss5 => (c.selected, crate::dlss5::pagina(ui).2.linhas.len()),
         Qual::Tarefas => (c.selected, ui.pc.resumo.programas.len()),
         Qual::Apps => (c.selected, ui.pc.apps.len()),
         Qual::Downloads => (ui.download_sel, ui.downloads.len()),
@@ -142,6 +142,7 @@ fn chave(ui: &UiState, q: Qual) -> u64 {
     let dentro = match q {
         Qual::Opcoes => ui.settings_section as u64,
         Qual::Sistema => ui.system.page as u64,
+        Qual::Dlss5 => (ui.console.page == Page::Guardados) as u64,
         _ => 0,
     };
     q as u64 * 100 + dentro
@@ -195,7 +196,7 @@ type Ir = fn(&mut UiState, usize);
 /// O fundo da dash (ou o jogo escurecido), o nome da página e o painel vazio.
 fn moldura(p: &mut Pano, titulo: &str, w: f32, h: f32) {
     let ui = p.ui();
-    if crate::jogo_atras::desenhar(p.t.list, ui, w, h) { p.tudo(argb(if ui.console.page == Page::Dlss5 && ui.screen == Screen::Console { 0x40000000 } else { 0xa6000000 })); } else { papel(p, dashx::Tela::Inicio); }
+    if crate::jogo_atras::desenhar(p.t.list, ui, w, h) { p.tudo(argb(if matches!(ui.console.page, Page::Dlss5 | Page::Guardados) && ui.screen == Screen::Console { 0x40000000 } else { 0xa6000000 })); } else { papel(p, dashx::Tela::Inicio); }
     layout::alvos_cobrir();
     let nome = p.corta_dash(TITULO, titulo, 1090.0);
     p.dash(TITULO, 94.0, 91.2, &nome, CLARO);
@@ -545,7 +546,7 @@ fn confirma(p: &mut Pano, sel: usize, w: f32, h: f32) {
     let nota = match acao {
         PowerAction::Exit => "O painel será encerrado. Seu jogo permanece aberto.",
         PowerAction::CloseGame => "Salve seu progresso antes de fechar o jogo.",
-        _ => "Salve seu progresso. Os aplicativos receberão o pedido de encerramento.",
+        _ => &crate::retomar::nota_ao_desligar(),
     };
     let sim = if c.busy { "Aguarde…" } else { "Confirmar" };
     perguntar(p, Pergunta { titulo: acao.label(), nota, recado: &c.message, sim }, sel, |ui, i| ui.console.confirm_yes = i == 1, w, h);
@@ -580,22 +581,23 @@ fn ventoinhas(p: &mut Pano, sel: usize, n: usize, w: f32, h: f32) {
 
 fn dlss5(p: &mut Pano, sel: usize, n: usize, w: f32, h: f32) {
     let ui = p.ui();
-    let vazia = crate::dlss5::Vista::default();
-    let d = ui.dlss5.as_ref().unwrap_or(&vazia);
-    moldura(p, "DLSS 5", w, h);
+    let (titulo, sob, d) = crate::dlss5::pagina(ui);
+    if ui.console.page == Page::Guardados { moldura(p, &format!("{titulo} ({})", sob.to_lowercase()), w, h); } else { moldura(p, titulo, w, h); }
     let de = p.marca();
     lista(p, n, sel, false, |ui, i| ui.console.selected = i, |i| {
         let l = &d.linhas[i];
-        match l.ligada { Some(on) => Linha::nova(l.id.nome()).com(Ponta::Liga(on)), None => Linha::nova(l.id.nome()).vale(l.valor.clone()) }
+        match l.ligada { Some(on) => Linha::nova(l.nome()).com(Ponta::Liga(on)), None => Linha::nova(l.nome()).vale(l.valor.clone()) }
     });
     let topo = no_pe(p, &d.aviso, 4, CINZA);
     let Some(l) = d.linhas.get(sel) else { return dicas(p, &[(Button::Back, "Voltar")]) };
     let mut lado = Lado::novo();
-    lado.cabeca(p, l.id.nome(), CINZA);
+    lado.cabeca(p, l.nome(), CINZA);
     if let Some(f) = l.fracao { lado.dado(p, "Agora", &l.valor); lado.barra(p, f, VERDE_TEXTO); }
-    lado.ate(p, l.id.explica(), TINTA, topo - 60.0);
+    lado.ate(p, l.explica(), TINTA, topo - 60.0);
     lado.ate(p, l.quando(), if l.na_hora { VERDE_TEXTO } else { CINZA }, topo - 20.0);
     acende(p, de);
+    if !l.no_x().is_empty() { return dicas(p, &[(Button::Accept, l.no_a()), (Button::Alternate, l.no_x()), (Button::Back, "Voltar")]); }
+    if l.no_a().is_empty() { return dicas(p, &[(Button::Back, "Voltar")]); }
     if l.quando().is_empty() { return dicas(p, &[(Button::Accept, l.no_a()), (Button::Back, "Voltar")]); }
     dicas(p, &[(Button::Accept, l.no_a()), (Button::Back, "Voltar"), (Button::Dpad, "Mudar")]);
 }
@@ -751,6 +753,7 @@ fn downloads(p: &mut Pano, lib: &Library, sel: usize, n: usize, w: f32, h: f32) 
     let mut v = if d.na_steam() { vec![(Button::Accept, "Abrir na Steam")] }
         else if ui.download_confirm != 0 { vec![(Button::Alternate, "De novo para cancelar"), (Button::Accept, "Manter")] }
         else { vec![(Button::Accept, "Pausar ou retomar"), (Button::Alternate, "Cancelar")] };
+    if let Some(y) = d.do_y().filter(|_| ui.download_confirm == 0) { v.push((Button::Search, y)); }
     v.push((Button::Back, "Voltar"));
     v.extend(da_pasta);
     dicas(p, &v);
@@ -1078,9 +1081,10 @@ mod tests {
                     telas.push(ui);
                 }
             }
-            for pg in [Page::Power, Page::Confirm(PowerAction::Shutdown), Page::Fans, Page::Performance, Page::Tarefas, Page::Apps, Page::Dlss5] {
+            for pg in [Page::Power, Page::Confirm(PowerAction::Shutdown), Page::Fans, Page::Performance, Page::Tarefas, Page::Apps, Page::Dlss5, Page::Guardados] {
                 let mut ui = tela(Screen::Console);
                 ui.dlss5 = Some(crate::dlss5::Vista::exemplo());
+                ui.guardados = crate::retomar::exemplo();
                 ui.console.open(pg);
                 telas.push(ui);
             }

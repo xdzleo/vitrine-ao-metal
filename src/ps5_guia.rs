@@ -293,7 +293,7 @@ pub(crate) fn animar(ui: &mut UiState, dt: f32) -> bool {
 /* ------------------------------------------------------------------ */
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Cartao { Voltar, Trofeus, Dlss5, Overlay, Ultimo, Downloads, Novidades, Loja, Foto }
+enum Cartao { Voltar, Guardados, Trofeus, Dlss5, Overlay, Ultimo, Downloads, Novidades, Loja, Foto }
 
 /// Com um jogo aberto, primeiro o que é dele; sem jogo, a ordem do console: as dicas (aqui, a
 /// loja), a captura nova e as novidades.
@@ -303,6 +303,7 @@ fn cartoes(ui: &UiState) -> Vec<Cartao> {
     if jogando(ui) {
         v.push(Cartao::Voltar);
         if matches!(ui.conquistas_estado, Some(Ok(()))) { v.push(Cartao::Trofeus); }
+        if crate::retomar::quantos() > 0 { v.push(Cartao::Guardados); }
         if ui.dlss5.is_some() { v.push(Cartao::Dlss5); }
         if ui.overlay_jogo { v.push(Cartao::Overlay); }
         if ui.downloads_ativos > 0 { v.push(Cartao::Downloads); }
@@ -310,6 +311,7 @@ fn cartoes(ui: &UiState) -> Vec<Cartao> {
         if foto { v.push(Cartao::Foto); }
         return v;
     }
+    if crate::retomar::quantos() > 0 { v.push(Cartao::Guardados); }
     v.push(Cartao::Loja);
     if foto { v.push(Cartao::Foto); }
     if novidade(ui).is_some() { v.push(Cartao::Novidades); }
@@ -520,6 +522,7 @@ fn itens(ui: &UiState, lib: Option<&Library>, qual: Botao) -> Vec<Item> {
             v.push(item(I(ic::MEDIDOR), "FPS e temperaturas", Faz::Acao(Action::EasyFps)).liga(ui.easyfps_on));
             v.push(item(I(ic::TENDENCIA), "Ver as medidas", Faz::Abre(Page::Performance)).valor(if ui.easyfps_on && !ui.easyfps.fps.is_empty() { format!("{} FPS", ui.easyfps.fps) } else { String::new() }));
             v.push(item(I(ic::VENTO), "Ventoinhas", Faz::Abre(Page::Fans)));
+            if ui.tem_quick_resume { v.push(item(I(ic::CAMADAS), "Quick resume (experimental)", Faz::Abre(Page::Guardados)).valor(crate::retomar::resumo())); }
             if ui.dlss5.is_some() && !sem_jogo { v.push(item(I(ic::CAMADAS), "DLSS 5", Faz::Abre(Page::Dlss5)).valor(ui.dlss5.as_ref().map(|d| d.resumo().to_string()).unwrap_or_default())); }
             v.push(item(I(ic::CAMADAS), "Overlay do jogo", Faz::Acao(Action::Overlay)).apagada(sem_jogo || !ui.overlay_jogo));
         }
@@ -689,6 +692,7 @@ pub fn passo_do_guia(ui: &mut UiState, i: Input, opcoes: bool, aberto: bool) -> 
         Cartao::Trofeus => { ui.console.open(Page::Achievements); Action::Achievements }
         Cartao::Overlay => Action::Overlay,
         Cartao::Dlss5 => { ui.console.open(Page::Dlss5); Action::None }
+        Cartao::Guardados => { ui.console.open(Page::Guardados); Action::None }
         Cartao::Ultimo => Action::Game(0),
         Cartao::Downloads => Action::Downloads,
         Cartao::Novidades => novidade(ui).map_or(Action::Catalogue, |jogo| Action::Abrir { jogo, jogar: false }),
@@ -1159,6 +1163,7 @@ fn cartao(t: &mut Tela, lib: &Library, qual: Cartao, x: f32, y: f32, cw: f32, ch
             ("Acompanhe seu progresso".into(), "Troféus".into(), if total > 0 { format!("Obtidos: {obtidos}/{total}") } else { String::new() })
         }
         Cartao::Dlss5 => { selo(t, ic::CAMADAS); grande(t, ic::CAMADAS); ("Imagem do jogo".into(), "DLSS 5".into(), ui.dlss5.as_ref().map(|d| d.resumo().to_string()).unwrap_or_default()) }
+        Cartao::Guardados => { selo(t, ic::CAMADAS); grande(t, ic::CAMADAS); ("Volte de onde parou".into(), "Quick resume".into(), crate::retomar::resumo()) }
         Cartao::Overlay => { selo(t, ic::CAMADAS); grande(t, ic::CAMADAS); ("RenoDX e DLSS".into(), "Overlay do jogo".into(), "Abre por cima do jogo".into()) }
         Cartao::Loja => {
             // O azul do cartão de dicas, com as formas de luz.
@@ -1250,10 +1255,11 @@ fn confirmar(t: &mut Tela, acao: PowerAction, w: f32, h: f32) {
     let ui = t.ui;
     let (rw, rh, s) = (t.r.w, t.r.h, t.r.s);
     t.list.rect(0.0, 0.0, w, h, argb(if ui.jogo_atras.is_some() { 0xb8050609 } else { 0xe6050609 }), 0.0);
+    let desligar = crate::retomar::nota_ao_desligar();
     let (pergunta, nota) = match acao {
         PowerAction::CloseGame => (format!("Fechar {}?", if jogando(ui) { ui.running_name.as_str() } else { "o jogo" }), "O que não foi salvo vai ser perdido."),
-        PowerAction::Shutdown => ("Desligar o PC?".into(), "Salve o seu progresso antes. Os aplicativos vão receber o pedido para fechar."),
-        PowerAction::Restart => ("Reiniciar o PC?".into(), "Salve o seu progresso antes. Os aplicativos vão receber o pedido para fechar."),
+        PowerAction::Shutdown => ("Desligar o PC?".into(), desligar.as_str()),
+        PowerAction::Restart => ("Reiniciar o PC?".into(), desligar.as_str()),
         PowerAction::Exit => ("Encerrar o Matrix?".into(), "O jogo aberto continua aberto."),
         PowerAction::Hide => ("Minimizar o Matrix?".into(), "O botão PS traz ele de volta."),
         PowerAction::Repouso => ("Entrar no modo de repouso?".into(), "O jogo e os apps continuam de onde estavam."),

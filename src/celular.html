@@ -3,599 +3,781 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#060a08">
+<meta name="theme-color" content="#030605">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<link rel="manifest" href="/manifest.webmanifest">
-<link rel="icon" href="/icone.svg">
-<link rel="apple-touch-icon" href="/icone.svg">
+<meta name="format-detection" content="telephone=no">
 <title>Matrix</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icone.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icone-180.png">
+<link rel="preload" href="/letra/titulo.ttf" as="font" type="font/ttf" crossorigin>
 <style>
+/* O visual do Matrix (DESIGN.md): preto puxado para o verde, uma luz só, e a célula do M como
+   única forma decorativa, sempre dizendo alguma coisa: a aba aberta, a tela do console, o que anda. */
+@font-face{font-family:Titulo;src:url(/letra/titulo.ttf);font-weight:700;font-display:swap}
+@font-face{font-family:Corpo;src:url(/letra/media.ttf);font-weight:500;font-display:swap}
+@font-face{font-family:Corpo;src:url(/letra/forte.ttf);font-weight:700;font-display:swap}
 :root{
-  --bg:#060a08;--bg2:#0b120e;--card:#101a15;--card2:#17241d;--line:#22342a;
-  --tx:#f1faf4;--tx2:#a9bdb1;--tx3:#74897d;
-  --ac:#2cf085;--ac2:#15a55b;--ok:#4fd18b;--warn:#f2c14e;--bad:#ff6b6b;
-  --r:16px;--safe-b:env(safe-area-inset-bottom,0px);--safe-t:env(safe-area-inset-top,0px);
+  --preto:#030605;--chapa:#0a120e;--alta:#121e18;--fio:#1d2d25;
+  --texto:#ecf8f1;--cinza:#93aa9e;--luz:#2cf085;--tinta:#01140a;--morno:#0c3522;--menta:#b5ffd5;
+  --ruim:#ff7a70;--ruim-fundo:#2b0f0d;--aviso:#ffc861;
+  --lado:20px;--nav:64px;--pe:env(safe-area-inset-bottom,0px);--topo:env(safe-area-inset-top,0px);
+  color-scheme:dark;
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overscroll-behavior-y:contain}
-button{font:inherit;color:inherit;border:0;background:none;cursor:pointer}
-img{display:block}
-.topo{position:sticky;top:0;z-index:5;background:linear-gradient(var(--bg) 70%,rgba(11,13,18,.0));padding:calc(12px + var(--safe-t)) 16px 8px}
-.marca{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
-.marca h1{font-size:22px;letter-spacing:.2px;margin:0;font-weight:750}
-.marca .sub{color:var(--tx3);font-size:12.5px}
-.busca{display:flex;align-items:center;gap:8px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:0 12px;height:44px}
-.busca svg{flex:none;color:var(--tx3)}
-.busca input{flex:1;min-width:0;background:none;border:0;outline:0;color:var(--tx);font:inherit;font-size:16px;height:100%}
-.busca .limpa{color:var(--tx3);padding:6px;display:none}
-.chips{display:flex;gap:8px;overflow-x:auto;padding:10px 0 2px;scrollbar-width:none;margin:0 -16px;padding-left:16px;padding-right:16px}
-.chips::-webkit-scrollbar{display:none}
-.chip{flex:none;height:34px;padding:0 14px;border-radius:999px;background:var(--card);border:1px solid var(--line);color:var(--tx2);font-size:14px;font-weight:550}
-.chip[aria-pressed=true]{background:var(--tx);color:#060a08;border-color:var(--tx)}
-main{padding:4px 16px calc(96px + var(--safe-b))}
-.conta{color:var(--tx3);font-size:12.5px;margin:4px 2px 10px}
-.grade{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 12px}
-@media (min-width:560px){.grade{grid-template-columns:repeat(3,minmax(0,1fr))}}
-@media (min-width:820px){.grade{grid-template-columns:repeat(5,minmax(0,1fr))}}
-.jogo{text-align:left;display:flex;flex-direction:column;gap:7px;min-width:0}
-.capa{position:relative;aspect-ratio:2/3;border-radius:12px;overflow:hidden;background:var(--card2);box-shadow:0 6px 18px rgba(0,0,0,.35)}
-.capa img{width:100%;height:100%;object-fit:cover}
-.capa .ini{position:absolute;inset:0;display:grid;place-items:center;font-size:30px;font-weight:800;color:rgba(255,255,255,.55);background:linear-gradient(150deg,#26324d,#151a26)}
-.capa .selo{position:absolute;left:7px;top:7px;font-size:11px;font-weight:700;letter-spacing:.3px;padding:3px 7px;border-radius:7px;background:rgba(11,13,18,.78);backdrop-filter:blur(6px);color:var(--tx2)}
-.capa .estado{position:absolute;right:7px;bottom:7px;font-size:11.5px;font-weight:700;padding:4px 8px;border-radius:8px;background:rgba(11,13,18,.82);backdrop-filter:blur(6px)}
-.estado.inst{color:var(--ok)}.estado.baix{color:var(--ac)}
-.capa .barra{position:absolute;left:0;right:0;bottom:0;height:4px;background:rgba(255,255,255,.12)}
-.capa .barra i{display:block;height:100%;background:var(--ac)}
-.jogo .nome{font-size:13.5px;font-weight:600;line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;padding:0 2px}
-.vazio{color:var(--tx2);text-align:center;padding:60px 20px;line-height:1.5}
-.mais{height:1px}
-.carregando{display:flex;justify-content:center;padding:22px;color:var(--tx3);font-size:13px}
-/* Downloads */
-.dl{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:14px;margin-bottom:12px}
-.dl .cab{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
-.dl .t{font-weight:650;font-size:15px;line-height:1.3;min-width:0;overflow-wrap:anywhere}
-.rot{flex:none;font-size:11px;font-weight:750;letter-spacing:.4px;padding:4px 8px;border-radius:8px;background:var(--card2);color:var(--tx2)}
-.rot.c0{color:var(--ac)}.rot.c1{color:var(--ok)}.rot.c2{color:var(--warn)}.rot.c3{color:var(--tx3)}
-.dl .bar{height:8px;border-radius:99px;background:var(--card2);overflow:hidden;margin:12px 0 8px}
-.dl .bar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--ac2),var(--ac));transition:width .6s ease}
-.dl .bar.c1 i{background:var(--ok)}.dl .bar.c2 i{background:var(--warn)}.dl .bar.c3 i{background:var(--tx3)}
-.dl .num{display:flex;flex-wrap:wrap;gap:4px 14px;color:var(--tx2);font-size:13px}
-.dl .num b{color:var(--tx);font-weight:650}
-.dl .mot{color:var(--warn);font-size:13px;margin-top:8px;line-height:1.4}
-.dl .acoes{display:flex;gap:8px;margin-top:12px}
-.btn{height:40px;padding:0 16px;border-radius:12px;background:var(--card2);font-weight:650;font-size:14px;display:inline-flex;align-items:center;justify-content:center;gap:6px}
-.btn.pri{background:var(--ac);color:#060a08}
-.btn.perigo{color:var(--bad)}
-.btn[disabled]{opacity:.5}
-.btn.grande{height:50px;width:100%;font-size:16px;border-radius:14px}
-/* Abas de baixo */
-nav.abas{position:fixed;left:0;right:0;bottom:0;z-index:6;display:flex;background:rgba(18,21,28,.92);backdrop-filter:blur(14px);border-top:1px solid var(--line);padding:6px 8px calc(6px + var(--safe-b))}
-nav.abas button{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;gap:3px;padding:6px 0;color:var(--tx3);font-size:11px;font-weight:600;position:relative}
-nav.abas button[aria-selected=true]{color:var(--tx)}
-nav.abas .badge{position:absolute;top:1px;left:calc(50% + 6px);min-width:18px;height:18px;border-radius:9px;background:var(--ac);color:#060a08;font-size:11px;font-weight:800;display:none;align-items:center;justify-content:center;padding:0 5px}
-/* Folha do jogo */
-.veu{position:fixed;inset:0;z-index:9;background:rgba(0,0,0,.55);opacity:0;pointer-events:none;transition:opacity .2s}
-.veu.aberto{opacity:1;pointer-events:auto}
-.folha{position:fixed;left:0;right:0;bottom:0;z-index:10;max-height:88vh;overflow-y:auto;background:var(--bg2);border-radius:22px 22px 0 0;border-top:1px solid var(--line);transform:translateY(105%);visibility:hidden;transition:transform .26s cubic-bezier(.2,.8,.2,1),visibility 0s .26s;padding:10px 16px calc(20px + var(--safe-b))}
-.folha.aberta{transform:none;visibility:visible;transition:transform .26s cubic-bezier(.2,.8,.2,1)}
-.folha .pega{width:40px;height:5px;border-radius:3px;background:var(--line);margin:2px auto 14px}
-.ficha{display:flex;gap:14px;align-items:flex-end;margin-bottom:16px}
-.ficha .capa{width:108px;flex:none}
-.ficha h2{font-size:19px;line-height:1.25;margin:0 0 6px}
-.ficha .meta{color:var(--tx2);font-size:13.5px}
-.op{display:flex;align-items:center;gap:12px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px;margin-bottom:10px}
-.op .info{flex:1;min-width:0}
-.op .ot{font-size:13.5px;font-weight:600;line-height:1.3;overflow-wrap:anywhere}
-.op .om{color:var(--tx3);font-size:12.5px;margin-top:3px}
-.secao{color:var(--tx3);font-size:12px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;margin:6px 2px 10px}
-.aviso{color:var(--tx2);font-size:14px;line-height:1.5;background:var(--card);border-radius:14px;padding:12px 14px;margin-bottom:12px}
-.toast{position:fixed;left:16px;right:16px;bottom:calc(84px + var(--safe-b));z-index:12;background:var(--tx);color:#060a08;border-radius:14px;padding:12px 14px;font-weight:600;font-size:14px;box-shadow:0 10px 30px rgba(0,0,0,.4);transform:translateY(20px);opacity:0;transition:.22s;pointer-events:none}
-.toast.on{transform:none;opacity:1}
-.toast.erro{background:var(--bad);color:#fff}
-.off{position:fixed;top:calc(8px + var(--safe-t));left:50%;transform:translateX(-50%);z-index:12;background:var(--bad);color:#fff;font-size:12.5px;font-weight:700;padding:6px 12px;border-radius:99px;display:none}
-/* Jogando */
-.agora{background:linear-gradient(160deg,#1c2436,#141823);border:1px solid var(--line);border-radius:20px;padding:18px;margin-bottom:14px}
-.agora .rot2{color:var(--tx3);font-size:12px;font-weight:700;letter-spacing:.6px;text-transform:uppercase}
-.agora .nomeJogo{font-size:21px;font-weight:750;margin:6px 0 2px;line-height:1.25}
-.agora .msg{color:var(--tx2);font-size:13.5px;min-height:19px}
-.duas{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}
-.acao{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;height:96px;border-radius:16px;background:var(--card2);font-weight:650;font-size:14px}
-.acao svg{width:28px;height:28px}
-.acao[disabled]{opacity:.4}
-.acao.gravando{background:rgba(255,107,107,.16);color:var(--bad)}
-.ponto{width:10px;height:10px;border-radius:50%;background:var(--bad);display:inline-block;animation:pisca 1.1s infinite}
-@keyframes pisca{50%{opacity:.25}}
-.galeria{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
-.galeria a{position:relative;aspect-ratio:16/9;border-radius:10px;overflow:hidden;background:var(--card2);display:block}
-.galeria img{width:100%;height:100%;object-fit:cover}
-.galeria .vid{position:absolute;inset:0;display:grid;place-items:center;color:var(--tx2);font-size:11px;font-weight:700}
-.galeria .vid svg{width:26px;height:26px;margin-bottom:2px}
-/* Conquistas */
-.cq{display:flex;gap:12px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px;margin-bottom:10px}
-.cq .ic{position:relative;isolation:isolate;width:52px;height:52px;flex:none;border-radius:12px;background:var(--card2);overflow:hidden;display:grid;place-items:center;color:var(--warn)}
-.cq .ic img{width:100%;height:100%;object-fit:cover}
-.cq .info{flex:1;min-width:0}
-.cq .ct{font-weight:650;font-size:14.5px;line-height:1.3}
-.cq .cd{color:var(--tx2);font-size:13px;line-height:1.35;margin-top:2px}
-.cq .cm{color:var(--tx3);font-size:12px;margin-top:4px}
-.cq .gs{flex:none;font-size:12px;font-weight:800;color:var(--ok);background:rgba(79,209,139,.12);padding:4px 8px;border-radius:8px}
-/* PC: gerenciador de tarefas */
-.medidores{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px}
-.med{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px}
-.med .ml{color:var(--tx3);font-size:12px;font-weight:700;letter-spacing:.5px;text-transform:uppercase}
-.med .mv{font-size:22px;font-weight:750;margin:4px 0 8px}
-.med .mv small{font-size:13px;color:var(--tx2);font-weight:600}
-.med .mb{height:6px;border-radius:9px;background:var(--card2);overflow:hidden}
-.med .mb i{display:block;height:100%;background:var(--ac);transition:width .6s}
-.pr{background:var(--card);border:1px solid var(--line);border-radius:12px;margin-bottom:8px;overflow:hidden}
-.pr>button{width:100%;display:flex;align-items:center;gap:10px;padding:11px 12px;text-align:left}
-.pr .pn{flex:1;min-width:0}
-.pr .pt{font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.pr .ps{color:var(--tx3);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
-.pr .pv{flex:none;text-align:right;font-size:12.5px;color:var(--tx2);font-variant-numeric:tabular-nums;line-height:1.35}
-.pr .pv b{color:var(--tx);font-weight:650}
-.pr .pv b.quente{color:var(--warn)}
-.pr .mais2{display:none;padding:0 12px 12px;gap:8px;align-items:center}
-.pr.aberto .mais2{display:flex}
-.pr .mais2 span{flex:1;color:var(--tx3);font-size:12.5px}
-.btn.encerrar{background:var(--bad);color:#fff}
+html{background:var(--preto);-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--preto);color:var(--texto);font:500 16px/1.45 Corpo,system-ui,sans-serif;overscroll-behavior-y:none;min-height:100dvh}
+button,input{font:inherit;color:inherit}
+button{background:none;border:0;padding:0;cursor:pointer;text-align:inherit;touch-action:manipulation}
+button:disabled{opacity:.4;cursor:default}
+:focus-visible{outline:2px solid var(--menta);outline-offset:3px;border-radius:6px}
+h1,h2,h3,p{margin:0}
+h1,h2,h3,.titulo{font-family:Titulo,Corpo,sans-serif;font-weight:700;line-height:1.12;letter-spacing:-.005em;text-wrap:balance}
 [hidden]{display:none!important}
+svg.i{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none}
+svg.i.cheio{fill:currentColor;stroke:none}
+.cinza{color:var(--cinza)}
+.corta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.num{font-variant-numeric:tabular-nums}
+
+main{max-width:820px;margin:0 auto;padding:0 0 calc(var(--nav) + var(--pe) + 36px)}
+section[role=tabpanel]{display:none}
+section.aberta{display:block;animation:chega .16s ease-out}
+@keyframes chega{from{opacity:0;transform:translateY(6px)}}
+.cabeca{padding:calc(var(--topo) + 22px) var(--lado) 0;display:flex;align-items:baseline;justify-content:space-between;gap:16px}
+.cabeca h1{font-size:30px}
+.bloco{padding:0 var(--lado);margin-top:34px}
+.bloco>header{display:flex;align-items:center;justify-content:space-between;min-height:32px;margin-bottom:12px;gap:12px}
+.bloco h2{font-size:20px}
+.liga{color:var(--cinza);font-weight:700;font-size:15px;padding:8px 0 8px 12px}
+.liga:active{color:var(--texto)}
+
+/* Botões: um só cheio de luz por tela, o que mais se quer apertar. */
+.bt{min-height:50px;padding:0 20px;border-radius:12px;background:var(--alta);font-weight:700;display:inline-flex;align-items:center;justify-content:center;gap:10px;transition:background .12s,transform .08s;white-space:nowrap}
+.bt:active{transform:scale(.97);background:var(--fio)}
+.bt.luz{background:var(--luz);color:var(--tinta)}
+.bt.luz:active{background:var(--menta)}
+.bt.ruim{background:var(--ruim-fundo);color:var(--ruim)}
+.bt.largo{width:100%}
+.fila{display:flex;gap:10px;flex-wrap:wrap}
+.fila>.bt{flex:1 1 auto}
+.fila.igual>.bt{flex-basis:0}
+.redondo{width:48px;height:48px;border-radius:12px;display:grid;place-items:center;flex:none}
+.redondo:active{background:var(--alta)}
+
+/* O palco: o M liga o Matrix; com um jogo aberto, a capa dele toma o lugar. */
+.palco{position:relative;padding:calc(var(--topo) + 18px) var(--lado) 0;display:flex;flex-direction:column;min-height:min(62dvh,540px);isolation:isolate}
+.palco .onde{display:flex;justify-content:space-between;gap:12px;font-size:14px;color:var(--cinza)}
+.palco .onde b{color:var(--texto)}
+.marca{margin:auto;padding:26px;display:block;border-radius:28px}
+.marca i{position:absolute;border-radius:22%;background:#0b1912;transition:background .5s}
+.marca>span{display:block;position:relative;width:min(50vw,212px);aspect-ratio:1}
+.marca.acesa i{background:var(--luz)}
+.marca.meia i{background:var(--morno)}
+.marca.meia i.base{background:var(--luz)}
+.marca.ligando i{animation:acende 2.4s infinite;animation-delay:calc(var(--n)*.12s)}
+@keyframes acende{0%,72%,100%{background:#0b1912}18%,52%{background:var(--luz)}}
+.palco .diz{padding-top:8px}
+.palco .diz h1{font-size:clamp(28px,8.4vw,40px)}
+.palco .diz p{color:var(--cinza);margin-top:6px}
+.palco .fila{margin-top:20px}
+.arte{position:absolute;inset:0;z-index:-1;overflow:hidden;pointer-events:none}
+.arte img{width:100%;height:100%;object-fit:cover;object-position:50% 22%;display:block}
+.arte::after{content:"";position:absolute;inset:0;background:linear-gradient(#030605b0,#03060500 26%,#03060533 48%,#030605e6 78%,#030605)}
+.palco.jogo{min-height:min(78dvh,680px)}
+.palco.jogo .diz{margin-top:auto}
+.palco.jogo .onde{color:var(--texto)}
+.palco .diz .gravando{display:flex;align-items:center;gap:8px;color:var(--ruim);font-weight:700;margin-bottom:8px}
+.gravando::before{content:"";width:10px;height:10px;border-radius:22%;background:currentColor;animation:pisca 1.2s infinite steps(2,jump-none)}
+@keyframes pisca{to{opacity:.25}}
+
+/* A barra de volume: o cheio é morno, e a ponta é uma célula acesa. */
+.barra{-webkit-appearance:none;appearance:none;width:100%;height:52px;margin:0;border-radius:12px;background:linear-gradient(90deg,var(--morno) var(--v,0%),var(--alta) var(--v,0%));cursor:pointer;touch-action:pan-y;display:block}
+.barra::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:28px;border-radius:4px;background:var(--luz);border:0;box-shadow:0 0 0 5px var(--morno)}
+.barra::-moz-range-thumb{width:14px;height:28px;border-radius:4px;background:var(--luz);border:0}
+.barra.mudo{--luz:var(--cinza);--morno:var(--fio)}
+.barra.baixa{height:40px}.barra.baixa::-webkit-slider-thumb{height:22px;width:12px}
+.volume{display:grid;grid-template-columns:auto 1fr 46px;align-items:center;gap:6px}
+.volume .n{text-align:right;font-weight:700}
+
+.musica{display:grid;grid-template-columns:64px 1fr auto;gap:14px;align-items:center}
+.musica .disco{width:64px;height:64px;border-radius:8px;object-fit:cover;background:var(--alta);display:grid;place-items:center;color:var(--cinza)}
+.musica .botoes{display:flex;margin-right:-10px}
+
+.andando{display:block;width:100%}
+.fio{height:4px;border-radius:2px;background:var(--fio);margin-top:10px;overflow:hidden}
+.fio>i{display:block;height:100%;background:var(--luz);border-radius:2px;transition:width .5s}
+
+/* As capas. */
+.prateleira{display:flex;gap:12px;overflow-x:auto;padding:0 var(--lado) 4px;margin:0 calc(-1*var(--lado));scroll-snap-type:x proximity;scroll-padding-left:var(--lado);scrollbar-width:none}
+.prateleira::-webkit-scrollbar{display:none}
+.prateleira>*{flex:none;scroll-snap-align:start}
+.prateleira .capa{width:128px}
+.grade{display:grid;grid-template-columns:repeat(auto-fill,minmax(86px,1fr));gap:18px 12px;padding:0 var(--lado)}
+.capa{display:flex;flex-direction:column;justify-content:flex-start;min-width:0}
+.capa .q{position:relative;aspect-ratio:2/3;border-radius:8px;overflow:hidden;display:block;background:var(--tempera,var(--alta))}
+.capa .q>b{position:absolute;inset:0;padding:12px 10px;font:700 16px/1.15 Titulo,sans-serif;display:flex;align-items:flex-end;overflow-wrap:anywhere;hyphens:auto}
+.capa img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity .2s}
+.capa img.veio{opacity:1}
+.capa .nome{font-size:14px;line-height:1.3;margin-top:7px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.capa.longe .nome{color:var(--cinza)}
+.capa .fio{position:absolute;left:8px;right:8px;bottom:8px;margin:0;background:#0009}
+.capa .selo{position:absolute;left:6px;top:6px;background:#030605d9;border-radius:6px;padding:3px 7px;font-size:12px;font-weight:700;color:var(--menta)}
+.capa:active .q{filter:brightness(1.18)}
+
+.busca{position:relative;margin:18px var(--lado) 0}
+.busca svg{position:absolute;left:14px;top:13px;color:var(--cinza)}
+.busca input{width:100%;height:50px;border-radius:12px;border:1px solid transparent;background:var(--alta);padding:0 14px 0 48px;font-size:16px;outline:0}
+.busca input::placeholder{color:var(--cinza)}
+.busca input:focus{border-color:var(--luz)}
+/* A aba escolhida tem a célula acesa debaixo dela. */
+.abas{display:flex;gap:22px;overflow-x:auto;padding:0 var(--lado);margin:10px 0 18px;scrollbar-width:none}
+.abas::-webkit-scrollbar{display:none}
+.abas button{padding:10px 0 14px;color:var(--cinza);font-weight:700;position:relative;white-space:nowrap}
+.abas button[aria-selected=true]{color:var(--texto)}
+.abas button[aria-selected=true]::after{content:"";position:absolute;left:0;bottom:4px;width:7px;height:7px;border-radius:22%;background:var(--luz)}
+
+.linha{display:flex;align-items:center;gap:14px;min-height:60px;padding:10px 0;width:100%;border-bottom:1px solid var(--fio)}
+.linha:last-child{border-bottom:0}
+.linha>div,.linha>span.t{flex:1;min-width:0}
+.linha small{display:block;color:var(--cinza);font-size:14px;line-height:1.35;font-weight:500}
+.linha b{font-weight:700}
+.linha>svg{color:var(--cinza)}
+button.linha:active{background:var(--chapa)}
+.celula{width:12px;height:12px;border-radius:22%;background:var(--fio);flex:none}
+.celula.acesa{background:var(--luz)}
+.chave{width:52px;height:30px;border-radius:9px;background:var(--fio);position:relative;flex:none;transition:background .15s}
+.chave::after{content:"";position:absolute;left:5px;top:5px;width:20px;height:20px;border-radius:22%;background:var(--cinza);transition:transform .15s,background .15s}
+[aria-checked=true]>.chave{background:var(--morno)}
+[aria-checked=true]>.chave::after{transform:translateX(22px);background:var(--luz)}
+
+/* O mapa das telas, na posição em que elas estão no Windows. */
+.mapa{position:relative;margin:22px 10px 0}
+.tela{position:absolute;border-radius:8px;background:var(--alta);border:2px solid var(--fio);padding:10px 12px;display:flex;flex-direction:column;justify-content:space-between;overflow:hidden;transition:background .15s,border-color .15s}
+.tela b{font:700 15px/1.15 Titulo,sans-serif;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.tela small{color:var(--cinza);font-size:12.5px;line-height:1.3;white-space:nowrap}
+/* Em pé ou espremida, o nome sobe pela lateral e a resolução fica só no texto de baixo. */
+.tela.fina{padding:10px 0;align-items:center;justify-content:flex-start}
+.tela.fina b{writing-mode:vertical-rl;-webkit-line-clamp:none;display:block;white-space:nowrap;text-overflow:ellipsis;max-height:100%}
+.tela.fina small,.tela.baixa small{display:none}
+.tela.fina .celula{right:auto;bottom:8px}
+.tela.console{background:var(--morno)}
+.tela.console small{color:var(--menta)}
+.tela.escolhida{border-color:var(--luz)}
+.tela .celula{position:absolute;right:10px;bottom:11px}
+
+/* O controle: a cruz são cinco células. */
+.controle{display:flex;flex-direction:column;gap:14px;padding:18px var(--lado) 0;max-width:460px;margin:0 auto;user-select:none;-webkit-user-select:none}
+.cruz{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.cruz button,.ombros button,.guia{border-radius:18%/18%;background:var(--chapa);aspect-ratio:1;display:grid;place-items:center;align-content:center;gap:2px;font-weight:700;touch-action:none;-webkit-touch-callout:none;transition:background .06s}
+.cruz .seta{background:var(--alta)}
+.cruz .ok{background:var(--luz);color:var(--tinta);font:700 26px Titulo,sans-serif}
+.cruz small{font-size:13px;color:var(--cinza);font-weight:500}
+.cruz .letra{font:700 22px Titulo,sans-serif}
+.cruz button.dentro,.ombros button.dentro,.guia.dentro{background:var(--morno);color:var(--menta)}
+.cruz .ok.dentro{background:var(--menta);color:var(--tinta)}
+.cruz svg{width:34px;height:34px}
+.ombros{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+.ombros button,.guia{aspect-ratio:auto;height:52px;border-radius:12px;text-align:center}
+.guia{height:62px;background:var(--alta);display:flex;align-items:center;justify-content:center;gap:12px;width:100%}
+.guia .m{width:22px;height:22px}
+
+.medidor{display:grid;grid-template-columns:1fr auto;gap:0 12px;align-items:baseline}
+.medidor .fio{grid-column:1/3;height:8px;border-radius:3px}
+.medidor .fio>i{border-radius:3px}
+.medidor b{font:700 26px Titulo,sans-serif}
+.pares{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:26px}
+.energias{display:grid;grid-template-columns:repeat(auto-fit,minmax(134px,1fr));gap:10px}
+.energias .bt{justify-content:flex-start;padding:0 16px;min-height:58px}
+
+.fotos .foto{width:232px;aspect-ratio:16/9;border-radius:8px;overflow:hidden;background:var(--alta);display:grid;place-items:center;color:var(--cinza);text-decoration:none;position:relative}
+.fotos img{width:100%;height:100%;object-fit:cover}
+.trofeu{width:48px;height:48px;border-radius:8px;background:var(--alta);object-fit:cover;flex:none;display:grid;place-items:center;color:var(--cinza)}
+.vazio{padding:46px var(--lado);text-align:center;color:var(--cinza)}
+.vazio h2{color:var(--texto);font-size:21px;margin-bottom:8px}
+.vazio .bt{margin-top:20px}
+
+/* A barra de baixo. */
+nav{position:fixed;inset:auto 0 0;background:var(--preto);border-top:1px solid var(--fio);padding-bottom:var(--pe);z-index:10}
+nav>div{max-width:820px;margin:0 auto;display:flex}
+nav button{flex:1;height:var(--nav);display:grid;place-items:center;align-content:center;gap:3px;color:var(--cinza);font-size:12.5px;font-weight:700;position:relative}
+nav button[aria-selected=true]{color:var(--texto)}
+nav button[aria-selected=true]::before{content:"";position:absolute;top:-4px;width:8px;height:8px;border-radius:22%;background:var(--luz)}
+nav .conta{position:absolute;top:7px;left:calc(50% + 9px);background:var(--luz);color:var(--tinta);font-size:11px;line-height:17px;min-width:17px;border-radius:5px;padding:0 4px;text-align:center}
+
+.veu{position:fixed;inset:0;background:#000a;opacity:0;pointer-events:none;transition:opacity .2s;z-index:20}
+.veu.aberto{opacity:1;pointer-events:auto}
+.folha{position:fixed;inset:auto 0 0;max-width:620px;margin:0 auto;max-height:88dvh;overflow-y:auto;overscroll-behavior:contain;background:var(--chapa);border-radius:18px 18px 0 0;padding:12px var(--lado) calc(26px + var(--pe));transform:translateY(102%);visibility:hidden;transition:transform .24s cubic-bezier(.2,.8,.2,1),visibility 0s .24s;z-index:21;outline:0}
+.folha.aberta{transform:none;visibility:visible;transition-delay:0s}
+.folha .pega{width:36px;height:4px;border-radius:2px;background:var(--fio);margin:0 auto 18px}
+.folha h2{font-size:24px}
+.folha h3{font-size:17px;margin:26px 0 6px}
+.folha>div>p{color:var(--cinza);margin-top:8px}
+.folha .fila{margin-top:22px}
+.ficha{display:grid;grid-template-columns:120px 1fr;gap:18px;align-items:end}
+.hz{display:flex;gap:8px;flex-wrap:wrap}
+.hz .bt{min-height:42px;padding:0 13px;font-size:15px}
+.hz .bt.atual{background:var(--morno);color:var(--menta)}
+
+.recado{position:fixed;left:50%;bottom:calc(var(--nav) + var(--pe) + 16px);transform:translate(-50%,16px);background:var(--texto);color:var(--tinta);font-weight:700;border-radius:12px;padding:13px 18px;max-width:min(92vw,480px);width:max-content;opacity:0;pointer-events:none;transition:.18s;z-index:30}
+.recado.aberto{opacity:1;transform:translate(-50%,0)}
+.recado.ruim{background:var(--ruim);color:#260300}
+
+@media (min-width:720px){
+  :root{--lado:32px}
+  .grade{grid-template-columns:repeat(auto-fill,minmax(136px,1fr))}
+  .folha{bottom:24px;border-radius:18px}
+}
+@media (max-height:640px){.palco{min-height:0}.marca>span{width:132px}}
+@media (prefers-reduced-motion:reduce){*{animation-duration:.01ms!important;transition-duration:.01ms!important}.marca.ligando i{animation:none;background:var(--morno)}}
 </style>
 </head>
 <body>
-<div class="off" id="off">Sem conexão com o Matrix</div>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-casa" viewBox="0 0 24 24"><path d="M4 11.5 12 4l8 7.5M6 10v10h12V10"/></symbol>
+  <symbol id="i-jogos" viewBox="0 0 24 24"><rect x="4" y="3" width="7" height="10" rx="1.5"/><rect x="13" y="3" width="7" height="10" rx="1.5"/><path d="M4 17h16M4 21h10"/></symbol>
+  <symbol id="i-controle" viewBox="0 0 24 24"><path d="M7 7h10a5 5 0 0 1 5 5.4l-.4 3.9a2.7 2.7 0 0 1-4.8 1.4L15 15H9l-1.8 2.7a2.7 2.7 0 0 1-4.8-1.4L2 12.4A5 5 0 0 1 7 7z"/><path d="M8 9.5v3M6.5 11h3M15.5 11h2"/></symbol>
+  <symbol id="i-telas" viewBox="0 0 24 24"><rect x="2" y="5" width="13" height="10" rx="1.5"/><path d="M8.5 15v4M5.5 19h6"/><path d="M18 8h2.5A1.5 1.5 0 0 1 22 9.5v8a1.5 1.5 0 0 1-1.5 1.5H15"/></symbol>
+  <symbol id="i-pc" viewBox="0 0 24 24"><rect x="5" y="2.5" width="14" height="19" rx="2"/><path d="M9 7h6M9 11h6"/><circle cx="12" cy="17" r="1"/></symbol>
+  <symbol id="i-som" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM15.5 9a4 4 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/></symbol>
+  <symbol id="i-mudo" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM16 9.5l5 5M21 9.5l-5 5"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></symbol>
+  <symbol id="i-micmudo" viewBox="0 0 24 24"><path d="M9 9v2a3 3 0 0 0 4.5 2.6M15 10V6a3 3 0 0 0-5.5-1.7M5.5 11.5a6.5 6.5 0 0 0 10 5.5M18.4 12.5l.1-1M12 18v3M3.5 3.5l17 17"/></symbol>
+  <symbol id="i-toca" viewBox="0 0 24 24"><path d="M7 4.5v15a1 1 0 0 0 1.5.9l12-7.5a1 1 0 0 0 0-1.7l-12-7.5A1 1 0 0 0 7 4.5z"/></symbol>
+  <symbol id="i-pausa" viewBox="0 0 24 24"><rect x="6" y="4" width="4.5" height="16" rx="1.2"/><rect x="13.5" y="4" width="4.5" height="16" rx="1.2"/></symbol>
+  <symbol id="i-proxima" viewBox="0 0 24 24"><path d="M5 5v14l10.5-7z"/><rect x="16.5" y="5" width="3" height="14" rx="1"/></symbol>
+  <symbol id="i-anterior" viewBox="0 0 24 24"><path d="M19 5v14L8.5 12z"/><rect x="4.5" y="5" width="3" height="14" rx="1"/></symbol>
+  <symbol id="i-seta" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+  <symbol id="i-cima" viewBox="0 0 24 24"><path d="m5 15 7-7 7 7"/></symbol>
+  <symbol id="i-baixo" viewBox="0 0 24 24"><path d="m5 9 7 7 7-7"/></symbol>
+  <symbol id="i-esq" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+  <symbol id="i-energia" viewBox="0 0 24 24"><path d="M12 3v8M6.5 6.8a8 8 0 1 0 11 0"/></symbol>
+  <symbol id="i-lua" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></symbol>
+  <symbol id="i-volta" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.5-5.8M20 3v5h-5"/></symbol>
+  <symbol id="i-cadeado" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/></symbol>
+  <symbol id="i-apaga" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8.5 21h7M4 3l16 16"/></symbol>
+  <symbol id="i-foto" viewBox="0 0 24 24"><path d="M4 8h3.5L9 5.5h6L16.5 8H20a1 1 0 0 1 1 1v9.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13.5" r="3.5"/></symbol>
+  <symbol id="i-grava" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="currentColor"/></symbol>
+  <symbol id="i-fecha" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-mais" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="19" cy="12" r="1.2" fill="currentColor"/></symbol>
+  <symbol id="i-lupa" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></symbol>
+  <symbol id="i-nota" viewBox="0 0 24 24"><path d="M9 18V5.5l10-2V16"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></symbol>
+  <symbol id="i-trofeu" viewBox="0 0 24 24"><path d="M7 4h10v6a5 5 0 0 1-10 0zM7 6H3.5v1.5A3.5 3.5 0 0 0 7 11M17 6h3.5v1.500A3.5 3.5 0 0 1 17 11M12 15v5M8 20h8"/></symbol>
+  <symbol id="i-desce" viewBox="0 0 24 24"><path d="M12 4v12m0 0 5-5m-5 5-5-5M5 20h14"/></symbol>
+</svg>
 
-<section id="telaBib">
-  <header class="topo">
-    <div class="marca"><h1>Biblioteca</h1><span class="sub" id="conta"></span></div>
-    <label class="busca">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-      <input id="busca" type="search" placeholder="Buscar jogo" autocomplete="off" enterkeyhint="search">
-      <button class="limpa" id="limpa" aria-label="Limpar busca">✕</button>
-    </label>
-    <div class="chips" id="chips" role="tablist">
-      <button class="chip" data-aba="todos" aria-pressed="true">Todos</button>
-      <button class="chip" data-aba="instalados" aria-pressed="false">Instalados</button>
-      <button class="chip" data-aba="xbox" aria-pressed="false">Xbox</button>
-      <button class="chip" data-aba="steam" aria-pressed="false">Steam</button>
-      <button class="chip" data-aba="catalogo" aria-pressed="false">Catálogo</button>
+<main>
+  <section id="p-inicio" role="tabpanel" class="aberta">
+    <div class="palco" id="palco"></div>
+    <div class="bloco" id="b-baixando" hidden></div>
+    <div class="bloco" id="b-recentes" hidden><header><h2>Continuar</h2></header><div class="prateleira" id="recentes"></div></div>
+    <div class="bloco" id="b-som" hidden>
+      <header><h2>Som</h2><button class="liga corta" data-a="som" id="saida"></button></header>
+      <div class="volume"><button class="redondo" data-a="mudo" id="mudo" aria-label="Sem som"><svg class="i"><use href="#i-som"/></svg></button>
+        <input class="barra" id="volume" type="range" min="0" max="100" aria-label="Volume do PC"><span class="n num" id="volumeN"></span></div>
+      <div id="musica" style="margin-top:18px"></div>
     </div>
-  </header>
-  <main>
+    <div class="bloco" id="b-fotos" hidden><header><h2>Capturas</h2></header><div class="prateleira fotos" id="fotos"></div></div>
+    <div class="bloco" id="b-trofeus" hidden><header><h2>Conquistas</h2><button class="liga" data-a="conquistas">Ver todas</button></header><div id="trofeus"></div></div>
+  </section>
+
+  <section id="p-jogos" role="tabpanel">
+    <div class="cabeca"><h1>Jogos</h1><span class="cinza num" id="quantos"></span></div>
+    <div class="busca"><svg class="i"><use href="#i-lupa"/></svg><input id="busca" type="search" placeholder="Buscar jogo" autocomplete="off" enterkeyhint="search" aria-label="Buscar jogo"></div>
+    <div class="abas" id="abas" role="tablist"></div>
     <div class="grade" id="grade"></div>
-    <div class="carregando" id="carregando" hidden>Carregando…</div>
-    <div class="vazio" id="vazio" hidden></div>
-    <div class="mais" id="mais"></div>
-  </main>
-</section>
+    <div id="fila" class="bloco" style="margin-top:0" hidden></div>
+    <div id="fim" style="height:1px"></div>
+  </section>
 
-<section id="telaAgora" hidden>
-  <header class="topo"><div class="marca"><h1>Jogando</h1><span class="sub" id="agoraSub"></span></div></header>
-  <main>
-    <div class="agora">
-      <div class="rot2">No PC agora</div>
-      <div class="nomeJogo" id="nomeJogo">—</div>
-      <div class="msg" id="agoraMsg"></div>
-      <div class="duas">
-        <button class="acao" id="btnFoto">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
-          Captura de tela
-        </button>
-        <button class="acao" id="btnGravar">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.5" fill="currentColor"/></svg>
-          <span id="txtGravar">Gravar</span>
-        </button>
+  <section id="p-controle" role="tabpanel">
+    <div class="cabeca"><h1>Controle</h1><button class="liga" data-a="matrix-mais" id="ctlTela"></button></div>
+    <div id="semControle"></div>
+    <div class="controle" id="controles" hidden>
+      <div class="cruz">
+        <button data-b="b"><span class="letra">B</span><small>Voltar</small></button>
+        <button data-b="cima" class="seta" data-repete aria-label="Cima"><svg class="i"><use href="#i-cima"/></svg></button>
+        <button data-b="menu"><svg class="i" style="width:24px;height:26px"><use href="#i-menu"/></svg><small>Menu</small></button>
+        <button data-b="esquerda" class="seta" data-repete aria-label="Esquerda"><svg class="i"><use href="#i-esq"/></svg></button>
+        <button data-b="a" class="ok">OK</button>
+        <button data-b="direita" class="seta" data-repete aria-label="Direita"><svg class="i"><use href="#i-seta"/></svg></button>
+        <button data-b="x"><span class="letra">X</span><small>Opções</small></button>
+        <button data-b="baixo" class="seta" data-repete aria-label="Baixo"><svg class="i"><use href="#i-baixo"/></svg></button>
+        <button data-b="y"><span class="letra">Y</span><small>Buscar</small></button>
       </div>
+      <div class="ombros"><button data-b="lt">LT</button><button data-b="lb">LB</button><button data-b="rb">RB</button><button data-b="rt">RT</button></div>
+      <button class="guia" data-b="guia"><svg class="m" viewBox="0 0 50 50" fill="currentColor" id="guiaM"></svg>Botão Matrix</button>
+      <p class="cinza" style="text-align:center;font-size:14px">Segure o botão Matrix para trocar de aplicativo.</p>
     </div>
-    <div class="secao">Capturas recentes</div>
-    <div class="galeria" id="galeria"></div>
-    <div class="vazio" id="galeriaVazia" hidden>Nenhuma captura ainda.</div>
-  </main>
-</section>
+  </section>
 
-<section id="telaConq" hidden>
-  <header class="topo"><div class="marca"><h1>Conquistas</h1><span class="sub">recentes</span></div></header>
-  <main><div id="conqs"></div><div class="vazio" id="conqVazio" hidden>Nenhuma conquista ainda.<br>As que você desbloquear jogando aparecem aqui.</div></main>
-</section>
+  <section id="p-telas" role="tabpanel">
+    <div class="cabeca"><h1>Telas</h1></div>
+    <div class="mapa" id="mapa"></div>
+    <div class="bloco" id="daTela" style="margin-top:26px"></div>
+    <div class="bloco" id="desligadas" hidden></div>
+  </section>
 
-<section id="telaPc" hidden>
-  <header class="topo">
-    <div class="marca"><h1>PC</h1><span class="sub" id="pcSub"></span></div>
-    <label class="busca">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-      <input id="buscaPc" type="search" placeholder="Filtrar processos" autocomplete="off">
-    </label>
-  </header>
-  <main>
-    <div class="medidores">
-      <div class="med"><div class="ml">CPU</div><div class="mv" id="cpuV">—</div><div class="mb"><i id="cpuB" style="width:0"></i></div></div>
-      <div class="med"><div class="ml">Memória</div><div class="mv" id="memV">—</div><div class="mb"><i id="memB" style="width:0"></i></div></div>
-    </div>
-    <div class="secao" id="secApps">Aplicativos</div><div id="apps"></div>
-    <div class="secao" id="secFundo">Em segundo plano</div><div id="fundo"></div>
-  </main>
-</section>
+  <section id="p-pc" role="tabpanel">
+    <div class="cabeca"><h1>PC</h1><span class="cinza num" id="ligadoHa"></span></div>
+    <div class="bloco" style="margin-top:24px"><div class="pares" id="medidas"></div></div>
+    <div class="bloco"><header><h2>Energia</h2></header><div id="marcada"></div><div class="energias">
+      <button class="bt" data-a="energia" data-v="suspender"><svg class="i"><use href="#i-lua"/></svg>Dormir</button>
+      <button class="bt" data-a="energia" data-v="desligar"><svg class="i"><use href="#i-energia"/></svg>Desligar</button>
+      <button class="bt" data-a="energia" data-v="reiniciar"><svg class="i"><use href="#i-volta"/></svg>Reiniciar</button>
+      <button class="bt" data-a="energia-ja" data-v="apagar_telas"><svg class="i"><use href="#i-apaga"/></svg>Apagar telas</button>
+      <button class="bt" data-a="energia-ja" data-v="acordar_telas"><svg class="i"><use href="#i-telas"/></svg>Acender telas</button>
+      <button class="bt" data-a="energia-ja" data-v="bloquear"><svg class="i"><use href="#i-cadeado"/></svg>Bloquear</button>
+    </div></div>
+    <div class="bloco"><header><h2>Programas abertos</h2><button class="liga" data-a="todos" id="btTodos"></button></header><div id="programas"></div></div>
+  </section>
+</main>
 
-<section id="telaDl" hidden>
-  <header class="topo"><div class="marca"><h1>Downloads</h1><span class="sub" id="dlResumo"></span></div></header>
-  <main><div id="dls"></div><div class="vazio" id="dlVazio" hidden>Nada baixando agora.<br>Escolha um jogo na Biblioteca e toque em Baixar.</div></main>
-</section>
-
-<nav class="abas" role="tablist">
-  <button id="abaBib" role="tab" aria-selected="true">
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/></svg>
-    Biblioteca
-  </button>
-  <button id="abaAgora" role="tab" aria-selected="false">
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6.5" width="19" height="11" rx="5.5"/><path d="M7 10.5v3M5.5 12h3"/><circle cx="16" cy="11" r=".6" fill="currentColor"/><circle cx="17.6" cy="13" r=".6" fill="currentColor"/></svg>
-    Jogando<span class="badge" id="badgeRec" style="background:var(--bad);color:#fff">●</span>
-  </button>
-  <button id="abaDl" role="tab" aria-selected="false">
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 5-5m-5 5-5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
-    Downloads<span class="badge" id="badge"></span>
-  </button>
-  <button id="abaPc" role="tab" aria-selected="false">
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4M7 12l2.5-3 2.5 2 3-4 2 2"/></svg>
-    PC
-  </button>
-  <button id="abaConq" role="tab" aria-selected="false">
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4h8v5a4 4 0 0 1-8 0z"/><path d="M8 6H5v1a3 3 0 0 0 3 3M16 6h3v1a3 3 0 0 1-3 3M12 13v4M8.5 20h7M10 17h4"/></svg>
-    Conquistas
-  </button>
-</nav>
+<nav><div role="tablist" aria-label="Partes">
+  <button role="tab" data-p="inicio" aria-selected="true"><svg class="i"><use href="#i-casa"/></svg>Início</button>
+  <button role="tab" data-p="jogos" aria-selected="false"><svg class="i"><use href="#i-jogos"/></svg>Jogos<span class="conta num" id="conta" hidden></span></button>
+  <button role="tab" data-p="controle" aria-selected="false"><svg class="i"><use href="#i-controle"/></svg>Controle</button>
+  <button role="tab" data-p="telas" aria-selected="false"><svg class="i"><use href="#i-telas"/></svg>Telas</button>
+  <button role="tab" data-p="pc" aria-selected="false"><svg class="i"><use href="#i-pc"/></svg>PC</button>
+</div></nav>
 
 <div class="veu" id="veu"></div>
-<div class="folha" id="folha" role="dialog" aria-modal="true"><div class="pega"></div><div id="folhaCorpo"></div></div>
-<div class="toast" id="toast"></div>
+<div class="folha" id="folha" role="dialog" aria-modal="true" tabindex="-1"><div class="pega"></div><div id="corpo"></div></div>
+<div class="recado" id="recado" role="status"></div>
 
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const estado = { aba: "todos", busca: "", desde: 0, total: 0, carregando: false, fim: false, tela: "bib", jogos: new Map(), pedido: 0 };
+const ic = (n, c = "") => `<svg class="i ${c}" aria-hidden="true"><use href="#i-${n}"/></svg>`;
+// Só mexe na página quando o desenho muda: a rolagem, o foco e as capas ficam como estavam.
+const pinta = (el, html) => { if (el._h !== html) { el._h = html; el.innerHTML = html; return true; } return false; };
+const gb = (n) => (n / 1073741824).toLocaleString("pt-BR", { maximumFractionDigits: 1 }) + " GB";
+const treme = (ms = 8) => { try { navigator.vibrate && navigator.vibrate(ms); } catch {} };
 
-async function api(caminho, corpo) {
-  const op = corpo ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(corpo) } : {};
-  let r;
-  try { r = await fetch(caminho, op); } catch (e) { $("off").style.display = "block"; throw new Error("sem conexão com o Matrix"); }
-  $("off").style.display = "none";
-  const v = await r.json().catch(() => ({ erro: "resposta estranha do Matrix" }));
-  if (!r.ok || v.erro) throw new Error(v.erro || ("erro " + r.status));
-  return v;
-}
-
-let toastT;
-function toast(msg, erro) {
-  const t = $("toast"); t.textContent = msg; t.className = "toast on" + (erro ? " erro" : "");
-  clearTimeout(toastT); toastT = setTimeout(() => (t.className = "toast"), 3200);
-}
-
-function iniciais(t) { return esc((t || "?").split(/\s+/).filter(Boolean).slice(0, 2).map((p) => p[0]).join("").toUpperCase()); }
-function capaHtml(j) {
-  const loja = j.loja ? ` data-loja="/capa-da-loja/${Number(j.loja)}"` : "";
-  const img = j.capa ? `<img loading="lazy" decoding="async" alt="" src="${esc(j.capa)}"${loja} onerror="semCapa(this)">` : "";
-  return `<div class="ini">${iniciais(j.titulo)}</div>${img}`;
-}
-/* O jogo novo da Steam só tem a arte em pé no caminho com hash: o endereço fixo falha, e o
- * Matrix pergunta à loja onde ela está. Falhou de novo, ficam as iniciais. */
-function semCapa(img) {
-  const loja = img.dataset.loja;
-  if (loja) { delete img.dataset.loja; img.src = loja; } else img.remove();
-}
-function estadoHtml(j) {
-  if (j.estado === "instalado") return `<span class="estado inst">Instalado</span>`;
-  if (j.estado === "baixando") return `<span class="estado baix">${j.pct}%</span><span class="barra"><i style="width:${j.pct}%"></i></span>`;
-  return "";
-}
-
-function cartao(j) {
-  const b = document.createElement("button");
-  b.className = "jogo"; b.dataset.i = j.i;
-  b.innerHTML = `<div class="capa">${capaHtml(j)}<span class="selo">${esc(j.fonte)}</span>${estadoHtml(j)}</div><div class="nome">${esc(j.titulo)}</div>`;
-  b.addEventListener("click", () => abrirJogo(j.i));
-  return b;
-}
-
-async function carregar(reiniciar) {
-  if (reiniciar) { estado.desde = 0; estado.fim = false; estado.jogos.clear(); $("grade").innerHTML = ""; window.scrollTo({ top: 0 }); }
-  if (estado.carregando || estado.fim) return;
-  estado.carregando = true;
-  const meu = ++estado.pedido;
-  $("carregando").hidden = false; $("vazio").hidden = true;
+/* ---------- falar com o PC ---------- */
+async function pede(rota, corpo, espera = 15000) {
+  const corta = new AbortController(), t = setTimeout(() => corta.abort(), espera);
   try {
-    const q = new URLSearchParams({ aba: estado.aba, q: estado.busca, desde: estado.desde });
-    const v = await api("/api/lista?" + q);
-    if (meu !== estado.pedido) return;
-    estado.total = v.total;
-    const frag = document.createDocumentFragment();
-    for (const j of v.jogos) { estado.jogos.set(j.i, j); frag.appendChild(cartao(j)); }
-    $("grade").appendChild(frag);
-    estado.desde += v.jogos.length;
-    estado.fim = estado.desde >= v.total || v.jogos.length === 0;
-    $("conta").textContent = v.total === 1 ? "1 jogo" : v.total.toLocaleString("pt-BR") + " jogos";
-    if (v.total === 0) {
-      $("vazio").hidden = false;
-      $("vazio").innerHTML = estado.busca ? `Nada com “${esc(estado.busca)}” aqui.` : "Nenhum jogo nesta aba.";
-    }
-    badge(v.ativos);
-  } catch (e) { if (meu === estado.pedido) toast(e.message, true); }
-  finally { if (meu === estado.pedido) { estado.carregando = false; $("carregando").hidden = true; } }
+    const r = await fetch(rota, corpo === undefined ? { signal: corta.signal } : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(corpo), signal: corta.signal });
+    if (r.status === 401) { location.reload(); return { erro: "Entre de novo" }; }
+    return await r.json().catch(() => ({ erro: "O PC respondeu algo que não entendi" }));
+  } catch { return { erro: "Sem contato com o PC", longe: true }; }
+  finally { clearTimeout(t); }
+}
+// Um pedido de botão: avisa o que aconteceu e atualiza a página.
+async function manda(rota, corpo, espera) {
+  treme();
+  const r = await pede(rota, corpo, espera);
+  if (r.erro) avisa(r.erro, true); else if (r.status) avisa(r.status);
+  ler();
+  return r;
+}
+let tAviso;
+function avisa(texto, ruim = false) {
+  const el = $("recado"); el.textContent = texto; el.className = "recado aberto" + (ruim ? " ruim" : "");
+  clearTimeout(tAviso); tAviso = setTimeout(() => el.className = "recado" + (ruim ? " ruim" : ""), ruim ? 4500 : 2600);
 }
 
-// Atualiza o estado (instalado / %) dos cartões já na tela, sem recarregar a grade.
-async function atualizarCartoes() {
-  if (estado.tela !== "bib" || !estado.desde || document.hidden) return;
-  try {
-    const q = new URLSearchParams({ aba: estado.aba, q: estado.busca, desde: 0, ate: estado.desde });
-    const v = await api("/api/lista?" + q + "&n=" + Math.min(estado.desde, 400));
-    for (const j of v.jogos) {
-      const velho = estado.jogos.get(j.i);
-      if (!velho || velho.estado !== j.estado || velho.pct !== j.pct) {
-        estado.jogos.set(j.i, j);
-        const el = $("grade").querySelector(`.jogo[data-i="${j.i}"]`);
-        if (el) el.replaceWith(cartao(j));
-      }
-    }
-    badge(v.ativos);
-  } catch (e) {}
+/* ---------- o estado ---------- */
+let E = null, longe = 0, parte = "inicio", ultimoRecado = "", tLer;
+const aberto = () => E && (E.matrix === "aberto" || E.matrix === "escondido");
+async function ler() {
+  clearTimeout(tLer);
+  const e = await pede("/api/estado", undefined, 6000);
+  if (e.erro) longe++; else { longe = 0; const antes = E; E = e; mudou(antes); }
+  desenha();
+  clearTimeout(tLer);
+  if (!document.hidden) tLer = setTimeout(ler, longe ? 3000 : E.matrix === "abrindo" || E.matrix === "ocupado" ? 1000 : 2000);
+}
+function mudou(antes) {
+  if (E.recado && E.recado !== ultimoRecado) avisa(E.recado);
+  ultimoRecado = E.recado || "";
+  // O Matrix abriu ou fechou: a biblioteca e o Continuar são outros.
+  const era = antes && (antes.matrix === "aberto" || antes.matrix === "escondido");
+  if (!antes || era !== aberto()) { lerRecentes(); if (antes) { L.lista = []; if (parte === "jogos") lista(true); } }
+  if (antes && antes.agora?.jogo !== E.agora?.jogo) lerRecentes();
+  if (E.teste_de_modo && !modoAberto) perguntaModo(E.teste_de_modo);
 }
 
-new IntersectionObserver((e) => { if (e[0].isIntersecting && estado.tela === "bib") carregar(false); }, { rootMargin: "600px" }).observe($("mais"));
+/* ---------- o palco ---------- */
+const M = [[0,0],[4,0],[0,1],[1,1],[3,1],[4,1],[0,2],[2,2],[4,2],[0,3],[4,3],[0,4],[4,4]];
+const marca = M.map(([x, y], n) => `<i class="${y > 2 ? "base" : ""}" style="--n:${n};left:${x * 20.6}%;top:${y * 20.6}%;width:17.6%;height:17.6%"></i>`).join("");
+$("guiaM").innerHTML = M.map(([x, y]) => `<rect x="${x * 10.3}" y="${y * 10.3}" width="8.8" height="8.8" rx="2"/>`).join("");
 
-let buscaT;
-$("busca").addEventListener("input", (e) => {
-  $("limpa").style.display = e.target.value ? "block" : "none";
-  clearTimeout(buscaT);
-  buscaT = setTimeout(() => { estado.busca = e.target.value.trim(); carregar(true); }, 280);
-});
-$("busca").addEventListener("keydown", (e) => { if (e.key === "Enter") e.target.blur(); });
-$("limpa").addEventListener("click", (e) => { e.preventDefault(); $("busca").value = ""; $("limpa").style.display = "none"; estado.busca = ""; carregar(true); });
-$("chips").addEventListener("click", (e) => {
-  const c = e.target.closest(".chip"); if (!c) return;
-  for (const x of $("chips").children) x.setAttribute("aria-pressed", x === c);
-  estado.aba = c.dataset.aba; carregar(true);
-});
-
-/* ---------- Folha do jogo ---------- */
-function fecharFolha() { $("folha").classList.remove("aberta"); $("veu").classList.remove("aberto"); }
-$("veu").addEventListener("click", fecharFolha);
-let toqueY = null;
-$("folha").addEventListener("touchstart", (e) => { toqueY = $("folha").scrollTop <= 0 ? e.touches[0].clientY : null; }, { passive: true });
-$("folha").addEventListener("touchend", (e) => { if (toqueY !== null && e.changedTouches[0].clientY - toqueY > 80) fecharFolha(); toqueY = null; });
-
-async function abrirJogo(i) {
-  const base = estado.jogos.get(i);
-  desenharFolha(base, true);
-  $("folha").scrollTop = 0;
-  $("folha").classList.add("aberta"); $("veu").classList.add("aberto");
-  try { desenharFolha(await api("/api/jogo?i=" + i), false); }
-  catch (e) { toast(e.message, true); }
-}
-
-function desenharFolha(j, esperando) {
-  if (!j) return;
-  let corpo = `<div class="ficha"><div class="capa">${capaHtml(j)}</div><div><h2>${esc(j.titulo)}</h2><div class="meta">${esc(j.fonte)}${j.estado === "instalado" ? " · instalado" : j.estado === "baixando" ? ` · baixando ${j.pct}%` : ""}</div></div></div>`;
-  if (j.aviso) corpo += `<div class="aviso">${esc(j.aviso)}</div>`;
-  if (esperando) corpo += `<div class="carregando">Carregando…</div>`;
-  else if (j.estado === "instalado") {
-    corpo += `<button class="btn pri grande" id="jogar">Jogar no PC</button>`;
-  } else if (j.estado === "baixando") {
-    corpo += `<button class="btn grande" id="verDl">Ver em Downloads</button>`;
-  } else if (j.opcoes && j.opcoes.length) {
-    corpo += `<div class="secao">Escolha por onde baixar</div>`;
-    j.opcoes.forEach((o, n) => {
-      corpo += `<div class="op"><div class="info"><div class="ot">${esc(o.titulo || o.fonte)}</div><div class="om">${esc([o.fonte, o.tamanho, o.data].filter(Boolean).join(" · "))}</div></div><button class="btn pri" data-op="${n}">Baixar</button></div>`;
-    });
-  } else if (j.pode_baixar) {
-    corpo += `<button class="btn pri grande" id="baixar">Baixar</button>`;
-  } else if (j.estado !== "instalado" && !j.aviso) {
-    corpo += `<div class="aviso">Este jogo não tem por onde baixar pelo Matrix.</div>`;
-  }
-  $("folhaCorpo").innerHTML = corpo;
-  const b = $("baixar"); if (b) b.addEventListener("click", () => baixar(j, null, b));
-  const jg = $("jogar"); if (jg) jg.addEventListener("click", () => jogar(j, jg));
-  const v = $("verDl"); if (v) v.addEventListener("click", () => { fecharFolha(); irPara("dl"); });
-  $("folhaCorpo").querySelectorAll("[data-op]").forEach((btn) => btn.addEventListener("click", () => baixar(j, j.opcoes[+btn.dataset.op].uri, btn)));
-}
-
-async function baixar(j, uri, botao) {
-  botao.disabled = true; botao.textContent = "Pedindo…";
-  try {
-    const v = await api("/api/baixar", { i: j.i, titulo: j.titulo, uri });
-    toast(v.status || "Download pedido");
-    fecharFolha(); irPara("dl");
-  } catch (e) { toast(e.message, true); botao.disabled = false; botao.textContent = "Baixar"; }
-}
-
-async function jogar(j, botao) {
-  botao.disabled = true; botao.textContent = "Abrindo…";
-  try {
-    const v = await api("/api/jogar", { i: j.i, titulo: j.titulo });
-    toast(v.status || "Abrindo no PC");
-    fecharFolha(); irPara("agora");
-  } catch (e) { toast(e.message, true); botao.disabled = false; botao.textContent = "Jogar no PC"; }
-}
-
-/* ---------- Jogando: captura e gravação ---------- */
-function quandoTexto(ms) {
-  const d = (Date.now() - ms) / 1000;
-  if (d < 60) return "agora";
-  if (d < 3600) return `há ${Math.floor(d / 60)} min`;
-  if (d < 86400) return `há ${Math.floor(d / 3600)} h`;
-  if (d < 86400 * 7) { const n = Math.floor(d / 86400); return n === 1 ? "ontem" : `há ${n} dias`; }
-  return new Date(ms).toLocaleDateString("pt-BR", { day: "2-digit", month: "short" });
-}
-function tamanhoTexto(b) { return b >= 1e9 ? (b / 1e9).toFixed(1).replace(".", ",") + " GB" : Math.max(1, Math.round(b / 1e6)) + " MB"; }
-
-let agoraEstado = { jogo: null, gravando: false };
-function desenharAgora(v) {
-  agoraEstado = v;
-  $("nomeJogo").textContent = v.jogo || "Nenhum jogo aberto";
-  $("agoraMsg").innerHTML = v.gravando ? `<span class="ponto"></span> Gravando` : esc(v.mensagem || (v.jogo ? "" : "Abra um jogo pela Biblioteca para capturar."));
-  $("btnFoto").disabled = !v.jogo || v.ocupado;
-  $("btnGravar").disabled = (!v.jogo && !v.gravando) || (v.ocupado && !v.gravando);
-  $("btnGravar").classList.toggle("gravando", !!v.gravando);
-  $("txtGravar").textContent = v.gravando ? "Parar gravação" : "Gravar";
-  $("badgeRec").style.display = v.gravando ? "flex" : "none";
-}
-async function puxarAgora() { try { desenharAgora(await api("/api/agora")); } catch (e) {} }
-async function puxarCapturas() {
-  try {
-    const v = await api("/api/capturas");
-    $("galeriaVazia").hidden = v.capturas.length > 0;
-    $("galeria").innerHTML = v.capturas.map((c) => c.tipo === "imagem"
-      ? `<a href="/captura/${esc(c.nome)}" target="_blank" rel="noopener"><img loading="lazy" alt="Captura ${esc(quandoTexto(c.quando))}" src="/miniatura/${esc(c.nome)}"></a>`
-      : `<a href="/captura/${esc(c.nome)}" download><span class="vid"><span style="text-align:center"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg><br>${esc(tamanhoTexto(c.tamanho))}</span></span></a>`).join("");
-  } catch (e) {}
-}
-async function capturar(gravar, botao) {
-  botao.disabled = true;
-  try {
-    const v = await api("/api/capturar", { gravar });
-    toast(v.status || "Pronto");
-    setTimeout(() => { puxarAgora(); puxarCapturas(); }, gravar ? 600 : 1800);
-  } catch (e) { toast(e.message, true); }
-  finally { setTimeout(puxarAgora, 300); }
-}
-$("btnFoto").addEventListener("click", () => capturar(false, $("btnFoto")));
-$("btnGravar").addEventListener("click", () => capturar(true, $("btnGravar")));
-
-/* ---------- Conquistas recentes ---------- */
-async function puxarConquistas() {
-  try {
-    const v = await api("/api/conquistas");
-    $("conqVazio").hidden = v.conquistas.length > 0;
-    $("conqs").innerHTML = v.conquistas.map((c) => `<div class="cq">
-      <div class="ic">${c.icone ? `<img loading="lazy" alt="" src="${esc(c.icone)}" onerror="this.remove()">` : ""}<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="position:absolute;z-index:-1"><path d="M8 4h8v5a4 4 0 0 1-8 0z"/><path d="M12 13v4M8.5 20h7"/></svg></div>
-      <div class="info"><div class="ct">${esc(c.titulo)}</div>${c.descricao ? `<div class="cd">${esc(c.descricao)}</div>` : ""}
-      <div class="cm">${esc([c.jogo, c.origem, quandoTexto(c.quando)].filter(Boolean).join(" · "))}</div></div>
-      ${c.gamerscore ? `<span class="gs">${c.gamerscore} G</span>` : ""}</div>`).join("");
-  } catch (e) {}
-}
-
-/* ---------- PC: gerenciador de tarefas ---------- */
-const pcAbertos = new Set();
-let pcUltimo = null;
-function memTexto(b) { return b >= 1e9 ? (b / 1e9).toFixed(1).replace(".", ",") + " GB" : Math.round(b / 1e6) + " MB"; }
-function linhaPc(g) {
-  const sub = g.titulo && g.titulo !== g.nome ? g.titulo : g.exe + (g.quantos > 1 ? ` · ${g.quantos} processos` : "");
-  const cpu = g.cpu.toFixed(1).replace(".", ",");
-  return `<div class="pr${pcAbertos.has(g.exe) ? " aberto" : ""}" data-exe="${esc(g.exe)}">
-    <button class="abrirPr"><div class="pn"><div class="pt">${esc(g.nome)}</div><div class="ps">${esc(sub)}</div></div>
-    <div class="pv"><b class="${g.cpu >= 20 ? "quente" : ""}">${cpu}%</b><br>${memTexto(g.memoria)}</div></button>
-    <div class="mais2"><span>${g.protegido ? "Do Windows ou do Matrix: não dá para encerrar daqui." : esc(g.exe) + (g.quantos > 1 ? ` · ${g.quantos} processos` : "")}</span>
-    ${g.protegido ? "" : `<button class="btn encerrar" data-encerrar="${esc(g.exe)}">Encerrar</button>`}</div></div>`;
-}
-function desenharPc() {
-  const v = pcUltimo; if (!v) return;
-  $("cpuV").textContent = v.cpu.toFixed(0) + "%"; $("cpuB").style.width = v.cpu + "%";
-  const usada = v.memoria_usada, total = v.memoria_total || 1;
-  $("memV").innerHTML = `${(usada / 1e9).toFixed(1).replace(".", ",")} <small>de ${(total / 1e9).toFixed(0)} GB</small>`;
-  $("memB").style.width = (usada / total * 100) + "%";
-  $("pcSub").textContent = v.quantos + " processos";
-  const f = $("buscaPc").value.trim().toLowerCase();
-  const ok = (g) => !f || (g.nome + " " + g.exe + " " + g.titulo).toLowerCase().includes(f);
-  const apps = v.processos.filter((g) => g.app && ok(g)), fundo = v.processos.filter((g) => !g.app && ok(g));
-  $("secApps").textContent = `Aplicativos (${apps.length})`; $("secFundo").textContent = `Em segundo plano (${fundo.length})`;
-  $("apps").innerHTML = apps.map(linhaPc).join("");
-  $("fundo").innerHTML = fundo.map(linhaPc).join("");
-}
-async function puxarPc() { try { pcUltimo = await api("/api/processos"); desenharPc(); } catch (e) {} }
-$("buscaPc").addEventListener("input", desenharPc);
-$("telaPc").addEventListener("click", async (e) => {
-  const enc = e.target.closest("[data-encerrar]");
-  if (enc) {
-    const exe = enc.dataset.encerrar, g = pcUltimo.processos.find((x) => x.exe === exe);
-    if (!g || !confirm(`Encerrar ${g.nome}${g.quantos > 1 ? ` (${g.quantos} processos)` : ""}?\nO que não foi salvo nele se perde.`)) return;
-    enc.disabled = true; enc.textContent = "Encerrando…";
-    try { const v = await api("/api/encerrar", { exe, pids: g.pids }); toast(v.status); pcAbertos.delete(exe); setTimeout(puxarPc, 500); }
-    catch (err) { toast(err.message, true); enc.disabled = false; enc.textContent = "Encerrar"; }
+function palco() {
+  const p = $("palco"), a = E?.agora || {}, s = longe > 1 ? "longe" : E?.matrix;
+  if (!s) return;
+  const onde = `<div class="onde"><b class="corta">${esc(E?.pc || "Matrix")}</b><span class="corta">${s === "longe" ? "" : esc(E.tela)}</span></div>`;
+  if (s !== "longe" && a.jogo) {
+    p.className = "palco jogo";
+    const capa = a.capa?.capa || "";
+    pinta(p, `<div class="arte">${capa ? `<img src="${esc(capa)}" alt="">` : ""}</div>${onde}
+      <div class="diz">${a.gravando ? `<p class="gravando">Gravando</p>` : ""}<h1>${esc(a.jogo)}</h1><p>Aberto agora</p>
+      <div class="fila"><button class="bt luz" data-p="controle">${ic("controle")}Controle</button>
+      <button class="bt" data-a="foto" ${a.ocupado ? "disabled" : ""}>${ic("foto")}Capturar</button>
+      <button class="bt" data-a="gravar">${ic("grava")}${a.gravando ? "Parar" : "Gravar"}</button>
+      <button class="bt" data-a="fechar-jogo">${ic("fecha")}Fechar</button></div></div>`);
     return;
   }
-  const linha = e.target.closest(".abrirPr");
-  if (linha) {
-    const pr = linha.closest(".pr"), exe = pr.dataset.exe;
-    if (pcAbertos.has(exe)) pcAbertos.delete(exe); else pcAbertos.add(exe);
-    pr.classList.toggle("aberto");
+  const tela = esc(E?.tela || "tela");
+  const v = {
+    longe: ["", "Sem contato com o PC", "Ele está desligado, dormindo ou em outra rede. Continuo tentando.", ""],
+    fechado: ["", "Matrix desligado", `Ligue daqui: ele abre em ${tela}.`, `<button class="bt luz largo" data-a="ligar">${ic("energia")}Ligar o Matrix</button>`],
+    abrindo: ["ligando", "Ligando o Matrix", "Leva alguns segundos.", ""],
+    ocupado: ["ligando", "O Matrix está abrindo", "Assim que responder, aparece aqui.", ""],
+    escondido: ["meia", "Matrix em segundo plano", "Aberto no PC e fora da tela.", `<button class="bt luz" data-a="mostrar">Mostrar em ${tela}</button><button class="bt" data-a="matrix-mais" aria-label="Mais">${ic("mais")}</button>`],
+    aberto: ["acesa", "Matrix ligado", `Na tela ${tela}.`, `<button class="bt luz" data-p="controle">${ic("controle")}Controle</button><button class="bt" data-a="esconder">Esconder</button><button class="bt" data-a="matrix-mais" aria-label="Mais">${ic("mais")}</button>`],
+  }[s];
+  p.className = "palco";
+  const liga = s === "fechado" ? `data-a="ligar"` : s === "escondido" ? `data-a="mostrar"` : "disabled style=\"opacity:1\"";
+  pinta(p, `${onde}<button class="marca ${v[0]}" ${liga} aria-label="${v[1]}"><span>${marca}</span></button>
+    <div class="diz"><h1>${v[1]}</h1><p>${v[2]}</p><div class="fila" style="min-height:50px">${v[3]}</div></div>`);
+}
+
+/* ---------- som e música ---------- */
+let mexendo = 0;
+function enche(el, v) { el.value = v; el.style.setProperty("--v", v + "%"); }
+// Enquanto o dedo anda, manda só o último valor, um pedido por vez.
+function deslizar(el, corpo, depois) {
+  let quer = null, indo = false;
+  const vai = async () => { if (indo || quer === null) return; indo = true; const v = quer; quer = null; const r = await pede("/api/som", { ...corpo, volume: v }); indo = false; if (r.erro) avisa(r.erro, true); vai(); };
+  el.addEventListener("input", () => { mexendo = Date.now(); el.style.setProperty("--v", el.value + "%"); el.classList.remove("mudo"); depois && depois(+el.value); quer = +el.value; vai(); });
+}
+deslizar($("volume"), {}, (v) => $("volumeN").textContent = v);
+function somNoInicio() {
+  const s = E.som; $("b-som").hidden = !s.tem && !E.musica;
+  $("saida").textContent = s.saida;
+  if (Date.now() - mexendo > 1200) { enche($("volume"), s.volume); $("volumeN").textContent = s.volume; $("volume").classList.toggle("mudo", s.mudo); }
+  pinta($("mudo"), ic(s.mudo ? "mudo" : "som")); $("mudo").setAttribute("aria-pressed", s.mudo);
+  const m = E.musica;
+  pinta($("musica"), !m ? "" : `<div class="musica">${m.arte ? `<img class="disco" alt="" src="/api/musica/arte?k=${m.chave}">` : `<span class="disco">${ic("nota")}</span>`}
+    <div style="min-width:0"><b class="corta" style="display:block">${esc(m.titulo)}</b><span class="corta cinza" style="display:block">${esc(m.artista)}</span></div>
+    <div class="botoes"><button class="redondo" data-a="musica" data-v="anterior" aria-label="Faixa anterior">${ic("anterior", "cheio")}</button>
+    <button class="redondo" data-a="musica" data-v="alternar" aria-label="${m.tocando ? "Pausar" : "Tocar"}">${ic(m.tocando ? "pausa" : "toca", "cheio")}</button>
+    <button class="redondo" data-a="musica" data-v="proxima" aria-label="Próxima faixa">${ic("proxima", "cheio")}</button></div></div>`);
+}
+async function folhaSom() {
+  const s = await pede("/api/som"); if (s.erro) return avisa(s.erro, true);
+  abre(`<h2>Som</h2><h3>Onde sai</h3>${s.saidas.map((o) => `<button class="linha" data-a="saida" data-v="${esc(o.id)}"><i class="celula ${o.atual ? "acesa" : ""}"></i><span class="t"><b>${esc(o.nome)}</b></span></button>`).join("")}
+    ${s.programas.length ? `<h3>Cada programa</h3>` + s.programas.map((p) => `<div style="padding:10px 0"><div style="display:flex;justify-content:space-between;align-items:center;gap:12px"><b class="corta">${esc(p.nome)}</b>
+      <button class="redondo" data-a="mudo-de" data-v="${esc(p.exe)}" data-m="${p.mudo ? 1 : ""}" aria-label="Sem som em ${esc(p.nome)}">${ic(p.mudo ? "mudo" : "som")}</button></div>
+      <input class="barra baixa ${p.mudo ? "mudo" : ""}" type="range" min="0" max="100" value="${p.volume}" style="--v:${p.volume}%" data-programa="${esc(p.exe)}" aria-label="Volume de ${esc(p.nome)}"></div>`).join("") : ""}
+    ${s.mic ? `<h3>Microfone</h3><div style="display:flex;justify-content:space-between;align-items:center;gap:12px"><span class="corta cinza">${esc(s.mic.nome)}</span>
+      <button class="redondo" data-a="mudo-mic" data-m="${s.mic.mudo ? 1 : ""}" aria-label="Microfone mudo">${ic(s.mic.mudo ? "micmudo" : "mic")}</button></div>
+      <input class="barra baixa ${s.mic.mudo ? "mudo" : ""}" type="range" min="0" max="100" value="${s.mic.nivel}" style="--v:${s.mic.nivel}%" id="nivelMic" aria-label="Nível do microfone">` : ""}`);
+  $("corpo").querySelectorAll("[data-programa]").forEach((el) => deslizar(el, { programa: el.dataset.programa }));
+  if ($("nivelMic")) deslizar($("nivelMic"), { mic: true });
+}
+
+/* ---------- jogos ---------- */
+const TEMPERAS = ["#16323a", "#2b2440", "#3a2a18", "#17351f", "#3a1c22", "#1d2b45", "#33301a", "#122f2c"];
+const tempera = (t) => TEMPERAS[[...t].reduce((h, c) => (h * 31 + c.codePointAt(0)) >>> 0, 7) % TEMPERAS.length];
+function cartao(j) {
+  const arte = j.capa ? `<img loading="lazy" decoding="async" alt="" src="${esc(j.capa)}" data-loja="${j.loja || 0}">` : "";
+  return `<button class="capa ${j.estado ? "" : "longe"}" data-a="jogo" data-i="${j.i}"><span class="q" style="--tempera:${tempera(j.titulo)}"><b>${esc(j.titulo)}</b>${arte}
+    ${j.guardado ? `<span class="selo">No SSD</span>` : ""}${j.estado === "baixando" ? `<span class="fio"><i style="width:${j.pct}%"></i></span>` : ""}</span><span class="nome">${esc(j.titulo)}</span></button>`;
+}
+// A capa que não abre no endereço fixo vai pela loja; sem nenhuma, fica o nome escrito.
+document.addEventListener("error", (ev) => {
+  const im = ev.target; if (im.tagName !== "IMG") return;
+  if (+im.dataset.loja) { im.src = "/capa-da-loja/" + im.dataset.loja; im.dataset.loja = 0; } else im.remove();
+}, true);
+document.addEventListener("load", (ev) => { if (ev.target.tagName === "IMG") ev.target.classList.add("veio"); }, true);
+
+const L = { aba: "todos", q: "", lista: [], total: 0, indo: false, vez: 0 };
+const ABAS = [["todos", "Minha biblioteca"], ["instalados", "Instalados"], ["downloads", "Downloads"], ["catalogo", "Catálogo"], ["xbox", "Xbox"], ["steam", "Steam"]];
+const jogos = new Map();
+function abasDosJogos() { pinta($("abas"), ABAS.map(([k, n]) => `<button role="tab" data-a="aba" data-v="${k}" aria-selected="${k === L.aba}">${n}</button>`).join("")); }
+async function lerRecentes() {
+  const r = await pede("/api/lista?aba=recentes&n=14");
+  const l = r.jogos || []; l.forEach((j) => jogos.set(j.i, j));
+  $("b-recentes").hidden = !l.length; pinta($("recentes"), l.map(cartao).join(""));
+}
+async function lista(doZero) {
+  if (L.aba === "downloads") return downloads();
+  $("fila").hidden = true; $("grade").hidden = false;
+  if (L.indo && !doZero) return;
+  if (doZero) { L.lista = []; L.total = 0; }
+  const vez = ++L.vez; L.indo = true;
+  const r = await pede(`/api/lista?aba=${L.aba}&q=${encodeURIComponent(L.q)}&desde=${L.lista.length}&n=60`);
+  if (vez !== L.vez) return;
+  L.indo = false;
+  if (r.erro) { pinta($("grade"), ""); return vazio("Não deu para ler os jogos", r.erro); }
+  r.jogos.forEach((j) => jogos.set(j.i, j));
+  L.lista.push(...r.jogos); L.total = r.total;
+  $("quantos").textContent = L.total ? L.total.toLocaleString("pt-BR") : "";
+  if (!L.lista.length) {
+    if (r.guardada && L.aba === "catalogo") return vazio("O catálogo precisa do Matrix aberto", "Ligue para escolher e baixar jogos.", true);
+    if (r.guardada && !L.q) return vazio("Ainda não conheço seus jogos", "Ligue o Matrix uma vez, e eles ficam aqui mesmo com ele fechado.", true);
+    return vazio(L.q ? "Nada com esse nome" : "Nenhum jogo aqui", L.q ? "Tente outra palavra ou outra aba." : "Os jogos aparecem aqui quando o Matrix os achar.");
   }
+  if (doZero) { $("grade")._h = null; pinta($("grade"), L.lista.map(cartao).join("")); }
+  else $("grade").insertAdjacentHTML("beforeend", r.jogos.map(cartao).join(""));
+  if (L.lista.length < L.total && perto()) lista(false);
+}
+function vazio(t, s, liga) { $("grade")._h = null; pinta($("grade"), `<div class="vazio" style="grid-column:1/-1"><h2>${t}</h2><p>${esc(s)}</p>${liga ? `<button class="bt luz" data-a="ligar">${ic("energia")}Ligar o Matrix</button>` : ""}</div>`); }
+const perto = () => parte === "jogos" && $("fim").getBoundingClientRect().top < innerHeight + 700;
+addEventListener("scroll", () => { if (L.aba !== "downloads" && !L.indo && L.lista.length < L.total && perto()) lista(false); }, { passive: true });
+let tBusca;
+$("busca").addEventListener("input", (ev) => { clearTimeout(tBusca); tBusca = setTimeout(() => { L.q = ev.target.value.trim(); if (L.aba === "downloads") L.aba = "todos"; abasDosJogos(); lista(true); }, 220); });
+$("busca").addEventListener("keydown", (ev) => { if (ev.key === "Enter") ev.target.blur(); });
+
+// O que o botão principal faz em cada estado da fila (os rótulos são os do Matrix).
+const daFila = (r) => ({ PAUSADA: "Retomar", PRONTA: "Tirar da lista", INSTALADO: "Tirar da lista", "ENTREGUE AO SISTEMA": "Tirar da lista", DESCOMPACTANDO: "", INSTALANDO: "",
+  BAIXANDO: "Pausar", "NA FILA": "Pausar", CONFERINDO: "Pausar", "BUSCANDO O TORRENT": "Pausar", "PREPARANDO NO REAL-DEBRID": "Pausar" }[r] ?? "Tentar de novo");
+const minusculo = (r) => r === "PREPARANDO NO REAL-DEBRID" ? "Preparando no Real-Debrid" : r[0] + r.slice(1).toLowerCase();
+let tFila;
+async function downloads() {
+  clearTimeout(tFila);
+  if (parte !== "jogos" || L.aba !== "downloads") return;
+  $("grade").hidden = true; $("fila").hidden = false; $("quantos").textContent = "";
+  const r = await pede("/api/downloads"), l = r.downloads || [];
+  if (L.aba !== "downloads") return;
+  pinta($("fila"), !l.length ? `<div class="vazio"><h2>Nada baixando</h2><p>${r.guardada ? "A fila anda com o Matrix aberto." : "Escolha um jogo no Catálogo para baixar."}</p>${r.guardada ? `<button class="bt luz" data-a="ligar">${ic("energia")}Ligar o Matrix</button>` : ""}</div>`
+    : l.map((d) => `<div style="padding:16px 0;border-bottom:1px solid var(--fio)"><b style="display:block">${esc(d.titulo)}</b>
+      <span class="cinza num" style="font-size:14px">${esc([minusculo(d.rotulo || "Baixando"), d.percentual, d.tamanho, d.velocidade, d.falta].filter(Boolean).join(" · "))}</span>${d.motivo ? `<span style="display:block;font-size:14px;color:var(--${d.cor === 2 ? "ruim" : "cinza"})">${esc(d.motivo)}</span>` : ""}
+      <div class="fio"><i style="width:${(d.fracao * 100).toFixed(1)}%;background:var(--${["luz", "luz", "ruim"][d.cor] || "cinza"})"></i></div>
+      <div class="fila igual" style="margin-top:14px">${daFila(d.rotulo) ? `<button class="bt" data-a="dl" data-v="${esc(d.id)}">${daFila(d.rotulo)}</button>` : ""}${d.cor === 1 ? "" : `<button class="bt" data-a="dl-cancelar" data-v="${esc(d.id)}" data-t="${esc(d.titulo)}">Cancelar</button>`}</div></div>`).join(""));
+  if (!document.hidden) tFila = setTimeout(downloads, 2000);
+}
+
+async function folhaJogo(i) {
+  let j = jogos.get(i); if (!j) return;
+  const monta = (j) => {
+    const abertoAgora = E?.agora?.jogo === j.titulo, desligado = !aberto();
+    const b = abertoAgora ? `<button class="bt luz largo" data-a="mostrar">Voltar para o jogo</button>`
+      : j.estado === "instalado" ? `<button class="bt luz largo" data-a="jogar" data-i="${j.i}">${ic("toca", "cheio")}${j.guardado ? "Voltar de onde parou" : desligado ? "Ligar e jogar" : "Jogar no PC"}</button>`
+      : j.estado === "baixando" ? `<button class="bt largo" data-a="ver-fila">Ver o download</button>`
+      : j.pode_baixar && !j.opcoes && !desligado ? `<button class="bt luz largo" data-a="baixar" data-i="${j.i}">${ic("desce")}Baixar</button>` : "";
+    const op = (j.opcoes || []).map((o, n) => `<button class="linha" data-a="baixar" data-i="${j.i}" data-n="${n}"><span class="t"><b style="overflow-wrap:anywhere">${esc(o.titulo)}</b><small>${esc([o.tamanho, o.fonte, o.data && o.data.split("-").reverse().join("/")].filter(Boolean).join(" · "))}</small></span>${ic("desce")}</button>`).join("");
+    const nota = j.guardado ? "Parado no SSD pelo quick resume." : desligado && j.estado === "instalado" ? "O Matrix abre primeiro e já entra no jogo." : "";
+    return `<div class="ficha"><div class="capa"><span class="q" style="--tempera:${tempera(j.titulo)}"><b>${esc(j.titulo)}</b>${j.capa ? `<img alt="" src="${esc(j.capa)}" data-loja="${j.loja || 0}">` : ""}</span></div>
+      <div><h2>${esc(j.titulo)}</h2><p class="cinza" style="margin-top:8px">${esc(j.fonte)}${j.estado === "instalado" ? ", instalado" : ""}</p></div></div>
+      ${nota ? `<p>${nota}</p>` : ""}${b ? `<div class="fila">${b}</div>` : ""}${op ? `<h3>Escolha a versão</h3>${op}` : ""}`;
+  };
+  abre(monta(j));
+  const vez = folhaVez, c = await pede("/api/jogo?i=" + i);
+  if (!c.erro && c.titulo === j.titulo && vez === folhaVez) { jogos.set(i, c); if (JSON.stringify(c) !== JSON.stringify(j)) $("corpo").innerHTML = monta(c); }
+}
+
+/* ---------- controle ---------- */
+function controle() {
+  const pode = aberto(); $("controles").hidden = !pode;
+  $("ctlTela").textContent = pode ? E.tela : "";
+  pinta($("semControle"), pode ? "" : longe > 1 ? `<div class="vazio"><h2>Sem contato com o PC</h2><p>O controle volta quando ele responder.</p></div>`
+    : E?.matrix === "fechado" ? `<div class="vazio"><h2>O Matrix está desligado</h2><p>Ligue para comandar daqui.</p><button class="bt luz" data-a="ligar">${ic("energia")}Ligar o Matrix</button></div>` : `<div class="vazio"><h2>O Matrix está abrindo</h2></div>`);
+}
+// Os toques vão na ordem, um atrás do outro: dois juntos poderiam chegar trocados.
+let toques = Promise.resolve(), naFila = 0;
+function toque(botao) { if (naFila > 6) return; naFila++; toques = toques.then(() => pede("/api/botao", { botao }, 4000)).then((r) => { naFila--; if (r.erro) avisa(r.erro, true); }); }
+for (const b of document.querySelectorAll("[data-b]")) {
+  let t, segurou;
+  const solta = () => { clearTimeout(t); clearInterval(t); b.classList.remove("dentro"); };
+  b.addEventListener("pointerdown", (ev) => {
+    if (ev.button) return;
+    ev.preventDefault(); b.setPointerCapture(ev.pointerId); treme(12); b.classList.add("dentro"); segurou = false;
+    const n = b.dataset.b;
+    if (n === "guia") { t = setTimeout(() => { segurou = true; treme(30); toque("guia_segurado"); solta(); }, 550); return; }
+    toque(n);
+    if ("repete" in b.dataset) t = setTimeout(() => { t = setInterval(() => toque(n), 110); }, 380);
+  });
+  b.addEventListener("pointerup", () => { if (b.dataset.b === "guia" && !segurou && b.classList.contains("dentro")) toque("guia"); solta(); });
+  b.addEventListener("pointercancel", solta);
+  b.addEventListener("contextmenu", (ev) => ev.preventDefault());
+  // Pelo teclado (ou leitor de tela) não há ponteiro: vale o clique.
+  b.addEventListener("click", (ev) => { if (ev.detail === 0) toque(b.dataset.b); });
+}
+
+/* ---------- telas ---------- */
+let T = null, telaSel = "", tTelas;
+async function lerTelas() {
+  clearTimeout(tTelas);
+  if (parte !== "telas") return;
+  const r = await pede("/api/telas"); if (!r.erro) { T = r; desenhaTelas(); }
+  if (!document.hidden) tTelas = setTimeout(lerTelas, 3500);
+}
+function desenhaTelas() {
+  const on = T.telas.filter((t) => t.ligada), off = T.telas.filter((t) => !t.ligada);
+  if (!on.some((t) => t.id === telaSel)) telaSel = (on.find((t) => t.console) || on[0] || {}).id || "";
+  // O arranjo inteiro cabe na largura, sem passar de uma altura boa de tocar.
+  const x0 = Math.min(...on.map((t) => t.x)), y0 = Math.min(...on.map((t) => t.y)), w = Math.max(...on.map((t) => t.x + t.w)) - x0, h = Math.max(...on.map((t) => t.y + t.h)) - y0;
+  const larg = $("mapa").clientWidth, k = Math.min(larg / w, (on.length > 1 ? 230 : 210) / h), sobra = (larg - w * k) / 2, f = 3;
+  $("mapa").style.height = h * k + "px";
+  pinta($("mapa"), on.map((t) => `<button class="tela ${t.w * k < 96 ? "fina" : t.h * k < 76 ? "baixa" : ""} ${t.console ? "console" : ""} ${t.id === telaSel ? "escolhida" : ""}" data-a="tela-sel" data-v="${esc(t.id)}" aria-pressed="${t.id === telaSel}"
+    style="left:${(sobra + (t.x - x0) * k + f).toFixed(1)}px;top:${((t.y - y0) * k + f).toFixed(1)}px;width:${(t.w * k - 2 * f).toFixed(1)}px;height:${(t.h * k - 2 * f).toFixed(1)}px"><b>${esc(t.nome)}</b><small class="num">${t.w} × ${t.h}<br>${t.hz} Hz</small>${t.console ? `<i class="celula acesa"></i>` : ""}</button>`).join(""));
+  const t = on.find((t) => t.id === telaSel);
+  pinta($("daTela"), !t ? "" : `<h2 style="font-size:22px">${esc(t.nome)}</h2>
+    <p class="cinza" style="margin-top:4px">${[t.console && "O Matrix usa esta tela", t.principal && "principal do Windows", t.duplicada && "imagem duplicada"].filter(Boolean).join(", ") || "Ligada, sem o Matrix"}</p>
+    ${t.console ? "" : `<button class="bt luz largo" style="margin-top:18px" data-a="tela" data-v="matrix">Usar no Matrix</button>`}
+    <div style="margin-top:14px">
+    ${t.hdr == null ? "" : `<button class="linha" role="switch" aria-checked="${t.hdr}" data-a="hdr"><span class="t"><b>HDR</b></span><i class="chave"></i></button>`}
+    <button class="linha" data-a="modos"><span class="t"><b>Resolução</b><small class="num">${t.w} × ${t.h}, ${t.hz} Hz</small></span>${ic("seta")}</button>
+    ${t.principal ? "" : `<button class="linha" data-a="tela" data-v="principal"><span class="t"><b>Tornar a principal do Windows</b></span></button>`}
+    ${on.length > 1 ? `<button class="linha" data-a="tela-so"><span class="t"><b>Ficar só com esta</b><small>As outras desligam.</small></span></button>` : ""}
+    ${on.length > 1 && !t.console ? `<button class="linha" data-a="tela" data-v="desligar"><span class="t"><b>Desligar esta tela</b></span></button>` : ""}</div>`);
+  $("desligadas").hidden = !off.length;
+  pinta($("desligadas"), `<header><h2>Desligadas</h2></header>` + off.map((t) => `<div class="linha"><i class="celula"></i><span class="t"><b>${esc(t.nome)}</b><small>${t.ausente ? "O Windows não enxerga. Ligue no botão dela." : t.escolhida ? "A tela do Matrix, quando ligar" : "No cabo, pronta para ligar"}</small></span>
+    ${t.ausente ? "" : `<button class="bt" data-a="tela-ligar" data-v="${esc(t.id)}">Ligar</button>`}</div>`).join(""));
+}
+async function mudaTela(corpo) { avisa("Trocando"); await manda("/api/tela", { id: telaSel, ...corpo }, 25000); lerTelas(); }
+async function folhaModos() {
+  const r = await pede("/api/modos?id=" + encodeURIComponent(telaSel)); if (r.erro) return avisa(r.erro, true);
+  const por = new Map(); r.modos.forEach((m) => { const k = m.w + " × " + m.h; por.has(k) || por.set(k, []); por.get(k).push(m); });
+  abre(`<h2>Resolução</h2><p>A tela testa por 15 segundos e volta sozinha se você não confirmar.</p>` + [...por].map(([k, l]) => `<h3 class="num">${k}</h3><div class="hz">${l.map((m) =>
+    `<button class="bt num ${m.w === r.atual.w && m.h === r.atual.h && m.hz === r.atual.hz ? "atual" : ""}" data-a="modo" data-v="${m.w},${m.h},${m.hz}">${m.hz} Hz</button>`).join("")}</div>`).join(""));
+}
+let modoAberto = null;
+function perguntaModo(s) {
+  let falta = s; clearInterval(modoAberto);
+  abre(`<h2>Manter esta resolução?</h2><p>Se não der para ver a tela, ela volta sozinha em <b class="num" id="falta">${falta}</b>&nbsp;s.</p><div class="fila"><button class="bt" data-a="modo-nao">Voltar</button><button class="bt luz" data-a="modo-sim">Manter</button></div>`);
+  modoAberto = setInterval(() => { falta--; if ($("falta")) $("falta").textContent = Math.max(falta, 0); if (falta <= 0) { fimDoModo(); lerTelas(); } }, 1000);
+}
+function fimDoModo() { clearInterval(modoAberto); modoAberto = null; fecha(); }
+
+/* ---------- pc ---------- */
+const NOMES = { suspender: "dormir", desligar: "desligar", reiniciar: "reiniciar" };
+const tempo = (s) => s >= 86400 ? `${Math.floor(s / 86400)} d ${Math.floor(s % 86400 / 3600)} h` : s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor(s % 3600 / 60)} min` : `${Math.max(1, Math.ceil(s / 60))} min`;
+function pc() {
+  $("ligadoHa").textContent = "Ligado há " + tempo(E.ligado_ha);
+  const uma = (n, v, pct, det) => `<div class="medidor"><span>${n}<span class="cinza num" style="display:block;font-size:14px">${det}</span></span><b class="num">${v}</b><div class="fio"><i style="width:${pct}%"></i></div></div>`;
+  const m = 100 * E.memoria_usada / (E.memoria_total || 1);
+  pinta($("medidas"), uma("Processador", Math.round(E.cpu) + "%", E.cpu, "Em uso agora") + uma("Memória", Math.round(m) + "%", m, `${gb(E.memoria_usada)} de ${gb(E.memoria_total)}`));
+  const g = E.energia;
+  pinta($("marcada"), !g ? "" : `<div class="linha" style="margin-bottom:12px"><i class="celula acesa"></i><span class="t"><b>O PC vai ${NOMES[g.acao] || g.acao} em ${tempo(g.faltam)}</b></span><button class="bt" data-a="energia-ja" data-v="cancelar">Cancelar</button></div>`);
+}
+function folhaEnergia(v) {
+  const guardados = E?.agora?.guardados?.length || 0, jogo = E?.agora?.jogo;
+  const aviso = v === "suspender" ? "Depois de dormir, só o botão do PC ou o teclado o acordam." : [jogo && `${jogo} está aberto: salve antes.`, guardados && `${guardados === 1 ? "O jogo guardado" : "Os " + guardados + " jogos guardados"} no SSD vão fechar.`, v === "desligar" && "Para ligar de novo, só no botão dele."].filter(Boolean).join(" ");
+  const n = NOMES[v];
+  abre(`<h2>${n[0].toUpperCase() + n.slice(1)} o PC?</h2>${aviso ? `<p>${esc(aviso)}</p>` : ""}<div class="fila"><button class="bt luz largo" data-a="energia-ja" data-v="${v}">${n[0].toUpperCase() + n.slice(1)} agora</button></div>
+    <h3>Daqui a pouco</h3><div class="hz">${[15, 30, 60, 90, 120].map((m) => `<button class="bt num" data-a="energia-ja" data-v="${v}" data-m="${m}">${m < 60 ? m + " min" : (m / 60).toLocaleString("pt-BR") + " h"}</button>`).join("")}</div>`);
+}
+let P = [], todos = false, tProg;
+async function programas() {
+  clearTimeout(tProg); if (parte !== "pc") return;
+  const r = await pede("/api/processos"); if (!r.erro) { P = r.processos; desenhaProgramas(); }
+  if (!document.hidden) tProg = setTimeout(programas, 3000);
+}
+function desenhaProgramas() {
+  const l = todos ? P : P.filter((p) => p.app); $("btTodos").textContent = todos ? "Só os com janela" : "Ver todos";
+  pinta($("programas"), l.map((p) => `<button class="linha" ${p.protegido ? "disabled style=\"opacity:1\"" : `data-a="programa" data-v="${esc(p.exe)}"`}><span class="t"><b class="corta" style="display:block">${esc(p.nome)}</b><small class="corta">${esc(p.titulo || (p.quantos > 1 ? p.quantos + " processos" : p.exe))}</small></span>
+    <span class="num" style="text-align:right;flex:none">${p.cpu.toLocaleString("pt-BR", { maximumFractionDigits: 1 })}%<small>${p.memoria > 1073741824 ? gb(p.memoria) : Math.round(p.memoria / 1048576) + " MB"}</small></span></button>`).join("") || `<p class="cinza">Nenhum programa com janela aberta.</p>`);
+}
+
+/* ---------- capturas e conquistas ---------- */
+async function lembrancas() {
+  const [f, c] = await Promise.all([pede("/api/capturas"), pede("/api/conquistas")]);
+  const l = (f.capturas || []).slice(0, 20); $("b-fotos").hidden = !l.length;
+  pinta($("fotos"), l.map((x) => `<a class="foto" href="/captura/${esc(x.nome)}" ${x.tipo === "imagem" ? "target=\"_blank\"" : "download"} aria-label="${x.tipo === "imagem" ? "Captura" : "Vídeo"} de ${new Date(x.quando).toLocaleDateString("pt-BR")}">${x.tipo === "imagem" ? `<img loading="lazy" alt="" src="/miniatura/${esc(x.nome)}">` : `<span style="text-align:center">${ic("grava")}<br>Vídeo, ${Math.max(1, Math.round(x.tamanho / 1048576))} MB</span>`}</a>`).join(""));
+  C = c.conquistas || []; $("b-trofeus").hidden = !C.length; pinta($("trofeus"), C.slice(0, 3).map(trofeu).join(""));
+}
+let C = [];
+const trofeu = (c) => `<div class="linha">${c.icone ? `<img class="trofeu" loading="lazy" alt="" src="${esc(c.icone)}">` : `<span class="trofeu">${ic("trofeu")}</span>`}<div><b class="corta" style="display:block">${esc(c.titulo)}</b><small class="corta">${esc(c.descricao || c.jogo)}</small></div><small class="num" style="text-align:right;flex:none">${c.gamerscore ? c.gamerscore + " G" : ""}<br>${new Date(c.quando).toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" })}</small></div>`;
+
+/* ---------- a folha ---------- */
+let folhaVez = 0, focoAntes = null;
+function abre(html) {
+  if (!$("folha").classList.contains("aberta")) { focoAntes = document.activeElement; history.pushState({ folha: 1 }, ""); }
+  folhaVez++; $("corpo").innerHTML = html; $("folha").scrollTop = 0; $("folha").classList.add("aberta"); $("veu").classList.add("aberto"); $("folha").focus({ preventScroll: true });
+}
+function some() { folhaVez++; $("folha").classList.remove("aberta"); $("veu").classList.remove("aberto"); focoAntes?.focus?.({ preventScroll: true }); }
+// O "voltar" do celular fecha a folha, e não a página.
+function fecha() { if ($("folha").classList.contains("aberta")) { some(); if (history.state?.folha) history.back(); } }
+addEventListener("popstate", () => { if ($("folha").classList.contains("aberta")) some(); });
+$("veu").addEventListener("click", () => { if (!modoAberto) fecha(); });
+addEventListener("keydown", (ev) => { if (ev.key === "Escape" && !modoAberto) fecha(); });
+{ // Puxar para baixo também fecha.
+  let y0 = null, dy = 0; const f = $("folha");
+  f.addEventListener("touchstart", (ev) => { y0 = f.scrollTop <= 0 && !modoAberto && ev.target.type !== "range" ? ev.touches[0].clientY : null; dy = 0; }, { passive: true });
+  f.addEventListener("touchmove", (ev) => { if (y0 === null) return; dy = ev.touches[0].clientY - y0; if (dy > 0 && f.scrollTop <= 0) { f.style.transition = "none"; f.style.transform = `translateY(${dy}px)`; } }, { passive: true });
+  f.addEventListener("touchend", () => { f.style.transition = f.style.transform = ""; if (y0 !== null && dy > 90 && f.scrollTop <= 0) fecha(); y0 = null; });
+}
+const confirma = (t, s, botao, a, v = "") => abre(`<h2>${esc(t)}</h2><p>${esc(s)}</p><div class="fila"><button class="bt" data-a="fechar-folha">Agora não</button><button class="bt ruim" data-a="${a}" data-v="${esc(v)}">${botao}</button></div>`);
+
+/* ---------- os botões ---------- */
+const FAZ = {
+  ligar: () => manda("/api/matrix", { acao: "ligar" }),
+  mostrar: () => { fecha(); manda("/api/matrix", { acao: "ligar" }); },
+  esconder: () => manda("/api/matrix", { acao: "esconder" }),
+  "matrix-mais": () => abre(`<h2>Matrix</h2><p>${esc(E.tela)}, versão ${esc(E.versao)}</p><div style="margin-top:14px"><button class="linha" data-a="ir-telas"><span class="t"><b>Trocar de tela</b></span>${ic("seta")}</button>
+    <button class="linha" data-a="${E.matrix === "escondido" ? "mostrar" : "esconder-ja"}"><span class="t"><b>${E.matrix === "escondido" ? "Mostrar na tela" : "Esconder"}</b><small>${E.matrix === "escondido" ? "" : "Continua aberto, com a área de trabalho livre."}</small></span></button>
+    <button class="linha" data-a="matrix-fim" data-v="reiniciar"><span class="t"><b>Reiniciar o Matrix</b></span></button><button class="linha" data-a="matrix-fechar"><span class="t"><b>Fechar o Matrix</b></span></button></div>`),
+  "esconder-ja": () => { fecha(); FAZ.esconder(); },
+  "ir-telas": () => { some(); vai("telas"); },
+  "matrix-fechar": () => confirma("Fechar o Matrix?", E.agora?.downloads ? "Os downloads param até ele abrir de novo. Dá para ligar daqui quando quiser." : "Dá para ligar daqui quando quiser.", "Fechar", "matrix-fim", "fechar"),
+  "matrix-fim": (b) => { fecha(); manda("/api/matrix", { acao: b.dataset.v }); },
+  "fechar-folha": () => fecha(),
+  foto: () => manda("/api/capturar", { gravar: false }).then(() => setTimeout(lembrancas, 2500)),
+  gravar: () => manda("/api/capturar", { gravar: true }).then(() => setTimeout(lembrancas, 2500)),
+  "fechar-jogo": () => confirma(`Fechar ${E.agora.jogo}?`, "O que não foi salvo se perde.", "Fechar o jogo", "fechar-jogo-ja"),
+  "fechar-jogo-ja": () => { fecha(); manda("/api/fechar-jogo", {}); },
+  som: folhaSom,
+  saida: async (b) => { const r = await manda("/api/som", { saida: b.dataset.v }); if (!r.erro) folhaSom(); },
+  mudo: () => manda("/api/som", { mudo: !E.som.mudo }),
+  "mudo-de": async (b) => { await manda("/api/som", { programa: b.dataset.v, mudo: !b.dataset.m }); folhaSom(); },
+  "mudo-mic": async (b) => { await manda("/api/som", { mic: true, mudo: !b.dataset.m }); folhaSom(); },
+  musica: (b) => manda("/api/musica", { acao: b.dataset.v }),
+  aba: (b) => { L.aba = b.dataset.v; abasDosJogos(); $("abas").querySelector("[aria-selected=true]").scrollIntoView({ inline: "center", block: "nearest", behavior: "smooth" }); lista(true); },
+  jogo: (b) => folhaJogo(+b.dataset.i),
+  jogar: (b) => { const j = jogos.get(+b.dataset.i); some(); vai("inicio"); manda("/api/jogar", { i: j.i, titulo: j.titulo }); },
+  baixar: (b) => { const j = jogos.get(+b.dataset.i), o = b.dataset.n && j.opcoes[+b.dataset.n]; fecha(); manda("/api/baixar", { i: j.i, titulo: j.titulo, uri: o ? o.uri : "" }); },
+  "ver-fila": () => { some(); L.aba = "downloads"; abasDosJogos(); vai("jogos"); downloads(); },
+  dl: (b) => manda("/api/download", { id: b.dataset.v }).then(downloads),
+  "dl-cancelar": (b) => confirma("Cancelar o download?", b.dataset.t, "Cancelar download", "dl-fim", b.dataset.v),
+  "dl-fim": (b) => { fecha(); manda("/api/download", { id: b.dataset.v, acao: "cancelar" }).then(downloads); },
+  "tela-sel": (b) => { telaSel = b.dataset.v; treme(); desenhaTelas(); },
+  tela: (b) => mudaTela({ acao: b.dataset.v }),
+  "tela-ligar": (b) => mudaTela({ id: b.dataset.v, acao: "ligar" }),
+  "tela-so": () => confirma(`Ficar só com ${T.telas.find((t) => t.id === telaSel).nome}?`, "As outras telas desligam, e o Matrix passa para esta. Dá para ligar de novo por aqui.", "Desligar as outras", "tela-so-ja"),
+  "tela-so-ja": () => { fecha(); mudaTela({ acao: "so" }); },
+  hdr: (b) => mudaTela({ acao: "hdr", ligar: b.getAttribute("aria-checked") !== "true" }),
+  modos: folhaModos,
+  modo: async (b) => { const [w, h, hz] = b.dataset.v.split(",").map(Number); const r = await manda("/api/tela", { id: telaSel, acao: "modo", w, h, hz }, 25000); if (!r.erro) perguntaModo(15); },
+  "modo-sim": async () => { fimDoModo(); await manda("/api/tela", { acao: "modo_manter" }); lerTelas(); },
+  "modo-nao": async () => { fimDoModo(); await manda("/api/tela", { acao: "modo_desfazer" }); lerTelas(); },
+  energia: (b) => folhaEnergia(b.dataset.v),
+  "energia-ja": (b) => { fecha(); manda("/api/energia", { acao: b.dataset.v, minutos: +b.dataset.m || 0 }); },
+  todos: () => { todos = !todos; desenhaProgramas(); },
+  programa: (b) => { const p = P.find((p) => p.exe === b.dataset.v); p && confirma(`Encerrar ${p.nome}?`, "O que não foi salvo nele se perde.", "Encerrar", "encerrar", p.exe); },
+  encerrar: (b) => { const p = P.find((p) => p.exe === b.dataset.v); fecha(); p && manda("/api/encerrar", { exe: p.exe, pids: p.pids }).then(programas); },
+  conquistas: () => abre(`<h2>Conquistas</h2><div style="margin-top:10px">${C.map(trofeu).join("")}</div>`),
+};
+document.addEventListener("click", (ev) => {
+  const p = ev.target.closest("[data-p]"); if (p) return vai(p.dataset.p);
+  const b = ev.target.closest("[data-a]"); if (b && !b.disabled) FAZ[b.dataset.a]?.(b);
 });
 
-/* ---------- Downloads ---------- */
-function principal(rot) {
-  switch (rot) {
-    case "BAIXANDO": case "PREPARANDO NO REAL-DEBRID": case "NA FILA": case "BUSCANDO O TORRENT": case "CONFERINDO": return "Pausar";
-    case "PAUSADA": return "Retomar";
-    case "PRONTA": case "INSTALADO": case "ENTREGUE AO SISTEMA": return "Tirar da lista";
-    case "DESCOMPACTANDO": case "INSTALANDO": return null;
-    default: return "Tentar de novo";
-  }
+/* ---------- as partes ---------- */
+function vai(p) {
+  if (p === parte) { scrollTo({ top: 0, behavior: "smooth" }); return; }
+  parte = p; treme();
+  document.querySelectorAll("section[role=tabpanel]").forEach((s) => s.classList.toggle("aberta", s.id === "p-" + p));
+  document.querySelectorAll("nav [data-p]").forEach((b) => b.setAttribute("aria-selected", b.dataset.p === p));
+  try { sessionStorage.parte = p; } catch {}
+  scrollTo(0, 0); desenha();
+  if (p === "jogos") L.aba === "downloads" ? downloads() : L.lista.length || lista(true);
+  if (p === "telas") lerTelas();
+  if (p === "pc") programas();
+  if (p === "inicio") lembrancas();
 }
-
-function badge(n) { const b = $("badge"); b.textContent = n; b.style.display = n ? "flex" : "none"; }
-
-function desenharDownloads(v) {
-  badge(v.ativos);
-  $("dlResumo").textContent = v.ativos ? (v.ativos === 1 ? "1 ativo" : v.ativos + " ativos") : "";
-  $("dlVazio").hidden = v.downloads.length > 0;
-  const lista = $("dls");
-  const vistos = new Set();
-  for (const d of v.downloads) {
-    vistos.add(d.id);
-    let el = lista.querySelector(`[data-id="${d.id}"]`);
-    if (!el) { el = document.createElement("div"); el.className = "dl"; el.dataset.id = d.id; lista.appendChild(el); }
-    const pri = principal(d.rotulo);
-    const nums = [d.percentual && `<b>${esc(d.percentual)}</b>`, d.tamanho, d.velocidade, d.falta, d.caminho].filter(Boolean).map((x) => `<span>${x.startsWith("<b>") ? x : esc(x)}</span>`).join("");
-    const html = `<div class="cab"><div class="t">${esc(d.titulo)}</div><span class="rot c${d.cor}">${esc(d.rotulo)}</span></div>
-      <div class="bar c${d.cor}"><i style="width:${Math.round(d.fracao * 1000) / 10}%"></i></div>
-      <div class="num">${nums}</div>${d.motivo ? `<div class="mot">${esc(d.motivo)}</div>` : ""}
-      <div class="acoes">${pri ? `<button class="btn ${pri === "Retomar" || pri === "Tentar de novo" ? "pri" : ""}" data-acao="principal">${pri}</button>` : ""}<button class="btn perigo" data-acao="cancelar">Cancelar</button></div>`;
-    if (el._html !== html) { el.innerHTML = html; el._html = html; }
-    lista.appendChild(el); // mantém a ordem do Matrix
-  }
-  for (const el of [...lista.children]) if (!vistos.has(el.dataset.id)) el.remove();
+function desenha() {
+  if (!E && !longe) return;
+  palco(); controle();
+  if (!E) return;
+  somNoInicio(); pc();
+  const n = E.agora?.downloads || 0, d = E.agora?.baixando;
+  $("conta").hidden = !n; $("conta").textContent = n;
+  $("b-baixando").hidden = !d;
+  if (d) pinta($("b-baixando"), `<button class="andando" data-a="ver-fila"><span style="display:flex;justify-content:space-between;gap:12px"><b class="corta">${esc(d.titulo)}</b><span class="cinza num">${Math.round(d.fracao * 100)}%</span></span><span class="fio" style="display:block"><i style="width:${(d.fracao * 100).toFixed(1)}%"></i></span></button>`);
 }
-
-$("dls").addEventListener("click", async (e) => {
-  const b = e.target.closest("[data-acao]"); if (!b) return;
-  const id = b.closest(".dl").dataset.id, acao = b.dataset.acao;
-  if (acao === "cancelar" && !confirm("Cancelar este download?")) return;
-  b.disabled = true;
-  try { await api("/api/download", { id, acao }); await puxarDownloads(); }
-  catch (err) { toast(err.message, true); b.disabled = false; }
-});
-
-async function puxarDownloads() {
-  try { desenharDownloads(await api("/api/downloads")); } catch (e) {}
-}
-
-/* ---------- Abas ---------- */
-const TELAS = { bib: ["telaBib", "abaBib"], agora: ["telaAgora", "abaAgora"], dl: ["telaDl", "abaDl"], pc: ["telaPc", "abaPc"], conq: ["telaConq", "abaConq"] };
-function puxarDaTela(tela) {
-  if (tela === "dl") puxarDownloads();
-  else if (tela === "agora") { puxarAgora(); puxarCapturas(); }
-  else if (tela === "conq") puxarConquistas();
-  else if (tela === "pc") puxarPc();
-  else atualizarCartoes();
-}
-function irPara(tela) {
-  estado.tela = tela;
-  for (const [k, [sec, aba]] of Object.entries(TELAS)) { $(sec).hidden = k !== tela; $(aba).setAttribute("aria-selected", k === tela); }
-  window.scrollTo({ top: 0 });
-  puxarDaTela(tela);
-}
-for (const k of Object.keys(TELAS)) $(TELAS[k][1]).addEventListener("click", () => irPara(k));
-
-// Downloads a cada 2 s com a aba aberta; o jogo aberto a cada 3 s; o resto a cada 6-15 s.
-setInterval(() => { if (!document.hidden && estado.tela === "dl") puxarDownloads(); }, 2000);
-setInterval(() => { if (!document.hidden && estado.tela === "agora") puxarAgora(); }, 3000);
-setInterval(() => { if (!document.hidden && estado.tela === "pc") puxarPc(); }, 2000);
-setInterval(() => { if (!document.hidden && estado.tela === "bib") atualizarCartoes(); }, 6000);
-setInterval(() => { if (!document.hidden && estado.tela === "conq") puxarConquistas(); }, 15000);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) puxarDaTela(estado.tela); });
-
-carregar(true);
-puxarAgora();
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { ler(); lerTelas(); programas(); downloads(); } });
+addEventListener("resize", () => { if (T && parte === "telas") desenhaTelas(); });
+abasDosJogos(); ler(); lembrancas();
+{ let p; try { p = new URLSearchParams(location.search).get("p") || sessionStorage.parte; } catch {} if (p && $("p-" + p)) vai(p); }
 </script>
 </body>
 </html>

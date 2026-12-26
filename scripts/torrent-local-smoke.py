@@ -39,9 +39,9 @@ try:
     assert seeder.poll() is None,'Seeder exited'
     assert time.monotonic()<deadline,'Seeder did not start';time.sleep(.05)
   for kind,uri in [('magnet',f'magnet:?xt=urn:btih:{infohash}&tr='+urllib.parse.quote(tracker,safe='')),('torrent-file',f'http://127.0.0.1:{tracker_port}/fixture.torrent')]:
-   env=dict(os.environ,VITRINE_TORRENT_FIXTURE=uri,VITRINE_TORRENT_ROOT=str(OUT/kind),VITRINE_TORRENT_SHA256=hashlib.sha256(payload).hexdigest(),VITRINE_TORRENT_TEST_MAX_SPEED='256K')
+   env=dict(os.environ,VITRINE_TORRENT_FIXTURE=uri,VITRINE_TORRENT_ROOT=str(OUT/kind),VITRINE_TORRENT_SHA256=hashlib.sha256(payload).hexdigest(),MATRIX_TORRENT_AJUSTES='download_rate_limit=262144;enable_dht=0;enable_upnp=0;enable_natpmp=0;enable_lsd=0')
    with (OUT/f'{kind}.log').open('w') as testlog:
-    result=subprocess.run(['cargo','test','--bin','vitrine','torrent_queue_local_peer','--','--ignored','--nocapture'],cwd=ROOT,env=env,stdout=testlog,stderr=subprocess.STDOUT,creationflags=0x08000000,timeout=120)
+    result=subprocess.run(['cargo','test',*(['--profile',os.environ['VITRINE_PROFILE']] if os.environ.get('VITRINE_PROFILE') else []),'--bin','vitrine','torrent_queue_local_peer','--','--ignored','--nocapture'],cwd=ROOT,env=env,stdout=testlog,stderr=subprocess.STDOUT,creationflags=0x08000000,timeout=1200)
    assert result.returncode==0,f'{kind} failed: {OUT/kind}.log'
    print(json.dumps({'transport':kind,'pause_resume':True,'payload_sha256':env['VITRINE_TORRENT_SHA256'],'bytes':len(payload),'visible_windows':0}),flush=True)
 finally:

@@ -1437,7 +1437,7 @@ fn jogos(p: &mut Pano, lib: &Library, vivo: bool) {
         p.diz_ate((Normal, 24.0), px + 110.0, y + 88.0, lib.title(g), 320.0, TINTA);
         let aberto = !ui.running_target.is_empty() && ui.running_target == lib.target(g);
         let vindo = lib.vindo(g).map(|q| format!("Baixando · {q}%"));
-        p.diz((Normal, 24.0), px + 110.0, y + 121.0, if aberto { "Aberto agora" } else if let Some(v) = &vindo { v } else if lib.instalado(g) { "Jogar agora" } else { "Não instalado" }, TINTA);
+        p.diz((Normal, 24.0), px + 110.0, y + 121.0, if aberto { "Aberto agora" } else if crate::retomar::guardado(lib.target(g)) { "Guardado no SSD" } else if let Some(v) = &vindo { v } else if lib.instalado(g) { "Jogar agora" } else { "Não instalado" }, TINTA);
         if let Some(q) = lib.vindo(g) {
             p.ret(px + 1.0, y + 142.0, pw - 2.0, 4.0, 0.0, argb(0x30000000));
             p.ret(px + 1.0, y + 142.0, (pw - 2.0) * q as f32 / 100.0, 4.0, 0.0, argb(0xff5aa213));
@@ -1481,6 +1481,7 @@ fn itens_do_guia(ui: &UiState, pagina: usize) -> Vec<Item> {
         if ui.overlay_jogo { v.push(Overlay); }
         v.push(Fechar);
     }
+    if ui.tem_quick_resume { v.push(Guardados); }
     v.extend([Biblioteca, Catalogo, Downloads, Apps, Tarefas, Area]);
     v
 }
@@ -1511,6 +1512,7 @@ fn explica(item: Item) -> &'static str {
         Item::Retomar => "Volte ao jogo que está aberto.",
         Item::Conquistas => "As conquistas do jogo que está aberto.",
         Item::Dlss5 => "Ajuste o DLSS 5 com o jogo aberto.",
+        Item::Guardados => "Experimental: os jogos parados no SSD, para voltar de onde pararam.",
         Item::Overlay => "Abra o menu do próprio jogo por cima dele.",
         Item::Capturar => "Guarde uma imagem do jogo.",
         Item::Gravar => "Grave um vídeo do jogo.",

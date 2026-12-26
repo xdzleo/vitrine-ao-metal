@@ -247,6 +247,7 @@ static LONG state_hooks(const wchar_t* const* names) {
             HMODULE pinned{};
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                 reinterpret_cast<LPCWSTR>(address), &pinned)) continue;
+            HooksTurn turn;
             if (MH_CreateHook(reinterpret_cast<void*>(address), reinterpret_cast<void*>(quiet_states[i][j]),
                 reinterpret_cast<void**>(&xstate[i][j].original)) == MH_OK) {
                 if (MH_EnableHook(reinterpret_cast<void*>(address)) == MH_OK) { xstate[i][j].installed = true; ++installed; }
@@ -271,6 +272,7 @@ static void xinput_hooks() {
         HMODULE pinned{};
         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
             reinterpret_cast<LPCWSTR>(address), &pinned)) continue;
+        HooksTurn turn;
         if (MH_CreateHook(reinterpret_cast<void*>(address), reinterpret_cast<void*>(replacements[i]),
             reinterpret_cast<void**>(&xinput[i].original)) == MH_OK) {
             if (MH_EnableHook(reinterpret_cast<void*>(address)) == MH_OK) xinput[i].installed = true;
@@ -434,6 +436,7 @@ template<int V> static HRESULT STDMETHODCALLTYPE di_fake_data(void* device, DWOR
 template<typename T> static void di_hook(void* target, T replacement, T* original) {
     // The ANSI and Unicode devices share most of their code: the second request for the
     // same address is refused by MinHook and the first hook serves both.
+    HooksTurn turn;
     if (MH_CreateHook(target, reinterpret_cast<void*>(replacement), reinterpret_cast<void**>(original)) != MH_OK) { *original = nullptr; return; }
     if (MH_EnableHook(target) != MH_OK) { MH_RemoveHook(target); *original = nullptr; }
 }
@@ -477,12 +480,14 @@ static std::atomic<bool> menu_seen{false};
 static bool virtual_wanted() { return ready.load() && owner_alive.load() && fresh_lease(state) && ((asked() & 8) || (whole.load() && (menu_seen.load() || (asked() & 4) || menu_flag() || background()))); }
 // What the light mode needs: the three ways into user32 that carry a controller or a key.
 static bool install_light() {
+    HooksTurn turn;
     return user_hook("GetAsyncKeyState", fake_async_key, &real_async_key)
         && user_hook("GetRawInputData", quiet_raw_data, &raw_data)
         && user_hook("GetRawInputBuffer", quiet_raw_buffer, &raw_buffer)
         && MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
 }
 static bool install_whole() {
+    HooksTurn turn;
     return (real_async_key || install_light())
         && user_hook("GetForegroundWindow", fake_foreground, &real_foreground)
         && user_hook("GetActiveWindow", fake_active, &real_active)

@@ -1498,9 +1498,13 @@ pub struct DownloadRow {
     pub arquivos: (u8, u8),
     /// O alvo do jogo na biblioteca, para a linha mostrar a capa dele.
     pub alvo: String,
+    /// Ver `download::Linha::primeiro`.
+    pub primeiro: Option<bool>,
 }
 
 impl DownloadRow {
+    /// O que o Y faz nesta linha.
+    pub fn do_y(&self) -> Option<&'static str> { self.primeiro.map(|sim| if sim { "Tirar prioridade" } else { "Baixar primeiro" }) }
     /// Quem baixa é o cliente Steam (ver `steam_loja_linhas`).
     pub fn da_steam(&self) -> bool { self.tamanho.starts_with("Steam · ") }
     /// E ainda não acabou: pausar, retomar e cancelar é na janela dela.
@@ -1517,6 +1521,8 @@ pub enum DownloadAction {
     Principal(u64),
     /// Cancela. DOIS APERTOS.
     Cancelar(u64),
+    /// Põe na frente dos outros, ou volta ao normal.
+    Priorizar(u64),
     /// Começa o fluxo de entrada da conta.
     Entrar,
     /// Cola o token da área de transferência.
@@ -1822,6 +1828,8 @@ pub struct UiState {
     pub download_livre: String,
     /// Onde os jogos sao gravados.
     pub download_pasta: String,
+    /// Quantos jogos baixam ao mesmo tempo.
+    pub download_juntos: usize,
     /// Qual secao das configuracoes esta aberta.
     pub settings_section: usize,
     /// Qual acao da secao esta em foco.
@@ -1945,6 +1953,13 @@ pub struct UiState {
     pub overlay_jogo: bool,
     /// O DLSS 5 do jogo aberto, para o submenu dele no menu rápido (`None`: o jogo não tem).
     pub dlss5: Option<crate::dlss5::Vista>,
+    /// O quick resume (ver `retomar.rs`): a chave das Configurações, se há o que mostrar na página
+    /// dele, e as linhas dela.
+    pub quick_resume: bool,
+    /// Ver `settings::Settings::avisos_firewall`.
+    pub avisos_firewall: bool,
+    pub tem_quick_resume: bool,
+    pub guardados: crate::dlss5::Vista,
     /// O jogo aberto, ao vivo, atrás do menu (ver `jogo_atras.rs`).
     pub jogo_atras: Option<crate::jogo_atras::Quadro>,
     /// O tamanho da pasta do jogo da ficha ("59,3 GB"); vazio enquanto soma.
@@ -2126,6 +2141,7 @@ impl Default for UiState {
             download_conta: String::new(),
             download_livre: String::new(),
             download_pasta: String::new(),
+            download_juntos: crate::queue::PADRAO_SIMULTANEOS,
             settings_section: 0,
             settings_action: 0,
             ajustes_busca: String::new(),
@@ -2182,7 +2198,7 @@ impl Default for UiState {
             arte_de: 0,
             home_appid: 0, logo_de: 0, logo_falta: 0, ps5_folha: None, xbox: Default::default(), xbox_grupos: Vec::new(), pacote: Default::default(),
             x360: Default::default(), blades: Default::default(), x360_listas: Vec::new(),
-            overlay_jogo: false, dlss5: None, jogo_atras: None,
+            overlay_jogo: false, dlss5: None, quick_resume: true, avisos_firewall: false, tem_quick_resume: false, guardados: Default::default(), jogo_atras: None,
             detail_tamanho: String::new(),
             renodx: Default::default(),
             renodx_ocupado: false,
@@ -2403,7 +2419,7 @@ fn compose(
             use crate::console_model::Page;
             let pagina=match ui.console.page {
                 Page::Switcher=>Some(crate::xboxish::alternar as fn(&mut QuadList,&Atlas,&Fonts,&UiState,f32,f32)),Page::Tarefas=>Some(crate::xboxish::tarefas as _),
-                Page::Apps=>Some(crate::xboxish::apps as _),Page::Fans=>Some(crate::xboxish::ventoinhas as _),Page::Performance=>Some(crate::xboxish::desempenho as _),Page::Dlss5=>Some(crate::xboxish::dlss5 as _),_=>None,
+                Page::Apps=>Some(crate::xboxish::apps as _),Page::Fans=>Some(crate::xboxish::ventoinhas as _),Page::Performance=>Some(crate::xboxish::desempenho as _),Page::Dlss5|Page::Guardados=>Some(crate::xboxish::dlss5 as _),_=>None,
             };
             if let Some(pagina)=pagina {pagina(list,atlas,fonts,ui,width,height);return false;}
         }
@@ -2630,7 +2646,7 @@ pub(crate) fn acoes_ficha(library: &Library, game: usize, ui: &UiState) -> Acoes
     let fila_catalogo = (source == Source::Catalogue)
         .then(|| ui.downloads.iter().find(|d| d.cor != 1 && d.titulo.eq_ignore_ascii_case(library.title(game))))
         .flatten();
-    let primary_label = if running { "Continuar jogo" } else { match source {
+    let primary_label = if running { "Continuar jogo" } else if installed && crate::retomar::guardado(library.target(game)) { "Retomar jogo" } else { match source {
         Source::Catalogue if fila_catalogo.is_some_and(|d| d.cor == 0) => "Baixando…",
         Source::Catalogue => "Baixar",
         Source::Xbox if baixando_loja && pausado_loja => "Retomar",
@@ -4359,14 +4375,14 @@ impl SettingsSection {
         match self {
             SettingsSection::Fontes => "Listas de titulos publicadas em JSON",
             SettingsSection::Debrid => "A conta que baixa por link direto",
-            SettingsSection::Downloads => "Onde os arquivos sao gravados",
+            SettingsSection::Downloads => "Onde salvar, e quantos jogos por vez",
             SettingsSection::Som => "O clique e o movimento da navegacao",
             SettingsSection::Notificacoes => "O estilo da conquista desbloqueada",
             SettingsSection::Controle => "Botões, e cada aparelho na sua tela",
             SettingsSection::Aplicativos => "Use launchers com o controle",
             SettingsSection::Xbox => "Conta e validade da sessão",
             SettingsSection::Nuvem => "Google Drive, OneDrive, Dropbox e outros",
-            SettingsSection::Celular => "Biblioteca e downloads no celular",
+            SettingsSection::Celular => "O PC e o Matrix pelo celular",
             SettingsSection::Sistema => "Diagnóstico e recuperação do painel",
             SettingsSection::Emulators => "Emuladores e jogos instalados",
             SettingsSection::Tela => "Onde o console e os jogos aparecem",
@@ -4384,14 +4400,14 @@ impl SettingsSection {
         match self {
             SettingsSection::Fontes => 3,
             SettingsSection::Debrid => 2,
-            SettingsSection::Downloads => 1,
+            SettingsSection::Downloads => 2,
             SettingsSection::Som => 4,
             // Um estilo por linha, e o teste.
             SettingsSection::Notificacoes => crate::toast_estilos::Estilo::TODOS.len() + 1,
             // Um tema por linha, os dois vídeos de fundo, e a intro e os sons de fora.
             SettingsSection::Temas => crate::temas::Tema::TODOS.len() + 5,
             SettingsSection::Controle => crate::settings_screen::CONTROLE_FIXAS,
-            SettingsSection::Aplicativos => 5,
+            SettingsSection::Aplicativos => 6,
             // Mais uma linha por conta guardada: ver `settings_screen::action_count`.
             SettingsSection::Xbox => crate::settings_screen::XBOX_ACTIONS,
             // Uma linha por provedor, o automático, sincronizar tudo, a credencial e sair.

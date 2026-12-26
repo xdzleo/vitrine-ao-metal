@@ -1,0 +1,3 @@
+# A peça entra em jogos que trazem a própria VCRUNTIME140.dll, às vezes antiga: ela leva a dela dentro.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-Ctarget-cpu=x86-64-v3", "-Ctarget-feature=+crt-static"]

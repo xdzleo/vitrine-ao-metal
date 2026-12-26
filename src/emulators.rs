@@ -1727,7 +1727,9 @@ mod tests {
                 roots: vec![dir.clone()],
             }],
         };
-        let games = scan(&config);
+        // A varredura passa também pelos downloads deste PC, que podem ter jogo de verdade.
+        let mut games = scan(&config);
+        games.retain(|g| g.rom.starts_with(&dir));
         assert_eq!(games.len(), 1);
         assert_eq!(decode(&target(&games[0])).unwrap().rom, rom);
         let args = arguments(System::Xbox360, &executable, &rom);

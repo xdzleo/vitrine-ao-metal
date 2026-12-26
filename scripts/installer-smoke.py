@@ -54,9 +54,6 @@ def main():
         report['default_program_files'] = APP.is_dir()
         assert report['default_program_files']
         report['payload_hashes_checked'] = hashes()
-        torrent_version=subprocess.check_output([str(APP/'media/aria2c.exe'),'--version'],creationflags=0x08000000,text=True)
-        assert 'aria2 version 1.37.0' in torrent_version and 'BitTorrent' in torrent_version
-        report['installed_torrent_runtime_hidden_start']=True
         magnets=subprocess.check_output([str(APP/'torrent_host.exe'),'--teste'],creationflags=0x08000000,text=True)
         assert json.loads(magnets)=={'ok':True},magnets
         report['installed_magnet_engine_starts']=True

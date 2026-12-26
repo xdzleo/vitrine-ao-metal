@@ -996,6 +996,7 @@ mod tests {
         u.home_running = 2;
         u.overlay_jogo = true;
         u.dlss5 = Some(crate::dlss5::Vista::exemplo());
+        u.tem_quick_resume = true;
         u.conquistas_estado = Some(Ok(()));
         let mut acoes = Vec::new();
         let mut paginas = Vec::new();
@@ -1010,7 +1011,7 @@ mod tests {
         for a in [Action::Resume, Action::Library, Action::Mute, Action::Friends, Action::Achievements, Action::Overlay, Action::Settings, Action::Screenshot, Action::Record, Action::Profile, Action::Downloads, Action::Catalogue, Action::Buscar] {
             assert!(acoes.contains(&a), "{a:?} sumiu do guia");
         }
-        for p in [Page::Home, Page::Performance, Page::Fans, Page::Power, Page::Achievements, Page::Confirm(PowerAction::CloseGame), Page::Dlss5] {
+        for p in [Page::Home, Page::Performance, Page::Fans, Page::Power, Page::Achievements, Page::Confirm(PowerAction::CloseGame), Page::Dlss5, Page::Guardados] {
             assert!(paginas.contains(&p), "{p:?} sumiu do guia");
         }
         // O jogo aberto não aparece de novo entre os recentes.

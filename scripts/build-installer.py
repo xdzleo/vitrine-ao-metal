@@ -81,6 +81,12 @@ def main():
     # O ajuste do DLSS 5 com o jogo aberto, carregado pelo mod dele (ver `dlss5`).
     for name in ['matrix-dlss5.addon64', 'matrix-dlss5.addon32']:
         add(RELEASE/'media/dlss5'/name, 'media/dlss5/'+name)
+    # O quick resume: a peca que entra no jogo e o condutor (ver `retomar`).
+    for name in ['matrix_retomar.dll', 'matrix_retomar_host.exe']:
+        add(RELEASE/'media/retomar'/name, 'media/retomar/'+name)
+    # O servico do celular. Em media/: as versoes ate a 3.1 recusam a atualizacao inteira se
+    # vier um programa que elas nao conhecem ao lado do vitrine.exe (ver `celular_servico`).
+    add(RELEASE/'matrix_celular.exe', 'media/celular/matrix_celular.exe')
     for name in ['LICENSE', 'LEIAME.md']:
         add(ROOT/'native/trophynx'/name, 'licenses/trophynx/'+name)
     for name in ['LICENSE.txt', 'provenance.json']:
@@ -88,16 +94,6 @@ def main():
     # EasyFPS: o PawnIO e o modulo AMDFamily17 vao embutidos no vitrine_sensor.exe.
     for name in ['NOTICES.md','PawnIO.Modules-COPYING.txt']:
         add(ROOT/'assets/easyfps'/name,'licenses/easyfps/'+name)
-    torrent=json.loads((ROOT/'vendor/aria2/provenance.json').read_text())
-    for name,expected in torrent['files'].items():
-        path=RELEASE/'media'/name if name=='aria2c.exe' else ROOT/'vendor/aria2'/name
-        data=path.read_bytes()
-        if len(data)!=expected['bytes'] or hashlib.sha256(data).hexdigest()!=expected['sha256']: raise SystemExit('Unverified torrent runtime: '+name)
-        payload['media/'+name if name=='aria2c.exe' else 'licenses/aria2/'+name]=data
-    source=ROOT/'vendor/aria2/aria2-1.37.0.tar.xz'
-    if hashlib.sha256(source.read_bytes()).hexdigest()!=torrent['source_sha256']: raise SystemExit('Unverified torrent source archive')
-    for name in ['aria2-1.37.0.tar.xz','provenance.json','NOTICES.md']:
-        add(ROOT/'vendor/aria2'/name,'licenses/aria2/'+name)
     hatchzip=json.loads((ROOT/'vendor/hatchzip/provenance.json').read_text())
     for name,expected in hatchzip['files'].items():
         path=RELEASE/'media'/name if name=='hatchzip.exe' else ROOT/'vendor/hatchzip'/name
@@ -114,6 +110,8 @@ def main():
         payload['media/'+name if name=='hydra_torrent_bridge.dll' else 'licenses/hydra-torrent/'+name]=data
     for name in ['provenance.json','NOTICES.md']:
         add(ROOT/'vendor/hydra-torrent'/name,'licenses/hydra-torrent/'+name)
+    for name in ['LICENSE','NOTICES.md']:
+        add(ROOT/'vendor/rqbit'/name,'licenses/rqbit/'+name)
     for pasta,nome in [('innoextract','innoextract.exe'),('unarc-host','unarc_host.exe'),('xodus','xodus-cli.exe')]:
         origem=json.loads((ROOT/'vendor'/pasta/'provenance.json').read_text())
         # O Xodus leva o serviço e o runtime aberto do Nexus para dentro de media/.

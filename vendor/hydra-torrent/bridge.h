@@ -45,6 +45,19 @@ HT_API int ht_info(ht_handle*, char** name, int64_t* size, int32_t* count);
 HT_API int ht_file(ht_handle*, int32_t index, char** path, int64_t* size);
 HT_API int ht_priorities(ht_handle*, const uint8_t*, int32_t count);
 HT_API int ht_priorities_match(ht_handle*, const uint8_t*, int32_t count, int32_t* matches);
+// Acrescentado para o Matrix (nao existe na ponte do Hydra). Caminhos em UTF-8.
+// Sessao com os ajustes de velocidade; `state` (pode ser nulo) e o arquivo com os nos da DHT.
+HT_API int ht_session_open(uint16_t port, const char* state, ht_session**);
+HT_API int ht_session_save(ht_session*, const char* state);
+// Um ajuste da libtorrent pelo nome dela. Serve para medir um ajuste de cada vez.
+HT_API int ht_set(ht_session*, const char* name, const char* value);
+// Arquivo .torrent no lugar do magnet.
+HT_API int ht_prepare_file(const char* torrent, const char* path, ht_params**);
+// Troca `*params` pelo que foi guardado em `resume`, se for do mesmo torrent. `*used` diz se trocou.
+HT_API int ht_resume_load(ht_params** params, const char* resume, int32_t* used);
+// Guarda o que ja esta conferido e escrito no disco.
+HT_API int ht_resume_save(ht_session*, ht_handle*, const char* resume, int32_t timeout_ms);
+HT_API int ht_private(ht_params*, int32_t* is_private);
 #ifdef __cplusplus
 }
 #endif

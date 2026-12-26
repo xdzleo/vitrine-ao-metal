@@ -1552,7 +1552,7 @@ fn rodape_do_bloco(t: &mut Tela, lib: &Library, i: usize, x: f32, y: f32, d: f32
     let aberto = !ui.running_target.is_empty() && ui.running_target == lib.target(i);
     let selo = lib.selo[i];
     let preco = catalogo && crate::precos::valendo(&ui.precos, lib.appid[i]).is_some_and(|p| !p.agora.is_empty());
-    let estado = if baixando <= 100 { format!("Baixando {baixando}%") } else if aberto { "Aberto agora".into() } else { String::new() };
+    let estado = if baixando <= 100 { format!("Baixando {baixando}%") } else if aberto { "Aberto agora".into() } else if crate::retomar::guardado(lib.target(i)) { "Guardado no SSD".into() } else { String::new() };
     let p = if !foco { 0.0 } else if ui.motion.reduced { 1.0 } else { trecho(ui.ps5.foco_t, 0.0, 0.2) };
     if foco || preco || !estado.is_empty() {
         let alto = if foco { 150.0 } else { 90.0 };
@@ -1614,6 +1614,8 @@ pub(crate) fn selos(t: &mut Tela, theme: &Theme, lib: &Library, i: usize, x: f32
         (format!("{baixando}%"), AVISO)
     } else if aberto {
         ("Aberto".into(), ONLINE)
+    } else if crate::retomar::guardado(lib.target(i)) {
+        ("Guardado".into(), ONLINE)
     } else if selo > 0 {
         let cor = match selo { 75.. => theme.green, 50.. => theme.yellow, _ => theme.red };
         (if ui.ordem_catalogo == crate::listas::Ordem::Avaliacoes { format!("{selo}%") } else { selo.to_string() }, cor)

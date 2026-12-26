@@ -61,7 +61,7 @@ pub fn script_conhecido() -> Option<PathBuf> {
     if let Some(s) = std::fs::read_to_string(guardado()).ok().map(|t| PathBuf::from(t.trim())).filter(|p| p.is_file()) {
         return Some(s);
     }
-    let mut raizes = vec![PathBuf::from("C:\\Vitrine")];
+    let mut raizes = crate::download::pastas_nos_discos();
     if let Some(l) = std::env::var_os("LOCALAPPDATA") {
         raizes.push(PathBuf::from(l).join("Vitrine").join("Jogos"));
     }

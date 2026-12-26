@@ -1,0 +1,7 @@
+{
+  "name": "matrix-torrent",
+  "version-string": "1.0.0",
+  "builtin-baseline": "a1cae005c39be7b18ba319fced856b68d7276271",
+  "dependencies": [{ "name": "libtorrent", "default-features": false, "features": ["deprfun"] }],
+  "overrides": [{ "name": "libtorrent", "version": "2.1.1" }]
+}

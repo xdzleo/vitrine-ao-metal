@@ -53,6 +53,7 @@ fn main() {
     trophynx(&destination, std::path::Path::new(&out));
     barra(&destination, std::path::Path::new(&out));
     dlss5(&destination, std::path::Path::new(&out));
+    retomar(&destination, std::path::Path::new(&out));
 
     println!("cargo:rerun-if-changed=runtime/media");
     for name in ["ffmpeg.exe","ffprobe.exe","avformat-63.dll","avcodec-63.dll","avdevice-63.dll","avfilter-12.dll","avutil-61.dll","swscale-10.dll","swresample-7.dll","LICENSE.txt"] {
@@ -65,13 +66,11 @@ fn main() {
             let _ = std::fs::copy(&source, destination.join(name));
         }
     }
-    println!("cargo:rerun-if-changed=vendor/aria2");
     std::fs::create_dir_all(destination.join("media")).expect("criar pasta dos componentes");
-    std::fs::copy("vendor/aria2/aria2c.exe",destination.join("media/aria2c.exe")).expect("copiar motor torrent verificado");
     println!("cargo:rerun-if-changed=vendor/hatchzip");
     std::fs::copy("vendor/hatchzip/hatchzip.exe",destination.join("media/hatchzip.exe")).expect("copiar extrator verificado");
     println!("cargo:rerun-if-changed=vendor/hydra-torrent");
-    std::fs::copy("vendor/hydra-torrent/hydra_torrent_bridge.dll",destination.join("media/hydra_torrent_bridge.dll")).expect("copiar motor de magnets verificado");
+    std::fs::copy("vendor/hydra-torrent/hydra_torrent_bridge.dll",destination.join("media/hydra_torrent_bridge.dll")).expect("copiar motor de torrent verificado");
     println!("cargo:rerun-if-changed=vendor/innoextract");
     std::fs::copy("vendor/innoextract/innoextract.exe",destination.join("media/innoextract.exe")).expect("copiar innoextract verificado");
     println!("cargo:rerun-if-changed=vendor/unarc-host");
@@ -148,6 +147,27 @@ fn dlss5(destination: &std::path::Path, out: &std::path::Path) {
         cmd.arg(format!("/Fe:{}", dll.display())).args(["/link", "/DLL", "/Brepro", "/INCREMENTAL:NO", "user32.lib"]);
         assert!(cmd.status().expect("compilador do DLSS 5").success(), "compilar a DLL do DLSS 5");
         std::fs::copy(&dll, destino.join(nome)).expect("copiar a DLL do DLSS 5");
+    }
+}
+
+/// O quick resume: um projeto Rust à parte (ver `native/retomar/LEIAME.md`), compilado pelo mesmo
+/// cargo. Sempre otimizado, em qualquer perfil: ele mede e copia gigabytes.
+fn retomar(destination: &std::path::Path, out: &std::path::Path) {
+    let raiz = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("native/retomar");
+    for nome in ["src", "build.rs", "Cargo.toml", "Cargo.lock", ".cargo/config.toml"] { println!("cargo:rerun-if-changed={}", raiz.join(nome).display()); }
+    let saida = out.join("retomar");
+    let mut cmd = std::process::Command::new(std::env::var_os("CARGO").unwrap());
+    cmd.current_dir(&raiz).args(["build", "--release", "--locked", "--lib", "--bins", "--target", "x86_64-pc-windows-msvc", "--target-dir"]).arg(&saida);
+    // Quem manda na compilação dele são os arquivos dele, e não o perfil do Matrix.
+    for (nome, _) in std::env::vars_os() {
+        let n = nome.to_string_lossy().into_owned();
+        if ["CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"].contains(&n.as_str()) || n.starts_with("CARGO_CFG_") || n.starts_with("CARGO_FEATURE_") || n.starts_with("CARGO_PROFILE_") { cmd.env_remove(nome); }
+    }
+    assert!(cmd.status().expect("cargo do quick resume").success(), "compilar o quick resume");
+    let destino = destination.join("media/retomar");
+    std::fs::create_dir_all(&destino).expect("pasta media/retomar");
+    for nome in ["matrix_retomar.dll", "matrix_retomar_host.exe"] {
+        std::fs::copy(saida.join("x86_64-pc-windows-msvc/release").join(nome), destino.join(nome)).expect("copiar o quick resume");
     }
 }
 

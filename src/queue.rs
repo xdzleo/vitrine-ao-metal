@@ -28,17 +28,14 @@ use std::path::{Path, PathBuf};
 
 /// Teto absoluto de transferências ao mesmo tempo.
 ///
-/// Não existe "tudo". Com o link local como gargalo e a mesma soma de bytes,
-/// servir N em paralelo termina TODOS em N·T e o primeiro também em N·T; em
-/// ordem, o primeiro termina em T — e o primeiro é o único que a pessoa quer
-/// jogar hoje. Três é o teto de quem insistir, não uma recomendação.
-///
-/// E ISTO DEPENDE DE UMA PREMISSA QUE NÃO FOI MEDIDA: a aritmética acima só
-/// vale se o gargalo for o link local. Se o Real-Debrid estrangular POR
-/// CONEXÃO, T não é constante e uma transferência só deixa banda parada. O
-/// número que reabre a decisão é: um arquivo do RD com 1 conexão contra 3
-/// nesta casa. Enquanto ele não existir, o padrão é 1.
-pub const MAX_SIMULTANEOS: usize = 3;
+/// Não existe "tudo": cada torrent abre centenas de conexões, e o que passa disto pesa no
+/// roteador sem baixar mais.
+pub const MAX_SIMULTANEOS: usize = 5;
+
+/// Quantas de fábrica. Com o link da casa como gargalo, juntas ou em ordem a última termina na
+/// mesma hora; mas um torrent de poucos pares não enche o link sozinho, e os outros parados na
+/// fila deixavam banda sobrando. Quem quer o primeiro logo põe 1 em Configurações > Downloads.
+pub const PADRAO_SIMULTANEOS: usize = 3;
 
 /// Quanto tempo o Real-Debrid pode ficar sem andar antes de a tarefa ser
 /// declarada travada. Trinta minutos: um magnético frio no RD demora, e um
@@ -385,6 +382,8 @@ pub struct Job {
     pub criada: u64,
     pub tentativas: u8,
     pub caiu: Vec<(Degrau, Why)>,
+    /// A pessoa mandou baixar este na frente. No máximo um (ver `Queue::priorizar`).
+    pub primeiro: bool,
 }
 
 impl Job {
@@ -564,6 +563,7 @@ impl Queue {
                 existente.degrau = 0;
                 existente.tentativas = 0;
                 existente.caiu.clear();
+                existente.primeiro = false;
             }
             return id;
         }
@@ -583,6 +583,7 @@ impl Queue {
             criada: agora,
             tentativas: 0,
             caiu: Vec::new(),
+            primeiro: false,
         });
         id
     }
@@ -596,10 +597,36 @@ impl Queue {
         if self.transferindo() >= self.teto {
             return None;
         }
+        let pronta = |job: &&Job| job.state == State::Fila && job.pode_comecar();
         self.jobs
             .iter()
-            .find(|job| job.state == State::Fila && job.pode_comecar())
+            .filter(pronta)
+            .find(|job| job.primeiro)
+            .or_else(|| self.jobs.iter().find(pronta))
             .map(|job| job.id)
+    }
+
+    /// Põe este na frente dos outros, ou tira. Devolve as tarefas que mudaram.
+    pub fn priorizar(&mut self, id: u64, sim: bool) -> Vec<u64> {
+        let mut mudou = Vec::new();
+        for job in &mut self.jobs {
+            let vale = sim && job.id == id;
+            if job.primeiro != vale {
+                job.primeiro = vale;
+                mudou.push(job.id);
+            }
+        }
+        mudou
+    }
+
+    /// Quem tem que dar a vaga ao primeiro da fila: ele espera, e todas estão com outros.
+    /// O último a entrar na fila é quem sai.
+    pub fn quem_cede(&self) -> Option<u64> {
+        let espera = self.jobs.iter().any(|j| j.primeiro && j.state == State::Fila && j.pode_comecar());
+        if !espera || self.transferindo() < self.teto {
+            return None;
+        }
+        self.jobs.iter().rev().find(|j| j.state == State::Transferindo && !j.primeiro).map(|j| j.id)
     }
 
     /// O executor toma a vaga ANTES de qualquer `await`, e confere o teto ELE
@@ -834,6 +861,7 @@ impl Queue {
             hash = fnv_u64(hash, job.id);
             hash = fnv_u64(hash, job.state.ordinal());
             hash = fnv_u64(hash, job.degrau as u64);
+            hash = fnv_u64(hash, u64::from(job.primeiro));
             hash = fnv_u64(hash, job.slots.len() as u64);
             hash = fnv_u64(hash, job.atual().map_or(u64::MAX, |i| i as u64));
         }
@@ -891,13 +919,13 @@ impl Queue {
             State::Entregue => 7,
             State::Pronta => 8,
         };
-        let mut ids: Vec<(u8, u64, u64)> = self
+        let mut ids: Vec<(u8, bool, u64, u64)> = self
             .jobs
             .iter()
-            .map(|job| (peso(&job.state), job.criada, job.id))
+            .map(|job| (peso(&job.state), !job.primeiro, job.criada, job.id))
             .collect();
-        ids.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        ids.into_iter().map(|(_, _, id)| id).collect()
+        ids.sort_by_key(|&(peso, depois, criada, _)| (peso, depois, criada));
+        ids.into_iter().map(|(.., id)| id).collect()
     }
 }
 
@@ -1193,14 +1221,14 @@ pub fn folder_name(titulo: &str, id: u64) -> String {
 ///
 /// OS DOIS LADOS DO SILÊNCIO: um `0` lido literalmente congela a fila para
 /// sempre; lixo lido como infinito abre vinte downloads. Vazio, ausente, zero,
-/// negativo e lixo caem todos em 1, e o teto é 3 — não existe "tudo".
+/// negativo e lixo caem todos no padrão, e o teto é `MAX_SIMULTANEOS`.
 pub fn slots_from(raw: &str) -> usize {
     raw.trim()
         .parse::<i64>()
         .ok()
         .filter(|n| *n > 0)
         .map(|n| n as usize)
-        .unwrap_or(1)
+        .unwrap_or(PADRAO_SIMULTANEOS)
         .min(MAX_SIMULTANEOS)
 }
 
@@ -1323,6 +1351,9 @@ pub fn render_one(job: &Job) -> String {
     out.push_str(&format!("total={}\n", job.total));
     out.push_str(&format!("criada={}\n", job.criada));
     out.push_str(&format!("tentativas={}\n", job.tentativas));
+    if job.primeiro {
+        out.push_str("primeiro=1\n");
+    }
     out.push_str("# Um `arq=` por arquivo, NA ORDEM em que serao baixados. A ordem E a\n");
     out.push_str("# identidade; nao existe indice do arquivo corrente gravado.\n");
     for slot in &job.slots {
@@ -1360,6 +1391,7 @@ pub fn parse(texto: &str) -> Result<Job, &'static str> {
     let mut criada = 0u64;
     let mut tentativas = 0u8;
     let mut slots = Vec::new();
+    let mut primeiro = false;
 
     for linha in texto.lines() {
         let linha = linha.trim();
@@ -1383,6 +1415,7 @@ pub fn parse(texto: &str) -> Result<Job, &'static str> {
             "debrid_id" => debrid_id = valor.to_string(),
             "total" => total = valor.parse().unwrap_or(0),
             "criada" => criada = valor.parse().unwrap_or(0),
+            "primeiro" => primeiro = valor == "1",
             "tentativas" => tentativas = valor.parse().unwrap_or(0),
             "arq" => {
                 let mut campos = valor.splitn(4, '|');
@@ -1449,6 +1482,7 @@ pub fn parse(texto: &str) -> Result<Job, &'static str> {
         criada,
         tentativas,
         caiu: Vec::new(),
+        primeiro,
     })
 }
 
@@ -2020,10 +2054,10 @@ mod tests {
     #[test]
     fn zero_simultaneos_cai_no_padrao() {
         for entrada in ["", "0", "-2", "2,5", "tudo", "  ", "abc"] {
-            assert_eq!(slots_from(entrada), 1, "entrada {entrada:?}");
+            assert_eq!(slots_from(entrada), PADRAO_SIMULTANEOS, "entrada {entrada:?}");
         }
+        assert_eq!(slots_from("1"), 1);
         assert_eq!(slots_from("2"), 2);
-        assert_eq!(slots_from("3"), 3);
         // Não existe "tudo": nove vira o teto, não nove.
         assert_eq!(slots_from("9"), MAX_SIMULTANEOS);
     }

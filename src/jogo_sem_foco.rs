@@ -112,7 +112,7 @@ const RECEM_ABERTO: u64 = 60 * 10_000_000;
 fn arquivo_das_quedas() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Vitrine").join("jogos-componente.txt"))
 }
-fn quedas_em(texto: &str, exe: &str) -> usize {
+pub(crate) fn quedas_em(texto: &str, exe: &str) -> usize {
     texto.lines().filter(|l| l.trim().eq_ignore_ascii_case(exe)).count()
 }
 fn quedas(exe: &str) -> usize {
@@ -125,7 +125,7 @@ fn anotar_queda(exe: &str) {
     eprintln!("componente do jogo: o jogo caiu logo depois; da próxima vez ele entra mais tarde ou não entra");
 }
 /// Um erro do Windows (0xC...), e não um jogo que a pessoa fechou.
-fn caiu(codigo: u32, depois: std::time::Duration) -> bool {
+pub(crate) fn caiu(codigo: u32, depois: std::time::Duration) -> bool {
     codigo >= 0xC000_0000 && codigo != 0xC000_013A && depois.as_secs() < 90
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -184,11 +184,11 @@ pub fn ligado() -> bool { GUARDA.load(Ordering::Acquire) }
 fn entries(text: &str) -> impl Iterator<Item = &str> {
     text.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#'))
 }
-fn protegido(path: &str) -> bool {
+pub(crate) fn protegido(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
     entries(PROTECTED).any(|s| path.contains(s))
 }
-fn arquitetura(exe: &Path) -> Option<&'static str> {
+pub(crate) fn arquitetura(exe: &Path) -> Option<&'static str> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(exe).ok()?;
     let mut dos = [0u8; 64]; file.read_exact(&mut dos).ok()?;

@@ -27,7 +27,7 @@ const PROTEGIDOS: &[&str] = &[
     "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "lsaiso.exe", "svchost.exe",
     "fontdrvhost.exe", "dwm.exe", "sihost.exe", "ctfmon.exe", "msmpeng.exe", "audiodg.exe",
     "vitrine.exe", "vitrine_shell.exe", "vitrine_sensor.exe", "ui_bridge.exe", "steam_achievements.exe",
-    "torrent_host.exe", "xodus-service.exe",
+    "torrent_host.exe", "xodus-service.exe", "matrix_celular.exe", "matrix_retomar_host.exe",
 ];
 
 pub fn protegido(nome: &str) -> bool {
@@ -83,6 +83,23 @@ unsafe fn ler_descricao(caminho: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// O executável e o nome amigável de um processo ("chrome.exe", "Google Chrome").
+pub fn nome_do_pid(pid: u32) -> Option<(String, String)> {
+    let caminho = unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let r = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n);
+        let _ = CloseHandle(h);
+        r.ok()?;
+        String::from_utf16_lossy(&buf[..n as usize])
+    };
+    let exe = caminho.rsplit('\\').next()?.to_string();
+    let nome = descricao(&caminho);
+    let nome = if nome.is_empty() { exe.trim_end_matches(".exe").to_string() } else { nome };
+    Some((exe, nome))
 }
 
 /// Os PIDs com janela na barra de tarefas, com o título da janela.
@@ -145,14 +162,14 @@ fn instantaneo() -> Vec<Proc> {
     saida
 }
 
-fn sistema() -> Option<(u64, u64)> {
+pub fn sistema() -> Option<(u64, u64)> {
     let (mut i, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
     unsafe { GetSystemTimes(Some(&mut i), Some(&mut k), Some(&mut u)).ok()?; }
     // (ocioso, total): o tempo de núcleo já inclui o ocioso.
     Some((tempo(i), tempo(k) + tempo(u)))
 }
 
-fn memoria_total() -> (u64, u64) {
+pub fn memoria_total() -> (u64, u64) {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     unsafe { if GlobalMemoryStatusEx(&mut m).is_err() { return (0, 0); } }

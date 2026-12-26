@@ -272,11 +272,11 @@ fn grupos(v: Vai, ui: &UiState) -> Colunas {
         Vai::Secao(s) => match s {
             Secao::Fontes => vec![("Catálogo", (0..lista::FONTES_ACTIONS).collect()), ("Suas fontes", (lista::FONTES_ACTIONS..n).collect())],
             Secao::Debrid => vec![("Conta", (0..n).collect())],
-            Secao::Downloads => vec![("Local", (0..n).collect())],
+            Secao::Downloads => vec![("Local", vec![0]), ("Fila", vec![lista::DOWNLOADS_JUNTOS])],
             Secao::Som => vec![("Áudio dos alto-falantes", vec![1, L_AUDIO]), ("Avançado", vec![0])],
             Secao::Notificacoes => vec![("", (0..n).collect())],
             Secao::Controle => vec![("Botões", vec![0, 1, 2]), ("Jogo na TV", vec![3]), ("Mouse e teclado do controle", vec![lista::CONTROLE_ZONA, lista::CONTROLE_TECLADO]), ("Aparelhos ligados", (lista::CONTROLE_FIXAS..n).collect())],
-            Secao::Aplicativos => vec![("Launchers", vec![0, 1, 4]), ("Steam", vec![2, 3])],
+            Secao::Aplicativos => vec![("Launchers", vec![0, 1, 4]), ("Jogos", vec![5]), ("Steam", vec![2, 3])],
             Secao::Xbox => vec![("Perfil", vec![0, 1, 4]), ("Contas guardadas", (lista::XBOX_ACTIONS..n).collect())],
             Secao::Nuvem => vec![("Onde guardar", (0..lista::NUVEM_AUTOMATICO).collect()), ("Sincronização", vec![lista::NUVEM_AUTOMATICO, lista::NUVEM_TODOS]), ("Avançado", vec![lista::NUVEM_CREDENCIAL, lista::NUVEM_SAIR])],
             Secao::Celular => vec![("", vec![0]), ("", vec![L_REMOTO, L_CONTROLES, L_ENERGIA])],
@@ -353,6 +353,7 @@ fn valor(s: Secao, i: usize, ui: &UiState, l: &Linha) -> String {
             _ => "Ainda não baixada".into(),
         },
         (Secao::Debrid, 0) if ui.debrid_ok => "Conectada".into(),
+        (Secao::Downloads, lista::DOWNLOADS_JUNTOS) => if ui.download_juntos == 1 { "1 por vez".into() } else { format!("Até {}", ui.download_juntos) },
         (Secao::Downloads, _) if !ui.download_pasta.is_empty() => ui.download_pasta.clone(),
         (Secao::Som, 1) if ui.audio.available => if ui.audio.muted { "Mudo".into() } else { format!("{}%", ui.audio.percent) },
         // Uma explicação comprida não é valor: ela já aparece inteira do lado.
@@ -881,7 +882,7 @@ fn cartao(t: &mut Tela, s: Secao) -> Option<f32> {
         Secao::Celular => {
             t.ret(X0, Y0, CW, 490.0, 3.0, CARTAO);
             let mut y = t.corrido(R26, X0 + 24.0, 307.0, "Com os recursos remotos ligados, você entra neste console pelo celular a qualquer momento.", CW - 48.0, 4, TEXTO) + ENTRELINHA;
-            for l in ["• Veja a sua biblioteca", "• Baixe jogos novos", "• Pause e acompanhe os downloads", "• O celular precisa estar na mesma rede do console"] { y = t.corrido(R26, X0 + 24.0, y, l, CW - 48.0, 2, TEXTO); }
+            for l in ["• Ligue o Matrix e abra jogos", "• Troque de tela, de som e de volume", "• Baixe jogos e acompanhe os downloads", "• O celular precisa estar na mesma rede do console"] { y = t.corrido(R26, X0 + 24.0, y, l, CW - 48.0, 2, TEXTO); }
             Some(773.0)
         }
         _ => None,

@@ -123,7 +123,16 @@ fn enumerate_on(device: &[u16]) -> Vec<DEVMODEW> {
     }
 }
 pub fn list() -> Vec<Mode> {
-    let mut modes: Vec<_> = enumerate().iter().map(mode).collect();
+    ordenar(&enumerate())
+}
+/// Os modos de uma tela qualquer (`\\.\DISPLAY2`), sem mudar a que este processo usa.
+#[allow(dead_code)]
+pub fn list_de(gdi: &str) -> Vec<Mode> {
+    let device: Vec<u16> = gdi.encode_utf16().chain(std::iter::once(0)).collect();
+    ordenar(&enumerate_on(&device))
+}
+fn ordenar(modos: &[DEVMODEW]) -> Vec<Mode> {
+    let mut modes: Vec<_> = modos.iter().map(mode).collect();
     modes.sort_unstable_by(|a, b| b.cmp(a));
     modes.dedup();
     modes

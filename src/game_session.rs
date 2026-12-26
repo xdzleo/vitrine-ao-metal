@@ -11,12 +11,17 @@ pub struct Game {
     pub xbox_account: String,
 }
 pub enum Command { Launch(Game), Resume, ProcessExited, Shutdown, Close, Capture(crate::game_capture::Kind), Metrics,
+    /// Quick resume: leva o jogo aberto para o SSD; fecha um dos guardados.
+    Guardar, Descartar(String),
     /// Há uma janela desta abertura na tela esperando a pessoa (um launcher que
     /// a sessão não enxerga, por morar fora da pasta do jogo): o prazo recomeça.
     Hold }
 #[derive(Debug)]
 pub enum Event { /// Um jogo rodando que a Tungsten não abriu (ou perdeu de vista) virou a sessão.
-    Adopted(Game), ResumeTarget(crate::bridge_model::Target,u64), Launcher(crate::bridge_model::Target), TimedOut(String), Preparing(String,u8), Notice(String), Capture(crate::bridge_model::Target,crate::game_capture::Kind), Metrics(Metrics), Started(Game), Recovered(Game), History(std::collections::BTreeMap<String,crate::session_store::Played>), Ended, Error(String) }
+    Adopted(Game), ResumeTarget(crate::bridge_model::Target,u64), Launcher(crate::bridge_model::Target), TimedOut(String), Preparing(String,u8), Notice(String), Capture(crate::bridge_model::Target,crate::game_capture::Kind), Metrics(Metrics), Started(Game), Recovered(Game),
+    /// O jogo está indo para o SSD; já foi, e a sessão ficou vazia; a lista dos guardados mudou.
+    Guardando(String), Guardado(Game), Guardados,
+    History(std::collections::BTreeMap<String,crate::session_store::Played>), Ended, Error(String) }
 static FOCUS_EPOCH:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
 /// O que a tela diz quando o jogo morre logo ao abrir.
 fn fechou_ao_abrir(nome: &str, code: u32) -> String {
@@ -49,6 +54,9 @@ impl Service {
                 // abrem do mesmo jeito; tirar a pessoa da ficha ou da biblioteca por isso era o defeito.
                 Ok(store)=>Some(store),Err(e)=>{let _=events.send(Event::Notice(format!("Histórico indisponível: {e}")));None}
             };
+            crate::retomar::carregar();
+            let mut pecas=crate::retomar::Pecas::default();
+            let mut podei=Instant::now();
             let mut active=store.as_ref().and_then(|s|s.active()).and_then(Session::restore);
             if let Some(store)=store.as_mut(){
                 if let Some(s)=&active {
@@ -73,7 +81,7 @@ impl Service {
                         // O componente entrando no jogo que abriu agora: chega antes da tela cheia dele.
                         
                         .min(Duration::from_millis(match active.as_ref().filter(|s|s.opened.elapsed().as_secs()<60) {
-                            Some(_) if sem_foco.com_pressa() => 120,
+                            Some(s) if sem_foco.com_pressa()||!s.started&&pecas.com_pressa() => 120,
                             // Já entrou num, mas ele pode ser só quem chama o jogo de verdade.
                             Some(s) if !s.started && sem_foco.necessaria() => 200,
                             _ => 500,
@@ -119,6 +127,15 @@ impl Service {
                         if let Some(target)=target{let _=events.send(Event::Capture(target,kind));}
                         else{let _=events.send(Event::Error("Nenhuma janela do jogo está disponível para captura.".into()));}
                     },
+                    Some((_,Command::Guardar))=>{
+                        if let Some(s)=active.as_mut(){
+                            match s.guardavel(&pecas){
+                                Some(quem)=>if guardar(s,quem,&mut store,&events)!=Ficou::Aberto{active=None;},
+                                None=>{let _=events.send(Event::Error(format!("{} não pode ser guardado. {}",s.game.name,crate::retomar::sem_peca())));}
+                            }
+                        }
+                    }
+                    Some((_,Command::Descartar(alvo)))=>{crate::retomar::descartar(&alvo);let _=events.send(Event::Guardados);}
                     Some((_,Command::Close))=>{
                         if let Some(s)=active.as_mut(){
                             match s.close(){Ok(())=>{finish(&mut store,s,&events);active=None;let _=events.send(Event::Ended);},Err(e)=>{let _=events.send(Event::Error(e));}}
@@ -134,6 +151,11 @@ impl Service {
                             if active.as_ref().unwrap().started {let _ = events.send(Event::Started(game));}
                             continue;
                         }
+                        // QUICK RESUME: o jogo aberto vai para o SSD em vez de fechar.
+                        if let Some((s,quem)) = active.as_mut().and_then(|s|s.guardavel(&pecas).map(|q|(s,q))) {
+                            if guardar(s,quem,&mut store,&events)==Ficou::Aberto {continue;}
+                            active=None;
+                        }
                         if let Some(s) = active.as_mut() {
                             if let Err(error) = s.close() { let _ = events.send(Event::Error(error)); continue; }
                             finish(&mut store,s,&events);
@@ -141,7 +163,26 @@ impl Service {
                         if active.take().is_some() { let _ = events.send(Event::Ended); }
                         sem_foco = crate::jogo_sem_foco::Sessao::default();
                         waiting_second=None;last_launcher=None;
+                        pecas = crate::retomar::Pecas::default();
                         let _=events.send(Event::Preparing(game.name.clone(),launch_deadline(&game).as_secs() as u8));
+                        if crate::retomar::guardado(&game.target) {
+                            let voltou=crate::retomar::voltar(&game.target).and_then(|g|Session::de_volta(&g.jogo,&game));
+                            let _=events.send(Event::Guardados);
+                            if let Some(s)=voltou {
+                                if let Some(store)=store.as_mut(){
+                                    if let Err(e)=store.begin(s.saved(now())){let _=events.send(Event::Notice(e.to_string()));}
+                                    let _=events.send(Event::History(store.history()));
+                                }
+                                checkpoint=Instant::now();guarda=crate::tela_cheia::Guarda::default();
+                                let _=events.send(Event::Started(game));
+                                s.resume(next_focus(),&events);
+                                active=Some(s);
+                                continue;
+                            }
+                            let _=events.send(Event::Notice(format!("{} não voltou do quick resume e está abrindo do começo.",game.name)));
+                        }
+                        // A loja diz se o jogo é online: perguntado já, a resposta chega antes do jogo.
+                        if crate::retomar::ligado(){let _=crate::jogo_online::parecer(game.steam_id,crate::jogo_online::de_loja(&game.target));}
                         /* REPACK COM GOLDBERG SEM LISTA DE CONQUISTAS: escrever a lista
                          * ANTES de abrir, porque o emulador só a lê ao iniciar. */
                         let exe=Path::new(&game.target);
@@ -187,7 +228,9 @@ impl Service {
                         }
                     }
                     s.refresh();
-                    olhada=s.window().filter(|_|s.started).map(|j|(Instant::now(),j));
+                    let janela=s.window();
+                    if let Some(alvo)=janela.clone().or_else(||s.antes_da_janela()){pecas.cuidar(&alvo,s.root.as_deref(),&s.game.target,s.game.steam_id);}
+                    olhada=janela.filter(|_|s.started).map(|j|(Instant::now(),j));
                     if sem_foco.necessaria() {
                         if let Some(target) = s.window() {
                             let paths: Vec<_> = s.processes.iter().filter_map(|p| p.path().map(Path::to_path_buf)).collect();
@@ -284,7 +327,13 @@ impl Service {
                         checkpoint=Instant::now();
                     }
                 }
-                if active.is_none() { sem_foco = crate::jogo_sem_foco::Sessao::default(); crate::guarda_tv::alvo(0, &[]); }
+                if active.is_none() { sem_foco = crate::jogo_sem_foco::Sessao::default(); pecas=crate::retomar::Pecas::default(); crate::guarda_tv::alvo(0, &[]); }
+                if crate::retomar::quantos()!=0 && podei.elapsed()>=Duration::from_secs(2) {
+                    podei=Instant::now();
+                    let antes=crate::retomar::quantos();
+                    crate::retomar::podar();
+                    if crate::retomar::quantos()!=antes{let _=events.send(Event::Guardados);}
+                }
             }
             crate::guarda_tv::alvo(0, &[]);
             drop(sem_foco);
@@ -313,6 +362,29 @@ fn finish(store:&mut Option<crate::session_store::Store>,s:&Session,events:&crat
         let result=if s.started{store.elapsed(s.identities(),at,s.last_alive.saturating_duration_since(s.counted).as_secs()).and_then(|_|store.end())}else{store.end()};
         if let Err(e)=result{let _=events.send(Event::Notice(e.to_string()));}
         let _=events.send(Event::History(store.history()));
+    }
+    crate::retomar::esquecer(&s.game.target);
+}
+#[derive(PartialEq)]
+enum Ficou { Aberto, Guardado, Fechado }
+/// Leva o jogo da sessão para o SSD. O que ficar aberto segue como estava, e a pessoa sabe por quê.
+fn guardar(s:&mut Session,(pid,nasceu):(u32,u64),store:&mut Option<crate::session_store::Store>,events:&crate::wake::Sender<Event>)->Ficou{
+    use crate::retomar::Falha;
+    let _=events.send(Event::Guardando(s.game.name.clone()));
+    s.refresh();
+    match crate::retomar::guardar(s.saved(crate::session_store::now()),pid,nasceu){
+        Ok(())=>{finish(store,s,events);let _=events.send(Event::Guardado(s.game.clone()));Ficou::Guardado}
+        Err(Falha::Fica(motivo))=>{
+            // Da próxima vez é como sempre foi: abrir outro jogo fecha este.
+            s.nao_guarda=true;
+            let _=events.send(Event::Error(format!("Não consegui guardar {}: {motivo}. Ele continua aberto; se abrir outro jogo assim mesmo, ele fecha.",s.game.name)));
+            Ficou::Aberto
+        }
+        Err(Falha::Fechou(motivo))=>{
+            finish(store,s,events);let _=events.send(Event::Ended);
+            let _=events.send(Event::Notice(format!("{} fechou ao ser guardado: {motivo}.",s.game.name)));
+            Ficou::Fechado
+        }
     }
 }
 
@@ -374,8 +446,24 @@ fn pasta_da_loja(steam_id: u32, target: &str) -> Option<PathBuf> {
 }
 /// `waiting` é de onde o prazo de abertura conta: recomeça enquanto um launcher
 /// visível espera a pessoa (Batman: Arkham, configurações antes do Play).
-struct Session { game: Game, root: Option<PathBuf>, processes: Vec<Process>, last_alive: Instant, opened:Instant, waiting:Instant, started:bool, counted:Instant }
+struct Session { game: Game, root: Option<PathBuf>, processes: Vec<Process>, last_alive: Instant, opened:Instant, waiting:Instant, started:bool, counted:Instant,
+    /// O quick resume já não deu certo com este jogo nesta abertura.
+    nao_guarda:bool }
 impl Session {
+    /// O processo que o quick resume pode levar: o da janela do jogo, com a peça dentro.
+    fn guardavel(&self,pecas:&crate::retomar::Pecas)->Option<(u32,u64)>{
+        if !crate::retomar::ligado()||self.nao_guarda||!self.started{return None;}
+        self.window().map(|t|(t.pid,t.born)).filter(|&(p,n)|pecas.pronta(p,n))
+    }
+    /// A sessão de um jogo que voltou do SSD. A janela dele reaparece um instante depois.
+    fn de_volta(salvo:&crate::session_store::Active,pedido:&Game)->Option<Self>{
+        let ate=Instant::now()+Duration::from_secs(3);
+        loop{
+            if let Some(mut s)=Self::restore(salvo){s.game=pedido.clone();return Some(s);}
+            if Instant::now()>=ate{return None;}
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     fn deadline(&self) -> Duration { launch_deadline(&self.game) }
     fn launcher(&self)->Option<crate::bridge_model::Target>{
         struct Visit<'a>{processes:&'a[Process],found:Option<crate::bridge_model::Target>}
@@ -442,7 +530,7 @@ impl Session {
         if !processes.iter().any(is_game_process){return None;}
         let root=pasta_da_loja(saved.steam_id,&saved.target);
         Some(Self{game:Game{target:saved.target.clone(),name:saved.name.clone(),steam_id:saved.steam_id,xbox_id:saved.xbox_id,..Default::default()},
-            root,processes,last_alive:Instant::now(),opened:Instant::now(),waiting:Instant::now(),started:true,counted:Instant::now()})
+            root,processes,last_alive:Instant::now(),opened:Instant::now(),waiting:Instant::now(),started:true,counted:Instant::now(),nao_guarda:false})
     }
     fn launch(game: Game) -> Result<Self, String> {
         let root = if pela_loja(&game) {
@@ -452,7 +540,7 @@ impl Session {
             None // Local targets are tracked by returned handle, never by a broad folder.
         };
         let handle = if game.target.starts_with(crate::emulators::PREFIX){crate::emulators::start(&game.target)?}else{crate::launch::start_tracked(&game.target).ok_or("Nao consegui abrir esse jogo")?};
-        let mut session = Self { game, root, processes: Vec::new(), last_alive: Instant::now(),opened:Instant::now(),waiting:Instant::now(),started:false,counted:Instant::now() };
+        let mut session = Self { game, root, processes: Vec::new(), last_alive: Instant::now(),opened:Instant::now(),waiting:Instant::now(),started:false,counted:Instant::now(),nao_guarda:false };
         // Steam's returned process is the client or a temporary launcher, never the game.
         if !handle.is_invalid() {
             if !pela_loja(&session.game) {
@@ -549,7 +637,7 @@ const APIS_3D: &[&str] = &["d3d9.dll", "d3d10.dll", "d3d10_1.dll", "d3d11.dll", 
 
 /// As pastas onde moram jogos (lidas uma vez por sessão do serviço).
 fn raizes_de_jogos() -> Vec<PathBuf> {
-    let mut r = vec![PathBuf::from("C:\\Vitrine")];
+    let mut r = crate::download::pastas_nos_discos();
     if let Some(l) = std::env::var_os("LOCALAPPDATA") { r.push(PathBuf::from(l).join("Vitrine").join("Jogos")); }
     if let Some(root) = crate::installed::steam_root() {
         r.extend(crate::installed::steam_libraries(&root).into_iter().map(|l| l.join("common")));
@@ -611,7 +699,7 @@ fn adotar(raizes: &[PathBuf]) -> Option<Session> {
         if IsWindowVisible(hwnd).as_bool() && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0
             && !IsIconic(hwnd).as_bool() {
             let mut pid = 0; GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid != 0 && pid != GetCurrentProcessId() { v.janelas.push((hwnd, pid)); }
+            if pid != 0 && pid != GetCurrentProcessId() && !crate::retomar::e_guardado(pid) { v.janelas.push((hwnd, pid)); }
         }
         BOOL(1)
     }
@@ -645,7 +733,7 @@ fn adotar(raizes: &[PathBuf]) -> Option<Session> {
         let mut p = p; p.was_game = true;
         eprintln!("sessão: jogo adotado {} ({})", game.name, exe.display());
         return Some(Session { game, root, processes: vec![p], last_alive: Instant::now(), opened: Instant::now(),
-            waiting: Instant::now(), started: true, counted: Instant::now() });
+            waiting: Instant::now(), started: true, counted: Instant::now(), nao_guarda: false });
     }
     None
 }
@@ -824,6 +912,87 @@ pub unsafe fn foreground_at(hwnd:HWND,ticket:u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A TROCA DE VERDADE, pela sessão inteira: abre um jogo de mentira, abre outro (o primeiro vai
+    /// para o SSD), volta para o primeiro (o segundo vai) e fecha um guardado. Usa a placa integrada:
+    /// `JOGUINHO=<joguinho.exe> RETOMAR=<pasta das peças> cargo test o_quick_resume_troca -- --ignored`.
+    #[test]
+    #[ignore]
+    fn o_quick_resume_troca_de_jogo_e_volta() {
+        let casa = std::env::temp_dir().join(format!("matrix-quick-resume-{}", std::process::id()));
+        let (jogos, pecas) = (casa.join("jogos"), std::env::current_exe().unwrap().parent().unwrap().join("media/retomar"));
+        std::fs::create_dir_all(&jogos).unwrap();
+        std::fs::create_dir_all(&pecas).unwrap();
+        for f in ["matrix_retomar.dll", "matrix_retomar_host.exe"] { std::fs::copy(Path::new(&std::env::var("RETOMAR").unwrap()).join(f), pecas.join(f)).unwrap(); }
+        // O histórico e os guardados de mentira ficam longe dos da pessoa.
+        for (k, v) in [("LOCALAPPDATA", casa.as_os_str()), ("JOGUINHO_DIARIO", jogos.as_os_str()), ("MATRIX_RETOMAR_TESTE", "1".as_ref())] { unsafe { std::env::set_var(k, v); } }
+        crate::tela_cheia::ligar(false);
+        let jogo = |nome: &str| {
+            let pasta = jogos.join(nome);
+            std::fs::create_dir_all(&pasta).unwrap();
+            let exe = pasta.join(format!("{nome}.exe"));
+            std::fs::copy(std::env::var("JOGUINHO").unwrap(), &exe).unwrap();
+            Game { name: nome.into(), target: exe.to_string_lossy().into_owned(), ..Default::default() }
+        };
+        let (a, b) = (jogo("alfa"), jogo("beta"));
+        let s = Service::start();
+        let ate = |oque: &str, quer: &dyn Fn(&Event) -> bool| {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(60) {
+                match s.poll() {
+                    Some(e) => {
+                        if !matches!(e, Event::History(_) | Event::Preparing(..) | Event::Metrics(_)) { eprintln!("  {:.1} s {e:?}", t.elapsed().as_secs_f32()); }
+                        assert!(!matches!(e, Event::Error(_) | Event::TimedOut(_)), "{oque}: {e:?}");
+                        if quer(&e) { return; }
+                    }
+                    None => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            panic!("{oque}: não veio");
+        };
+        // As contas do jogo, feitas por ele a cada poucos quadros: a RAM e a memória da placa inteiras.
+        let certo = |g: &Game| {
+            let ver = || std::fs::read_to_string(jogos.join(&g.name).with_extension("txt")).unwrap();
+            let (t, antes) = (Instant::now(), ver().lines().count());
+            while ver().lines().count() < antes + 2 { assert!(t.elapsed() < Duration::from_secs(40), "{} parado:\n{}", g.name, ver()); std::thread::sleep(Duration::from_millis(50)); }
+            assert!(!ver().contains("RUIM") && !ver().contains("QUEDA"), "{}", ver());
+        };
+        let abriu = |g: &Game| { let n = g.name.clone(); move |e: &Event| matches!(e, Event::Started(j) if j.name == n) };
+        let foi = |g: &Game| { let n = g.name.clone(); move |e: &Event| matches!(e, Event::Guardado(j) if j.name == n) };
+        s.send(Command::Launch(a.clone()));
+        ate("abrir alfa", &abriu(&a));
+        std::thread::sleep(Duration::from_secs(8));
+        certo(&a);
+        s.send(Command::Launch(b.clone()));
+        ate("guardar alfa", &foi(&a));
+        assert!(crate::retomar::guardado(&a.target));
+        ate("abrir beta", &abriu(&b));
+        std::thread::sleep(Duration::from_secs(8));
+        certo(&b);
+        for _ in 0..2 {
+            for (vai, volta) in [(&b, &a), (&a, &b)] {
+                s.send(Command::Launch(volta.clone()));
+                ate("guardar o da frente", &foi(vai));
+                ate("voltar", &abriu(volta));
+                assert!(crate::retomar::guardado(&vai.target) && !crate::retomar::guardado(&volta.target));
+                certo(volta);
+            }
+        }
+        // Pelo menu: guarda o que está aberto, e a sessão fica vazia.
+        s.send(Command::Guardar);
+        ate("guardar pelo menu", &foi(&b));
+        assert_eq!(crate::retomar::quantos(), 2);
+        s.send(Command::Descartar(b.target.clone()));
+        ate("fechar o guardado", &|e| matches!(e, Event::Guardados));
+        assert_eq!(crate::retomar::lista().iter().map(|g| g.jogo.name.as_str()).collect::<Vec<_>>(), ["alfa"]);
+        // Um guardado que o Windows encerrou sai da lista sozinho.
+        crate::retomar::lista()[0].jogo.processes.iter().for_each(|p| { let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &p.pid.to_string()]).output(); });
+        ate("perceber o fim dele", &|e| matches!(e, Event::Guardados));
+        assert_eq!(crate::retomar::quantos(), 0);
+        drop(s);
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = std::fs::remove_dir_all(casa);
+    }
+
     #[test]
     fn antes_da_janela_o_jogo_e_o_maior_que_nao_e_auxiliar() {
         let l=|v:&[(&str,u64)]|o_do_jogo(&v.iter().map(|(n,t)|(n.to_string(),*t)).collect::<Vec<_>>());
@@ -850,7 +1019,7 @@ mod tests {
         let mut child = std::process::Command::new(dir.join("BmLauncher.exe")).current_dir(&dir).spawn().expect("BmLauncher");
         let process = Process::open(child.id()).expect("abrir o processo");
         let session = Session { game: Game { name: "Batman".into(), steam_id: 35140, ..Default::default() }, root: Some(dir.parent().unwrap().to_path_buf()),
-            processes: vec![process], last_alive: Instant::now(), opened: Instant::now(), waiting: Instant::now(), started: false, counted: Instant::now() };
+            processes: vec![process], last_alive: Instant::now(), opened: Instant::now(), waiting: Instant::now(), started: false, counted: Instant::now(), nao_guarda: false };
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut found = None;
         while found.is_none() && Instant::now() < deadline { found = session.launcher(); std::thread::sleep(Duration::from_millis(200)); }

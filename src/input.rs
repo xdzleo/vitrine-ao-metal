@@ -135,7 +135,7 @@ pub struct InputEvent {
 }
 
 impl InputEvent {
-    fn new(kind: Kind, at: u64) -> Self {
+    pub fn new(kind: Kind, at: u64) -> Self {
         Self { kind, at }
     }
 }

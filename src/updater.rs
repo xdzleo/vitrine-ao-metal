@@ -40,7 +40,9 @@ pub struct Client {
     release: Option<Release>,
     staged: Option<String>,
 }
-const REPO: &str = "https://api.github.com/repos/xdzleo/vitrine-ao-metal";
+// PELO NÚMERO, E NÃO PELO NOME: o repositório pode mudar de nome, e aqui nenhum redirecionamento
+// é seguido. As versões até a 3.1 usam o nome antigo.
+const REPO: &str = "https://api.github.com/repositories/1359456543";
 fn credential() -> PathBuf {
     // Segredo da conta: fica sempre na pasta do usuário, nunca em Program Files.
     store::user_root().join("github.dpapi")
