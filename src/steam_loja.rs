@@ -16,16 +16,17 @@
 //! `IClientAppManager::InstallApp` (o botão "Instalar" da Steam, sem abrir a janela
 //! dela) e lê o progresso por byte de `GetUpdateInfo`. Se o auxiliar falhar, cai no
 //! `steam://install/<appid>`, que sempre funciona, só que abrindo o diálogo.
+//! Pausar, retomar e cancelar vão pelo mesmo auxiliar, um jogo de cada vez (`cumprir`).
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::sync::{atomic::{AtomicUsize, Ordering}, mpsc, Arc, Mutex};
+use std::sync::{atomic::{AtomicU64, Ordering}, mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const PREFIXO: &str = "steam-loja:";
-/// A tela de downloads do cliente Steam: é lá que se pausa, retoma e cancela.
+/// A tela de downloads do cliente Steam: a saída quando ela não aceita o pedido por aqui.
 pub const DOWNLOADS: &str = "steam://open/downloads";
 const LOGIN_URL: &str = "https://store.steampowered.com/login/?redir=explore%2F";
 const EXPLORE_URL: &str = "https://store.steampowered.com/explore/";
@@ -76,10 +77,17 @@ pub enum Comando {
     Biblioteca,
     Baixar(u32),
     Esquecer(u32),
+    /// `true` pausa, `false` retoma.
+    Pausar(u32, bool),
+    /// Desiste do download novo (a Steam apaga o que veio) ou tira da fila a atualização de um
+    /// jogo instalado. O jogo instalado nunca é apagado.
+    Cancelar(u32),
 }
 
 pub struct Servico {
     comandos: mpsc::Sender<Comando>,
+    /// As ordens que não podem esperar atrás de um login ou da biblioteca sendo lida.
+    ordens: mpsc::Sender<Comando>,
     retrato: Arc<Mutex<(u64, Retrato)>>,
 }
 
@@ -91,13 +99,19 @@ impl Servico {
         let _ = std::thread::Builder::new().name("vitrine-steam-loja".into()).spawn(move || laco(entrada, compartilhado));
         let compartilhado = retrato.clone();
         let _ = std::thread::Builder::new().name("vitrine-steam-vigia".into()).spawn(move || vigiar(compartilhado));
-        let servico = Self { comandos, retrato };
+        let (ordens, entrada) = mpsc::channel::<Comando>();
+        let compartilhado = retrato.clone();
+        let _ = std::thread::Builder::new().name("vitrine-steam-ordens".into()).spawn(move || {
+            for ordem in entrada { cumprir(ordem, &compartilhado); }
+        });
+        let servico = Self { comandos, ordens, retrato };
         servico.send(Comando::Estado);
         servico
     }
 
     pub fn send(&self, comando: Comando) {
-        let _ = self.comandos.send(comando);
+        let fila = if matches!(comando, Comando::Pausar(..) | Comando::Cancelar(_)) { &self.ordens } else { &self.comandos };
+        let _ = fila.send(comando);
     }
 
     pub fn poll(&self, visto: &mut u64) -> Option<Retrato> {
@@ -201,8 +215,10 @@ fn laco(entrada: mpsc::Receiver<Comando>, r: Compartilhado) {
                 // já ficou pronto não entra na conta: ela o anunciaria outra vez.
                 let mut pronto = false;
                 publicar(&r, |x| pronto = x.downloads.remove(&appid).is_some_and(|a| a.fim == Some(Ok(()))));
-                if !pronto { dispensados().insert(appid); }
+                if !pronto { dispensados().insert(appid, Instant::now()); }
             }
+            // Ver `Servico::send`.
+            Comando::Pausar(..) | Comando::Cancelar(_) => {}
         }
     }
 }
@@ -337,6 +353,77 @@ fn auxiliar() -> Option<PathBuf> {
     [pasta.join("steam_achievements.exe"), pasta.join("media/steam_achievements.exe")].into_iter().find(|p| p.is_file())
 }
 
+/// Uma ordem ao cliente Steam (`install`, `pause`, `resume`, `cancel`), e a resposta dela.
+/// Com prazo: a Steam travada não pode prender as ordens seguintes.
+fn mandar(aux: &std::path::Path, steam: &str, appid: u32, ordem: &str) -> Result<(), String> {
+    let mut filho = std::process::Command::new(aux).args([steam, &appid.to_string(), ordem])
+        .creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null()).spawn().map_err(|e| format!("o auxiliar da Steam não abriu ({e})"))?;
+    let limite = Instant::now() + Duration::from_secs(20);
+    while filho.try_wait().map_err(|e| e.to_string())?.is_none() {
+        if Instant::now() > limite {
+            let _ = filho.kill();
+            let _ = filho.wait();
+            return Err("a Steam não respondeu".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let saida = filho.wait_with_output().map_err(|e| e.to_string())?;
+    resposta_da_ordem(&String::from_utf8_lossy(&saida.stdout))
+}
+
+fn resposta_da_ordem(saida: &str) -> Result<(), String> {
+    let v: serde_json::Value = saida.lines().last().and_then(|l| serde_json::from_str(l).ok()).ok_or("a Steam não respondeu")?;
+    match (v["status"].as_str(), v["result"].as_i64()) {
+        (Some("app"), Some(0)) => Ok(()),
+        (Some("app"), Some(n)) => Err(format!("a Steam recusou ({n})")),
+        _ => Err(v["message"].as_str().unwrap_or("a Steam não respondeu").to_string()),
+    }
+}
+
+/// Pausar, retomar e cancelar, na ordem em que foram pedidos.
+///
+/// ANTES O MATRIX SÓ ABRIA A JANELA DE DOWNLOADS DA STEAM, atrás da tela cheia: quem apertava
+/// não via nada acontecer. Ela só é aberta agora quando a Steam recusa o pedido.
+fn cumprir(ordem: Comando, r: &Compartilhado) {
+    let (appid, nome) = match ordem {
+        Comando::Pausar(id, true) => (id, "pause"),
+        Comando::Pausar(id, false) => (id, "resume"),
+        Comando::Cancelar(id) => (id, "cancel"),
+        _ => return,
+    };
+    let feito = (|| {
+        let steam = crate::installed::steam_root().ok_or("o cliente Steam não está instalado")?.to_string_lossy().into_owned();
+        let aux = auxiliar().ok_or("falta o auxiliar da Steam: reinstale o Matrix")?;
+        if nome != "cancel" {
+            mandar(&aux, &steam, appid, nome)?;
+            if nome == "resume" { chamar(appid); }
+            return Ok(());
+        }
+        let m = manifesto(appid);
+        let atualizacao = m.as_ref().is_some_and(|m| m.ja_foi_instalado())
+            || r.lock().unwrap_or_else(|e| e.into_inner()).1.downloads.get(&appid).is_some_and(|a| a.atualizacao);
+        // A vigia não traz a linha de volta enquanto a Steam desfaz o download.
+        dispensados().insert(appid, Instant::now());
+        let resposta = if m.is_none() { Ok(()) } // ainda na janela de confirmação da Steam
+            else { mandar(&aux, &steam, appid, if atualizacao { "pause" } else { "cancel" }) };
+        if let Err(motivo) = resposta {
+            dispensados().remove(&appid);
+            return Err(motivo);
+        }
+        publicar(r, |x| {
+            x.downloads.remove(&appid);
+            if atualizacao { x.aviso = "A atualização saiu da fila; o jogo continua instalado".into(); }
+        });
+        Ok(())
+    })();
+    if let Err(motivo) = feito {
+        let o_que = match nome { "pause" => "pausar", "resume" => "retomar", _ => "cancelar" };
+        publicar(r, |x| x.aviso = format!("Não deu para {o_que} por aqui ({motivo}): use a janela da Steam"));
+        crate::launch::hand_to_system(DOWNLOADS);
+    }
+}
+
 /// Pede a instalação ao cliente Steam e acompanha até ficar jogável.
 fn baixar(appid: u32, r: &Compartilhado) {
     let mudar = |muda: &dyn Fn(&mut Andamento)| publicar(r, |x| muda(x.downloads.entry(appid).or_default()));
@@ -348,13 +435,7 @@ fn baixar(appid: u32, r: &Compartilhado) {
     let steam = steam.to_string_lossy().into_owned();
     let aux = auxiliar();
     // 1. Pelo auxiliar: a Steam baixa quieta, sem roubar a tela.
-    let sem_dialogo = aux.as_ref().and_then(|aux| {
-        let saida = std::process::Command::new(aux).args([&steam, &appid.to_string(), "install"])
-            .creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-            .output().ok()?;
-        let v: serde_json::Value = serde_json::from_slice(String::from_utf8_lossy(&saida.stdout).lines().last()?.as_bytes()).ok()?;
-        (v["status"] == "app" && v["result"] == 0).then_some(())
-    }).is_some();
+    let sem_dialogo = aux.as_ref().is_some_and(|aux| mandar(aux, &steam, appid, "install").is_ok());
     // 2. Senão, o diálogo da própria Steam.
     if !sem_dialogo {
         let _ = std::process::Command::new("cmd").args(["/C", "start", "", &format!("steam://install/{appid}")])
@@ -368,26 +449,138 @@ fn baixar(appid: u32, r: &Compartilhado) {
 /* O que a Steam baixa por conta dela                                        */
 /* ------------------------------------------------------------------------ */
 
-/// Os downloads tirados da tela enquanto ainda corriam.
-fn dispensados() -> std::sync::MutexGuard<'static, std::collections::HashSet<u32>> {
-    static CONJUNTO: std::sync::OnceLock<Mutex<std::collections::HashSet<u32>>> = std::sync::OnceLock::new();
+/// Os downloads tirados da tela com a Steam ainda sabendo deles, e quando.
+fn dispensados() -> std::sync::MutexGuard<'static, HashMap<u32, Instant>> {
+    static CONJUNTO: std::sync::OnceLock<Mutex<HashMap<u32, Instant>>> = std::sync::OnceLock::new();
     CONJUNTO.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Quantos auxiliares ficam abertos de uma vez: cada um é um canal aberto na Steam, e ela tem
-/// teto de canais. O download parado não precisa de um: o `appmanifest` diz o mesmo.
-const CANAIS: usize = 4;
-static CANAIS_EM_USO: AtomicUsize = AtomicUsize::new(0);
-/// Uma vaga entre os `CANAIS`, devolvida ao sair.
-struct Canal;
-impl Canal {
-    fn pegar() -> Option<Self> {
-        CANAIS_EM_USO.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < CANAIS).then_some(n + 1)).ok().map(|_| Canal)
+/* ------------------------------------------------------------------------ */
+/* A leitura ao vivo: um auxiliar só, para todos os downloads                */
+/* ------------------------------------------------------------------------ */
+
+/// O que a Steam diz de um app a cada segundo.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Tique {
+    /// O instante da leitura, em milissegundos.
+    at: u64,
+    estado: u64,
+    /// O app que a Steam baixa agora (zero se nenhum).
+    da_vez: u64,
+    /// `false`: a fila inteira está parada (pausada na tela da Steam, ou por um jogo aberto).
+    ligada: bool,
+    baixado: u64,
+    a_baixar: u64,
+    gravado: u64,
+    a_gravar: u64,
+    confiavel: bool,
+}
+
+fn ler_tiques(linha: &str) -> Vec<(u32, Tique)> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(linha) else { return Vec::new() };
+    if v["status"] != "tick" { return Vec::new(); }
+    v["apps"].as_array().into_iter().flatten().filter_map(|app| {
+        let p = &app["progress"];
+        let n = |k: &str| p[k].as_u64().unwrap_or(0);
+        Some((app["app_id"].as_u64()? as u32, Tique {
+            at: v["at"].as_u64().unwrap_or(0),
+            estado: app["state"].as_u64().unwrap_or(0),
+            da_vez: v["downloading_app_id"].as_u64().unwrap_or(0),
+            ligada: v["downloads_enabled"] != false,
+            baixado: n("bytes_downloaded"), a_baixar: n("bytes_to_download"),
+            gravado: n("bytes_staged"), a_gravar: n("bytes_to_stage"),
+            confiavel: p["trusted"] == true,
+        }))
+    }).collect()
+}
+
+/// UM PROCESSO E UM CANAL NA STEAM PARA TODOS. Eram até quatro, um por download, e o quinto
+/// ficava sem número. Abre com o primeiro download e fecha com o último.
+struct Escuta {
+    entrada: std::process::ChildStdin,
+    /// (vaga, app, por onde vão os tiques dele).
+    ouvintes: Vec<(u64, u32, mpsc::Sender<Tique>)>,
+    /// Qual processo é este: a thread do anterior não mexe na escuta nova.
+    vez: u64,
+}
+static ESCUTA: Mutex<Option<Escuta>> = Mutex::new(None);
+static VAGAS: AtomicU64 = AtomicU64::new(1);
+
+fn escuta() -> std::sync::MutexGuard<'static, Option<Escuta>> { ESCUTA.lock().unwrap_or_else(|e| e.into_inner()) }
+
+/// Quem recebe os tiques de um app; ao sair, o auxiliar deixa de olhar para ele.
+struct Ouvinte {
+    vaga: u64,
+    appid: u32,
+    tiques: mpsc::Receiver<Tique>,
+}
+
+/// Os tiques deste app, um por segundo, até o auxiliar cair ou o ouvinte sair.
+fn ouvir(appid: u32, steam: &str, aux: &std::path::Path) -> Option<Ouvinte> {
+    use std::io::Write;
+    let mut g = escuta();
+    if g.is_none() {
+        // O zero abre sem app nenhum: todos entram pela linha `watch`.
+        let mut filho = std::process::Command::new(aux).args([steam, "0", "watch-install", "1000"])
+            .creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null()).spawn().ok()?;
+        let (entrada, saida, vez) = (filho.stdin.take()?, filho.stdout.take()?, VAGAS.fetch_add(1, Ordering::Relaxed));
+        std::thread::Builder::new().name("vitrine-steam-escuta".into()).spawn(move || {
+            for linha in std::io::BufReader::new(saida).lines().map_while(Result::ok) {
+                let tiques = ler_tiques(&linha);
+                let g = escuta();
+                let Some(e) = g.as_ref().filter(|e| e.vez == vez) else { break };
+                for (id, t) in tiques {
+                    for (.., canal) in e.ouvintes.iter().filter(|(_, app, _)| *app == id) { let _ = canal.send(t); }
+                }
+            }
+            // Caiu, ou ninguém mais ouve: os canais fecham, e cada download segue pelo manifesto.
+            escuta().take_if(|e| e.vez == vez);
+            let _ = filho.kill();
+            let _ = filho.wait();
+        }).ok()?;
+        *g = Some(Escuta { entrada, ouvintes: Vec::new(), vez });
+    }
+    let e = g.as_mut()?;
+    let (canal, tiques) = mpsc::channel();
+    let vaga = VAGAS.fetch_add(1, Ordering::Relaxed);
+    e.ouvintes.push((vaga, appid, canal));
+    let _ = writeln!(e.entrada, "watch {appid}");
+    Some(Ouvinte { vaga, appid, tiques })
+}
+
+impl Drop for Ouvinte {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let mut g = escuta();
+        let Some(e) = g.as_mut() else { return };
+        e.ouvintes.retain(|(vaga, ..)| *vaga != self.vaga);
+        if e.ouvintes.is_empty() {
+            *g = None; // fechar a entrada encerra o auxiliar
+        } else if !e.ouvintes.iter().any(|(_, app, _)| *app == self.appid) {
+            let _ = writeln!(e.entrada, "unwatch {}", self.appid);
+        }
     }
 }
-impl Drop for Canal {
-    fn drop(&mut self) { CANAIS_EM_USO.fetch_sub(1, Ordering::AcqRel); }
+
+/// Os downloads que a pessoa acabou de retomar: quem espera pelo manifesto volta a ouvir já.
+static CHAMADOS: (Mutex<Vec<u32>>, std::sync::Condvar) = (Mutex::new(Vec::new()), std::sync::Condvar::new());
+
+fn chamar(appid: u32) {
+    let mut g = CHAMADOS.0.lock().unwrap_or_else(|e| e.into_inner());
+    if !g.contains(&appid) { g.push(appid); }
+    CHAMADOS.1.notify_all();
 }
+
+/// Espera até `prazo`, ou menos se este download for chamado. `true`: foi.
+fn esperar_chamado(appid: u32, prazo: Duration) -> bool {
+    let g = CHAMADOS.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut g, _) = CHAMADOS.1.wait_timeout_while(g, prazo, |c| !c.contains(&appid)).unwrap_or_else(|e| e.into_inner());
+    let antes = g.len();
+    g.retain(|id| *id != appid);
+    g.len() < antes
+}
+
 /// Quantas linhas a vigia põe na tela, começando pelas que estão andando.
 const VIGIADOS: usize = 12;
 
@@ -416,26 +609,28 @@ fn vigiar(r: Compartilhado) {
         if let Some(steam) = crate::installed::steam_root().filter(|_| steam_aberta()) {
             let achados = varrer(&steam, &mut lidos);
             /* O que foi tirado da tela e acabou de instalar: o cartão tem que virar "Jogar". */
-            let sairam: Vec<u32> = dispensados().iter().copied().filter(|id| !achados.iter().any(|m| m.appid == *id)).collect();
+            let sairam: Vec<u32> = dispensados().keys().copied().filter(|id| !achados.iter().any(|m| m.appid == *id)).collect();
             for id in sairam {
                 dispensados().remove(&id);
                 if manifesto(id).is_some_and(|m| m.pronto()) {
                     publicar(&r, |x| { x.downloads.insert(id, Andamento { pct: 100.0, fim: Some(Ok(())), ..Default::default() }); });
                 }
             }
+            // A atualização tirada da fila aqui e retomada na Steam volta a ter linha.
+            dispensados().retain(|id, quando| quando.elapsed() < Duration::from_secs(60) || achados.iter().any(|m| m.appid == *id && m.pausado()));
             let aux = auxiliar();
             for m in achados {
                 if em_curso.len() >= VIGIADOS {
                     break;
                 }
-                if em_curso.contains(&m.appid) || recentes.contains_key(&m.appid) || dispensados().contains(&m.appid) {
+                if em_curso.contains(&m.appid) || recentes.contains_key(&m.appid) || dispensados().contains_key(&m.appid) {
                     continue;
                 }
                 em_curso.insert(m.appid);
                 publicar(&r, |x| {
                     x.downloads.insert(m.appid, Andamento {
                         pct: m.pct,
-                        etapa: "na fila da Steam".into(),
+                        etapa: if m.pausado() { motivo_da_parada(m.resultado).unwrap_or_else(|| PAUSADO.into()) } else { "na fila da Steam".into() },
                         pausado: m.pausado(),
                         na_fila: !m.pausado(),
                         nome: m.nome.clone(),
@@ -476,7 +671,7 @@ fn varrer(steam: &std::path::Path, lidos: &mut HashMap<PathBuf, (std::time::Syst
         }
     }
     lidos.retain(|caminho, _| vistos.contains(caminho));
-    achados.sort_by_key(|m| (!m.rodando(), m.appid));
+    achados.sort_by_key(|m| (m.pausado(), m.appid));
     achados
 }
 
@@ -502,18 +697,35 @@ const DO_DIALOGO: Duration = Duration::from_secs(180);
 /// De quanto em quanto tempo se tenta outra vez o auxiliar que caiu (a Steam estava abrindo).
 const OUTRO_AUXILIAR: Duration = Duration::from_secs(15);
 
+/// Quantos tiques um download pausado ainda é ouvido antes de o manifesto bastar.
+const OUVE_PARADO: u32 = 30;
+
 /// Lê o progresso até o jogo estar instalado. O FIM é decidido pelo ESTADO, nunca por a
 /// barra ter chegado a 100%: depois do último byte ainda há descompactação.
 ///
 /// O download achado na Steam larga o acompanhamento quando ela fecha ou desiste dele, em
 /// vez de esperar por ele o dia inteiro.
+///
+/// QUEM DIZ SE ELE ANDA É A STEAM, NUNCA O `appmanifest`. Ela só o grava ao começar e ao parar, e
+/// sem o bit "correndo" (256): num download de 55 GB a 500 Mb/s ele dizia 33% e "parado" com a
+/// Steam em 83%. O acompanhamento só ouvia a Steam quando o manifesto trazia aquele bit, então
+/// todo download achado nela (o que ela começou, e o que seguiu depois de o Matrix reabrir)
+/// ficava "pausado", com a porcentagem do começo, até acabar.
 fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compartilhado, origem: Origem) {
     let externo = origem == Origem::Achado;
-    // A linha tirada da tela (`Esquecer`) não volta: `false` manda parar de acompanhar.
+    // A linha tirada da tela (`Esquecer`, `Cancelar`) não volta: `false` manda parar de acompanhar.
+    // Só o que mudou acorda a tela: um download pausado não a redesenha a cada segundo.
     let mudar = |muda: &dyn Fn(&mut Andamento)| {
-        let mut existe = false;
-        publicar(r, |x| if let Some(a) = x.downloads.get_mut(&appid) { muda(a); existe = true; });
-        existe
+        let mut g = r.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(a) = g.1.downloads.get_mut(&appid) else { return false };
+        let antes = a.clone();
+        muda(a);
+        if *a != antes {
+            g.0 += 1;
+            drop(g);
+            crate::wake::notify();
+        }
+        true
     };
     // A atualização de um jogo instalado some da tela ao terminar; o resto fica "PRONTA".
     let concluir = || publicar(r, |x| {
@@ -533,110 +745,100 @@ fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compar
     let mut andou = false;
     // A janela da Steam foi fechada sem instalar: sem isto a ficha dizia "Baixando… 0%" por horas.
     let sem_resposta = || origem == Origem::Pedido { dialogo: true } && inicio.elapsed() > DO_DIALOGO;
+    let (mut chamado, mut quedas) = (false, 0u32);
     loop {
-        // Um download parado não gasta um canal: o manifesto basta até ele andar.
-        let canal = aux.filter(|_| !externo || manifesto(appid).is_some_and(|m| m.rodando())).and_then(|a| Canal::pegar().map(|c| (a, c)));
-        let filho = canal.as_ref().and_then(|(aux, _)| std::process::Command::new(aux).args([steam, &appid.to_string(), "watch-install", "1000"])
-            .creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null()).spawn().ok());
-        let mut acabou = false;
-        if let Some(mut filho) = filho {
-            let _entrada = filho.stdin.take(); // fechar a entrada encerra o auxiliar
-            if let Some(saida) = filho.stdout.take() {
-                // A Steam atualiza os bytes aos saltos: a velocidade é medida nos últimos
-                // segundos, e não de um tique para o outro (que dava zero na maioria deles).
-                let mut janela: std::collections::VecDeque<(u64, u64)> = Default::default();
-                let (mut voltas, mut parado) = (0u32, 0u32);
-                let mut erro = None;
-                for linha in std::io::BufReader::new(saida).lines().map_while(Result::ok) {
-                    let Ok(v) = serde_json::from_str::<serde_json::Value>(&linha) else { continue };
-                    if v["status"] != "tick" {
-                        continue;
+        // O pausado não precisa de um auxiliar aberto: o manifesto diz quando ele sai da pausa.
+        let ouvinte = aux.filter(|_| steam_aberta() && (chamado || !manifesto(appid).is_some_and(|m| m.pausado())))
+            .and_then(|aux| ouvir(appid, steam, aux));
+        let tentou = ouvinte.is_some();
+        let (mut voltas, mut parado) = (0u32, 0u32);
+        if let Some(ouvinte) = ouvinte {
+            // A Steam atualiza os bytes aos saltos: a velocidade é medida nos últimos
+            // segundos, e não de um tique para o outro (que dava zero na maioria deles).
+            let mut janela: std::collections::VecDeque<(u64, u64)> = Default::default();
+            let mut erro = None;
+            for q in ouvinte.tiques.iter() {
+                voltas += 1;
+                let usavel = q.confiavel && (q.a_baixar > 0 || q.a_gravar > 0);
+                let instalado = q.estado & 4 != 0;
+                let em_curso = q.estado & EM_CURSO != 0;
+                let pendente = usavel && (q.baixado < q.a_baixar || q.gravado < q.a_gravar);
+                janela.push_back((q.at, q.baixado));
+                while janela.len() > 2 && janela.front().is_some_and(|(t, _)| q.at.saturating_sub(*t) > 6000) {
+                    janela.pop_front();
+                }
+                let velocidade = velocidade_na_janela(&janela);
+                if inicio.elapsed() > carencia && instalado && !em_curso && !pendente {
+                    concluir();
+                    return;
+                }
+                let correndo = q.estado & RODANDO != 0;
+                parado = if correndo { 0 } else { parado + 1 };
+                let (situacao, etapa) = situacao(Sinais {
+                    estado: q.estado,
+                    parado,
+                    instalando: usavel && q.baixado >= q.a_baixar,
+                    outro: q.da_vez != 0 && q.da_vez != appid as u64,
+                    esperou: inicio.elapsed() > carencia,
+                    jogo_aberto: parado > 0 && jogo_aberto_na_steam(),
+                    desligada: !q.ligada,
+                });
+                // Por que ela parou só está no manifesto.
+                if situacao != Situacao::Pausada { erro = None; }
+                else if parado % 5 == 3 || voltas == 1 { erro = manifesto(appid).and_then(|m| motivo_da_parada(m.resultado)); }
+                let andando = situacao == Situacao::Andando;
+                let existe = mudar(&|a| {
+                    // Sem número confiável fica o último que se sabia.
+                    if usavel {
+                        a.pct = porcentagem(q.baixado, q.a_baixar, q.gravado, q.a_gravar);
+                        a.restam = q.a_baixar.saturating_sub(q.baixado);
                     }
-                    voltas += 1;
-                    let app = &v["apps"][0];
-                    let p = &app["progress"];
-                    let n = |k: &str| p[k].as_u64().unwrap_or(0);
-                    let (dl, to_dl, st, to_st) = (n("bytes_downloaded"), n("bytes_to_download"), n("bytes_staged"), n("bytes_to_stage"));
-                    let usavel = p["trusted"] == true && (to_dl > 0 || to_st > 0);
-                    let estado = app["state"].as_u64().unwrap_or(0);
-                    let instalado = estado & 4 != 0;
-                    let em_curso = estado & EM_CURSO != 0;
-                    let pendente = usavel && (dl < to_dl || st < to_st);
-                    let pronto = inicio.elapsed() > carencia && instalado && !em_curso && !pendente;
-                    let at = v["at"].as_u64().unwrap_or(0);
-                    janela.push_back((at, dl));
-                    while janela.len() > 2 && janela.front().is_some_and(|(t, _)| at.saturating_sub(*t) > 6000) {
-                        janela.pop_front();
-                    }
-                    let velocidade = velocidade_na_janela(&janela);
-                    if pronto {
-                        concluir();
-                        acabou = true;
-                        break;
-                    }
-                    let da_vez = v["downloading_app_id"].as_u64().unwrap_or(0);
-                    parado = if estado & RODANDO != 0 || velocidade > 0 { 0 } else { parado + 1 };
-                    let (situacao, etapa) = situacao(Sinais {
-                        estado,
-                        parado,
-                        instalando: usavel && dl >= to_dl,
-                        outro: da_vez != 0 && da_vez != appid as u64,
-                        esperou: inicio.elapsed() > carencia,
-                        jogo_aberto: parado > 0 && jogo_aberto_na_steam(),
-                    });
-                    // Por que ela parou só está no manifesto.
-                    if situacao != Situacao::Pausada { erro = None; }
-                    else if parado % 5 == 3 || voltas == 1 { erro = manifesto(appid).and_then(|m| motivo_da_parada(m.resultado)); }
-                    let andando = situacao == Situacao::Andando;
-                    let existe = mudar(&|a| {
-                        // Sem número confiável fica o último que se sabia.
-                        if usavel { a.pct = porcentagem(dl, to_dl, st, to_st); }
-                        a.bytes_por_segundo = if andando { velocidade } else { 0 };
-                        a.restam = to_dl.saturating_sub(dl);
-                        (a.pausado, a.na_fila) = (situacao == Situacao::Pausada, situacao == Situacao::Fila);
-                        a.etapa = erro.clone().unwrap_or_else(|| etapa.into());
-                    });
+                    a.bytes_por_segundo = if andando { velocidade } else { 0 };
+                    (a.pausado, a.na_fila) = (situacao == Situacao::Pausada, situacao == Situacao::Fila);
+                    a.etapa = erro.clone().unwrap_or_else(|| etapa.into());
+                });
+                // Tirado da tela.
+                if !existe {
+                    return;
+                }
+                andou |= em_curso;
+                if voltas % 10 == 0 && !em_curso {
+                    let m = manifesto(appid);
                     // Cancelado na Steam: o manifesto some (ou deixa de dizer "em andamento").
-                    let desistiu = externo && voltas % 10 == 0 && !em_curso
-                        && manifesto(appid).is_none_or(|m| !m.em_andamento());
-                    if desistiu {
+                    if externo && m.as_ref().is_none_or(|m| !m.em_andamento()) {
                         largar();
+                        return;
                     }
-                    andou |= em_curso;
                     /* CANCELADO NA STEAM, o que a Tungsten pediu: a linha dizia "parado na fila da
                      * Steam" por doze horas, e a ficha não deixava pedir de novo. */
-                    let cancelado = !externo && (andou || sem_resposta()) && voltas % 10 == 0 && !em_curso && !instalado && manifesto(appid).is_none();
-                    if cancelado {
+                    if !externo && (andou || sem_resposta()) && !instalado && m.is_none() {
                         mudar(&|a| a.fim = Some(Err(CANCELADO.into())));
-                    }
-                    // Passou do prazo: a linha sai e a vigia a traz de volta, se ainda houver download.
-                    // Parar de olhar sem tirar a linha deixava ela congelada até reabrir o Tungsten.
-                    let vencido = inicio.elapsed() > ACOMPANHA;
-                    if vencido {
-                        largar();
-                    }
-                    if !existe || desistiu || cancelado || vencido {
-                        acabou = true;
-                        break;
-                    }
-                    // A Steam fechou com o auxiliar ainda de pé, ou há quem precise mais do canal.
-                    if (voltas % 5 == 0 && !steam_aberta()) || (parado > 30 && externo && CANAIS_EM_USO.load(Ordering::Acquire) >= CANAIS) {
-                        break;
+                        return;
                     }
                 }
-            }
-            let _ = filho.kill();
-            let _ = filho.wait();
-            if acabou {
-                return;
+                // Passou do prazo: a linha sai e a vigia a traz de volta, se ainda houver download.
+                // Parar de olhar sem tirar a linha deixava ela congelada até reabrir o Tungsten.
+                if inicio.elapsed() > ACOMPANHA {
+                    largar();
+                    return;
+                }
+                // A Steam fechou com o auxiliar ainda de pé, ou o download está pausado e o manifesto
+                // basta. O recém-retomado ainda pode dizer "pausado" nos primeiros tiques.
+                if (voltas % 5 == 0 && !steam_aberta()) || (parado > OUVE_PARADO && q.estado & 512 != 0) {
+                    break;
+                }
             }
         }
-        drop(canal);
+        // O auxiliar que nem chega a responder é tentado cada vez menos (a Steam mudou, ou está travada).
+        quedas = if tentou && voltas == 0 { (quedas + 1).min(5) } else { 0 };
+        let outra_vez = OUTRO_AUXILIAR * (1 << quedas.saturating_sub(1));
         // Reserva: o `appmanifest` no disco, de 3 em 3 segundos.
         let desde = Instant::now();
         loop {
-            std::thread::sleep(Duration::from_secs(3));
+            chamado = esperar_chamado(appid, Duration::from_secs(3));
+            if chamado {
+                break;
+            }
             let (lido, aberta) = (manifesto(appid), steam_aberta());
             // O achado na Steam não espera por ela fechada nem pelo download cancelado.
             if externo && (!aberta || lido.is_none()) {
@@ -647,10 +849,9 @@ fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compar
                 mudar(&|a| a.fim = Some(Err(CANCELADO.into())));
                 return;
             }
-            let mut rodando = !externo;
+            let sem_manifesto = lido.is_none();
             if let Some(m) = lido {
                 andou |= m.em_andamento();
-                rodando |= m.rodando();
                 if m.pronto() && inicio.elapsed() > carencia {
                     concluir();
                     return;
@@ -659,13 +860,19 @@ fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compar
                     largar();
                     return;
                 }
-                let (situacao, etapa) = situacao(Sinais { estado: m.flags, parado: 3, instalando: false, outro: false, esperou: true, jogo_aberto: jogo_aberto_na_steam() });
+                // Saiu da pausa: ouvir já. O auxiliar que caiu espera um pouco.
+                let espera = if voltas > OUVE_PARADO || !tentou { Duration::ZERO } else { outra_vez };
+                if aberta && !m.pausado() && aux.is_some() && desde.elapsed() > espera {
+                    break;
+                }
                 let etapa = if !aberta { "a Steam está fechada: abra para continuar".into() }
-                    else { motivo_da_parada(m.resultado).filter(|_| situacao == Situacao::Pausada).unwrap_or_else(|| etapa.into()) };
+                    else if m.pausado() { motivo_da_parada(m.resultado).unwrap_or_else(|| PAUSADO.into()) }
+                    else { "a Steam não está dizendo o progresso agora".into() };
                 let existe = mudar(&|a| {
-                    a.pct = m.pct;
-                    (a.bytes_por_segundo, a.restam) = (0, 0);
-                    (a.pausado, a.na_fila) = (aberta && situacao == Situacao::Pausada, !aberta || situacao == Situacao::Fila);
+                    // O manifesto é de quando o download começou ou parou: nunca volta a barra.
+                    a.pct = a.pct.max(m.pct);
+                    a.bytes_por_segundo = 0;
+                    (a.pausado, a.na_fila) = (aberta && m.pausado(), !aberta);
                     a.etapa = etapa.clone();
                 });
                 if !existe {
@@ -676,7 +883,8 @@ fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compar
                 largar();
                 return;
             }
-            if aberta && rodando && aux.is_some() && desde.elapsed() > OUTRO_AUXILIAR {
+            // Pedido e ainda sem manifesto: a Steam pode estar abrindo.
+            if aberta && sem_manifesto && aux.is_some() && desde.elapsed() > outra_vez {
                 break;
             }
         }
@@ -719,7 +927,10 @@ struct Sinais {
     outro: bool,
     esperou: bool,
     jogo_aberto: bool,
+    /// A fila inteira está parada na Steam: pausada na tela dela, ou por um jogo aberto.
+    desligada: bool,
 }
+const PAUSADO: &str = "pausado na Steam";
 
 /// O que a ficha e a tela de Downloads dizem do download.
 ///
@@ -728,21 +939,24 @@ struct Sinais {
 /// baixar durante o jogo vem desligada) nem com a fila pausada. Na ficha isso era um
 /// "Baixando… 0%" que não saía do lugar, sem barra e sem explicação.
 ///
-/// "COMEÇADO" (1024) NÃO É "BAIXANDO": ao pausar, a Steam tira só o "correndo" (256), e a
-/// linha seguia dizendo que baixava.
+/// "COMEÇADO" (1024) NÃO É "BAIXANDO": ao parar, a Steam tira o "correndo" (256). O que segue
+/// na vez dela mantém o "na fila" (8); o que foi pausado o perde.
 fn situacao(s: Sinais) -> (Situacao, &'static str) {
     use Situacao::*;
-    if s.estado & 512 != 0 { return (Pausada, "pausado na Steam"); }
-    if s.parado == 0 || s.estado & RODANDO != 0 {
+    if s.estado & 512 != 0 { return (Pausada, PAUSADO); }
+    if s.estado & RODANDO != 0 {
         return (Andando, if s.estado & 0x2_0000 != 0 { "conferindo os arquivos" }
             else if s.estado & 0x8_0000 != 0 { "reservando espaço no disco" }
             else if s.instalando { "instalando" } else { "baixando" });
     }
+    // Um jogo aberto também desliga a fila, e ela volta sozinha quando ele fecha.
+    if s.desligada && !s.jogo_aberto { return (Pausada, "a fila da Steam está pausada"); }
     if s.outro { return (Fila, "a Steam está baixando outro jogo"); }
     if !s.esperou || s.parado < 3 { return (Fila, "na fila da Steam"); }
     if s.jogo_aberto { return (Fila, "a Steam espera o jogo aberto fechar para baixar"); }
-    if s.estado & 1024 != 0 { return (Pausada, "pausado na Steam"); }
-    (Fila, "parado na fila da Steam: retome os downloads nela")
+    if s.estado & 8 != 0 { return (Fila, "na fila da Steam"); }
+    // Fora da fila dela e sem motivo: só anda se alguém retomar.
+    (Pausada, if s.estado & 1024 != 0 { PAUSADO } else { "parado na fila da Steam" })
 }
 
 /// O `UpdateResult` do manifesto, quando a Steam parou por um problema e não por um pedido
@@ -775,24 +989,23 @@ fn dword_da_steam(chave: &str, nome: &str) -> u32 {
 }
 
 /// O que um `appmanifest_<appid>.acf` diz do download. É um ponto de checagem que a
-/// Steam grava de tempos em tempos: serve para achar o download e de reserva, não para
-/// a barra andar (essa vem do auxiliar, byte a byte).
+/// Steam grava ao começar e ao parar: serve para achar o download e de reserva, não para
+/// a barra andar nem para saber se ele corre (isso vem do auxiliar, byte a byte).
 #[derive(Clone, Debug, PartialEq)]
 struct Manifesto {
     appid: u32,
     nome: String,
     pct: f32,
-    /// `StateFlags`: 4 instalado por inteiro, 256 atualização correndo, 512 pausada,
-    /// 1024 começada.
+    /// `StateFlags`: 4 instalado por inteiro, 512 pausada, 1024 começada. O 256 (correndo) e o
+    /// 8 (na fila) só existem no estado ao vivo.
     flags: u64,
     /// `UpdateResult`: ver `motivo_da_parada`.
     resultado: u64,
+    /// `SizeOnDisk`: zero num download novo, por mais que já tenha chegado.
+    no_disco: u64,
 }
 
 impl Manifesto {
-    fn rodando(&self) -> bool {
-        self.flags & RODANDO != 0
-    }
     fn instalado(&self) -> bool {
         self.flags & 4 != 0
     }
@@ -801,6 +1014,10 @@ impl Manifesto {
     }
     fn em_andamento(&self) -> bool {
         self.flags & EM_CURSO != 0
+    }
+    /// Já houve uma instalação completa: cancelar aqui não pode apagar nada.
+    fn ja_foi_instalado(&self) -> bool {
+        self.instalado() || self.no_disco > 0
     }
     /// Instalado por inteiro e sem atualização no meio.
     fn pronto(&self) -> bool {
@@ -819,6 +1036,7 @@ fn ler_manifesto(texto: &str) -> Option<Manifesto> {
         nome: texto_de("name").unwrap_or_default().chars().filter(|c| !matches!(c, '™' | '®' | '©' | '℠')).collect(),
         pct: porcentagem(feito, total, valor("BytesStaged"), valor("BytesToStage")),
         resultado: valor("UpdateResult"),
+        no_disco: valor("SizeOnDisk"),
         flags: valor("StateFlags"),
     })
 }
@@ -1089,22 +1307,77 @@ mod tests {
 
     #[test]
     fn download_parado_na_fila_diz_o_motivo() {
-        let base = Sinais { estado: 1026, parado: 9, esperou: true, ..Default::default() };
+        // 1050: começado (1024) e na vez (8), como a Steam deixa o que ela mesma segurou.
+        let base = Sinais { estado: 1050, parado: 9, esperou: true, ..Default::default() };
         // Recém-pedido: ainda é só a fila.
         assert_eq!(situacao(Sinais { estado: 2, esperou: false, jogo_aberto: true, ..base }), (Situacao::Fila, "na fila da Steam"));
         // Passada a carência sem baixar: com jogo aberto, é ele; com outro na vez, é o outro.
-        assert!(situacao(Sinais { jogo_aberto: true, ..base }).1.contains("jogo aberto"));
+        for desligada in [false, true] { assert!(situacao(Sinais { jogo_aberto: true, desligada, ..base }).1.contains("jogo aberto")); }
         assert!(situacao(Sinais { outro: true, ..base }).1.contains("outro jogo"));
-        assert!(situacao(Sinais { estado: 2, ..base }).1.contains("retome"));
-        // Começado e sem correr é pausado, mas não no primeiro instante.
-        assert_eq!(situacao(base), (Situacao::Pausada, "pausado na Steam"));
-        assert_eq!(situacao(Sinais { parado: 1, ..base }).0, Situacao::Fila);
-        assert_eq!(situacao(Sinais { estado: 1024 | 512, parado: 0, ..base }).0, Situacao::Pausada);
+        assert_eq!(situacao(base), (Situacao::Fila, "na fila da Steam"));
+        // A fila inteira pausada na Steam: o A retoma, então a linha é "PAUSADA".
+        assert_eq!(situacao(Sinais { desligada: true, outro: true, ..base }), (Situacao::Pausada, "a fila da Steam está pausada"));
+        // Fora da fila dela, só anda se alguém retomar; mas não no primeiro instante.
+        assert_eq!(situacao(Sinais { estado: 1026, ..base }), (Situacao::Pausada, "pausado na Steam"));
+        assert_eq!(situacao(Sinais { estado: 2, ..base }).0, Situacao::Pausada);
+        assert_eq!(situacao(Sinais { estado: 1026, parado: 1, ..base }).0, Situacao::Fila);
+        assert_eq!(situacao(Sinais { estado: 1024 | 512, parado: 1, ..base }).0, Situacao::Pausada);
         // Andando, o motivo não aparece (mesmo com jogo aberto: a pessoa pode ter liberado).
-        let anda = Sinais { estado: 1026 | 256, parado: 0, jogo_aberto: true, ..base };
+        let anda = Sinais { estado: 1050 | 256, parado: 0, jogo_aberto: true, ..base };
         assert_eq!(situacao(anda), (Situacao::Andando, "baixando"));
         assert_eq!(situacao(Sinais { instalando: true, ..anda }), (Situacao::Andando, "instalando"));
         assert!(situacao(Sinais { estado: anda.estado | 0x2_0000, ..anda }).1.contains("conferindo"));
+    }
+
+    /// Lidos da Steam em 26/12/2026, num download de 55 GB dela, com o `appmanifest` parado em
+    /// 33% desde o começo (18.087.307.712 bytes).
+    #[test]
+    fn a_porcentagem_vem_da_steam_e_nao_do_manifesto_do_comeco() {
+        let linha = |baixado: u64, gravado: u64| format!(
+            r#"{{"status":"tick","at":1798277499476,"downloading_app_id":208650,"downloads_enabled":true,"apps":[{{"app_id":208650,"state":1306,"installed":false,"downloading":true,"paused":false,"progress":{{"live":true,"bytes_downloaded":{baixado},"bytes_to_download":55581186832,"bytes_staged":{gravado},"bytes_to_stage":59951936011,"overflow":false,"trusted":true}}}}]}}"#);
+        let (antes, depois) = (ler_tiques(&linha(46_028_896_112, 49_330_430_402)), ler_tiques(&linha(46_148_088_880, 49_550_127_635)));
+        let ((id, a), (_, b)) = (antes[0], depois[0]);
+        assert_eq!((id, a.estado, a.da_vez, a.ligada, a.confiavel), (208_650, 1306, 208_650, true, true));
+        let pct = |t: Tique| porcentagem(t.baixado, t.a_baixar, t.gravado, t.a_gravar);
+        assert!((82.0..84.0).contains(&pct(a)) && pct(b) > pct(a), "{} {}", pct(a), pct(b));
+        // O manifesto daquele mesmo instante: diz "em andamento", mas nem "correndo" nem quanto falta.
+        let m = ler_manifesto("\"AppState\"\n{\n\t\"appid\"\t\t\"208650\"\n\t\"StateFlags\"\t\t\"1042\"\n\t\"SizeOnDisk\"\t\t\"0\"\n\t\"BytesToDownload\"\t\t\"55581186832\"\n\t\"BytesDownloaded\"\t\t\"18087307712\"\n\t\"BytesToStage\"\t\t\"59951936011\"\n\t\"BytesStaged\"\t\t\"19173474600\"\n}\n").unwrap();
+        assert!(m.em_andamento() && m.flags & RODANDO == 0 && m.pct < 33.0);
+        // Por isso ele não pode ser tomado por pausado: é o que decide ouvir a Steam.
+        assert!(!m.pausado() && !m.ja_foi_instalado());
+        // Outra linha do auxiliar não vira leitura.
+        assert!(ler_tiques(r#"{"status":"error","message":"x"}"#).is_empty() && ler_tiques("lixo").is_empty());
+    }
+
+    #[test]
+    fn a_atualizacao_de_um_jogo_nunca_e_cancelada_como_download_novo() {
+        let acf = |flags: u32, disco: u64| ler_manifesto(&format!("\"AppState\"\n{{\n\t\"appid\"\t\t\"1\"\n\t\"StateFlags\"\t\t\"{flags}\"\n\t\"SizeOnDisk\"\t\t\"{disco}\"\n}}\n")).unwrap();
+        assert!(!acf(1026, 0).ja_foi_instalado(), "download novo, com o que já veio na pasta de download");
+        assert!(acf(1542, 9_000).ja_foi_instalado() && acf(6, 9_000).ja_foi_instalado());
+        // A Steam tirou o "instalado", mas há um jogo no disco: também não se apaga.
+        assert!(acf(1026, 9_000).ja_foi_instalado());
+    }
+
+    #[test]
+    fn a_steam_que_recusa_a_ordem_diz_por_que() {
+        assert_eq!(resposta_da_ordem("{\"status\":\"app\",\"result\":0}\n"), Ok(()));
+        assert!(resposta_da_ordem(r#"{"status":"app","result":1}"#).unwrap_err().contains("(1)"));
+        assert_eq!(resposta_da_ordem(r#"{"status":"error","message":"esta versao da Steam nao tem mais UninstallApp"}"#).unwrap_err(), "esta versao da Steam nao tem mais UninstallApp");
+        assert!(resposta_da_ordem("").is_err() && resposta_da_ordem(r#"{"status":"app"}"#).is_err());
+    }
+
+    #[test]
+    fn retomar_acorda_so_quem_espera_por_aquele_download() {
+        let t = Instant::now();
+        assert!(!esperar_chamado(7_001, Duration::from_millis(30)), "ninguém chamou");
+        let outro = std::thread::spawn(|| esperar_chamado(7_003, Duration::from_millis(400)));
+        let espera = std::thread::spawn(|| esperar_chamado(7_002, Duration::from_secs(20)));
+        std::thread::sleep(Duration::from_millis(50));
+        chamar(7_002);
+        assert!(espera.join().unwrap() && !outro.join().unwrap());
+        assert!(t.elapsed() < Duration::from_secs(10));
+        // O chamado vale uma vez.
+        assert!(!esperar_chamado(7_002, Duration::from_millis(10)));
     }
 
     #[test]
@@ -1145,39 +1418,80 @@ mod tests {
 
 #[cfg(test)]
 mod barra_ao_vivo {
-    /// `cargo test barra_ao_vivo -- --ignored --nocapture` com `VITRINE_TESTE_APPID`: pede
-    /// à Steam a instalação desse jogo como se fosse pelo cliente dela e mostra, segundo a
-    /// segundo, o que a vigia publica e o que o manifesto diz.
+    use super::*;
+
+    /// `cargo test o_ciclo_inteiro_na_steam -- --ignored --nocapture` com `VITRINE_TESTE_APPID`
+    /// (um app da conta que NÃO esteja instalado): baixar, ver a porcentagem andar, pausar,
+    /// retomar e cancelar, pelo mesmo serviço que a tela usa. Não sobra nada instalado.
     #[test]
-    #[ignore = "baixa um jogo de verdade pela Steam desta máquina"]
-    fn o_download_achado_na_steam_ganha_barra() {
+    #[ignore = "baixa um app de verdade pela Steam desta máquina"]
+    fn o_ciclo_inteiro_na_steam() {
         let appid: u32 = std::env::var("VITRINE_TESTE_APPID").expect("VITRINE_TESTE_APPID").parse().unwrap();
-        let steam = crate::installed::steam_root().expect("steam").to_string_lossy().into_owned();
-        let aux = super::auxiliar().expect("steam_achievements.exe ao lado do teste");
-        let servico = super::Servico::start();
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        let saida = std::process::Command::new(&aux).args([&steam, &appid.to_string(), "install"]).output().unwrap();
-        println!("install -> {}", String::from_utf8_lossy(&saida.stdout).lines().last().unwrap_or(""));
+        let _ = auxiliar().expect("steam_achievements.exe ao lado do teste");
+        assert!(manifesto(appid).is_none(), "o app {appid} já existe aqui: escolha outro");
+        // Achado na Steam: o serviço não pediu este download, que é o caso que ficava parado.
+        let achado = std::env::var_os("VITRINE_TESTE_ACHADO").is_some();
+        let servico = Servico::start();
+        let inicio = Instant::now();
         let mut visto = 0u64;
-        let mut ultimo = String::new();
-        for s in 0..900u32 {
-            let m = super::manifesto(appid);
-            let linha = match servico.poll(&mut visto) {
-                Some(r) => format!("{:?}", r.downloads.get(&appid)),
-                None => ultimo.clone(),
-            };
-            let resumo = format!("{linha} | manifesto {:?}", m.as_ref().map(|m| (m.flags, m.pct)));
-            if resumo != ultimo || s % 15 == 0 {
-                println!("{s:>4}s {resumo}");
+        let mut ultimo: Option<Andamento> = None;
+        // Espera até a linha ficar como se quer, contando cada mudança dela.
+        let mut ate = |o_que: &str, prazo: u64, quer: &dyn Fn(Option<&Andamento>) -> bool| {
+            let desde = Instant::now();
+            let mut mudancas = 0u32;
+            loop {
+                if let Some(r) = servico.poll(&mut visto) {
+                    let novo = r.downloads.get(&appid).cloned();
+                    if novo != ultimo {
+                        mudancas += 1;
+                        println!("{:>6.1}s {}", inicio.elapsed().as_secs_f32(), novo.as_ref().map_or("(sem linha)".into(), |a| format!("{:.2}% {} MB/s, faltam {} MB, pausado={} fila={} fim={:?} | {}", a.pct, a.bytes_por_segundo >> 20, a.restam >> 20, a.pausado, a.na_fila, a.fim, a.etapa)));
+                    }
+                    ultimo = novo;
+                }
+                if quer(ultimo.as_ref()) {
+                    println!("       -> {o_que} em {:.1}s, {mudancas} mudanças", desde.elapsed().as_secs_f32());
+                    return ultimo.clone();
+                }
+                assert!(desde.elapsed().as_secs() < prazo, "{o_que}: não aconteceu em {prazo}s; manifesto {:?}", manifesto(appid));
+                std::thread::sleep(Duration::from_millis(100));
             }
-            ultimo = linha;
-            if m.as_ref().is_some_and(|m| m.pronto()) && s > 20 {
-                println!("instalado aos {s}s");
-                std::thread::sleep(std::time::Duration::from_secs(8));
-                if let Some(r) = servico.poll(&mut visto) { println!("depois: {:?}", r.downloads.get(&appid)); }
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_secs(1));
+        };
+        if achado {
+            let steam = crate::installed::steam_root().unwrap().to_string_lossy().into_owned();
+            mandar(&auxiliar().unwrap(), &steam, appid, "install").expect("instalar");
+        } else {
+            servico.send(Comando::Baixar(appid));
         }
+        let a = ate("baixando", 90, &|a| a.is_some_and(|a| a.pct > 1.0 && !a.pausado && a.bytes_por_segundo > 0)).unwrap();
+        let b = ate("a porcentagem anda", 30, &|b| b.is_some_and(|b| b.pct > a.pct + 3.0)).unwrap();
+        servico.send(Comando::Pausar(appid, true));
+        let c = ate("pausado", 20, &|a| a.is_some_and(|a| a.pausado)).unwrap();
+        assert!(c.pct >= b.pct - 0.5, "pausar guarda o que já veio");
+        // `VITRINE_TESTE_PAUSA` acima de 30 s: o auxiliar já fechou, e quem conta é o manifesto.
+        let pausa = std::env::var("VITRINE_TESTE_PAUSA").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+        std::thread::sleep(Duration::from_secs(pausa));
+        assert_eq!(escuta().is_none(), pausa > OUVE_PARADO as u64 + 3, "o auxiliar só fica aberto enquanto serve");
+        let parado = ate("continua pausado", 5, &|a| a.is_some_and(|a| a.pausado && a.bytes_por_segundo == 0)).unwrap();
+        println!("       manifesto na pausa: {:?}", manifesto(appid));
+        servico.send(Comando::Pausar(appid, false));
+        ate("retomou de onde parou", 40, &|a| a.is_some_and(|a| !a.pausado && !a.na_fila && a.pct > parado.pct + 1.0));
+        if pausa > OUVE_PARADO as u64 {
+            // Pausado aqui e retomado na janela da Steam: a linha volta a andar sozinha.
+            servico.send(Comando::Pausar(appid, true));
+            let c = ate("pausado de novo", 20, &|a| a.is_some_and(|a| a.pausado)).unwrap();
+            std::thread::sleep(Duration::from_secs(pausa));
+            mandar(&auxiliar().unwrap(), &crate::installed::steam_root().unwrap().to_string_lossy(), appid, "resume").expect("retomar por fora");
+            ate("retomado por fora", 40, &|a| a.is_some_and(|a| !a.pausado && a.pct > c.pct + 1.0));
+        }
+        servico.send(Comando::Cancelar(appid));
+        ate("a linha sai", 20, &|a| a.is_none());
+        let desde = Instant::now();
+        while manifesto(appid).is_some() {
+            assert!(desde.elapsed().as_secs() < 60, "o download cancelado ainda está na Steam: {:?}", manifesto(appid));
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        println!("       -> sem manifesto em {:.1}s", desde.elapsed().as_secs_f32());
+        std::thread::sleep(Duration::from_secs(9));
+        ate("e não volta", 1, &|a| a.is_none());
     }
 }

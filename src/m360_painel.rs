@@ -750,8 +750,7 @@ fn downloads(p: &mut Pano, lib: &Library, sel: usize, n: usize, w: f32, h: f32) 
         else if d.motivo.is_empty() { (recado.as_str(), CINZA) } else { (d.motivo.as_str(), CINZA) };
     l.ate(p, aviso, tom, topo - 40.0);
     acende(p, de);
-    let mut v = if d.na_steam() { vec![(Button::Accept, "Abrir na Steam")] }
-        else if ui.download_confirm != 0 { vec![(Button::Alternate, "De novo para cancelar"), (Button::Accept, "Manter")] }
+    let mut v = if ui.download_confirm != 0 { vec![(Button::Alternate, "De novo para cancelar"), (Button::Accept, "Manter")] }
         else { vec![(Button::Accept, "Pausar ou retomar"), (Button::Alternate, "Cancelar")] };
     if let Some(y) = d.do_y().filter(|_| ui.download_confirm == 0) { v.push((Button::Search, y)); }
     v.push((Button::Back, "Voltar"));

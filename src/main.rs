@@ -1907,6 +1907,16 @@ fn xbox_loja_linhas(
     }).collect()
 }
 
+/// O que o A (ou o X, já confirmado) de uma linha da Steam pede a ela, e o que a tela diz.
+fn comando_da_steam(l: &layout::DownloadRow, cancelar: bool) -> (steam_loja::Comando, &'static str) {
+    let appid = (l.id & 0xFFFF_FFFF) as u32;
+    // A que terminou ou falhou só sai da lista.
+    if matches!(l.cor, 1 | 2) { return (steam_loja::Comando::Esquecer(appid), ""); }
+    if cancelar { return (steam_loja::Comando::Cancelar(appid), "cancelando na Steam"); }
+    let pausar = !l.parada_na_steam();
+    (steam_loja::Comando::Pausar(appid, pausar), if pausar { "pausando na Steam" } else { "retomando na Steam" })
+}
+
 /// As linhas da tela de Downloads para os jogos que a Steam está instalando.
 /// O id tem o bit 62 ligado (as da loja Xbox usam o 63, a fila de torrents nenhum).
 fn steam_loja_linhas(
@@ -1934,9 +1944,10 @@ fn steam_loja_linhas(
             // Fora da biblioteca (baixado pela Steam, de outra conta): o nome do manifesto.
             titulo: titulo.or_else(|| Some(a.nome.clone()).filter(|n| !n.is_empty())).unwrap_or_else(|| format!("Steam {appid}")),
             rotulo: rotulo.into(),
-            // `DownloadRow::da_steam` conhece a linha por este começo.
+            // `DownloadRow::parada_na_steam` conhece a linha por este começo.
             tamanho: if a.atualizacao { "Steam · atualização pelo cliente Steam" } else { "Steam · instala pelo cliente Steam" }.into(),
-            percentual: format!("{:.0}%", a.pct),
+            // Com a casa decimal das outras linhas: num jogo de 60 GB, 1% leva minutos.
+            percentual: download::percentual_texto(a.pct / 100.0),
             velocidade: if andando && a.bytes_por_segundo > 0 { format!("{:.1} MB/s", a.bytes_por_segundo as f64 / 1_048_576.0) } else { String::new() },
             falta: match queue::falta_texto(a.restam, a.bytes_por_segundo) {
                 _ if !andando => String::new(),
@@ -9125,9 +9136,10 @@ unsafe fn run() -> windows::core::Result<()> {
                                 steam.send(steam_loja::Comando::Baixar(appid));
                                 lib.baixando[game] = 0;
                                 ui.status = format!("{}: pedindo à Steam", lib.title(game));
-                            } else if ui.downloads.iter().any(|d| d.cor == 3 && d.alvo == lib.target(game)) {
-                                // Parado: quem retoma é a Steam, na tela de downloads dela.
-                                launch::hand_to_system(steam_loja::DOWNLOADS);
+                            } else {
+                                let pausar = !ui.downloads.iter().any(|d| d.alvo == lib.target(game) && d.parada_na_steam());
+                                steam.send(steam_loja::Comando::Pausar(appid, pausar));
+                                ui.status = format!("{}: {}", lib.title(game), if pausar { "pausando na Steam" } else { "retomando na Steam" });
                             }
                         }
                     }
@@ -9384,14 +9396,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                 }
                 layout::DownloadAction::Principal(id) | layout::DownloadAction::Cancelar(id) if steam_linhas.iter().any(|l| l.id == id) => {
-                    let feito = ui.downloads.iter().find(|l| l.id == id).is_some_and(|l| matches!(l.cor, 1 | 2));
-                    if feito {
-                        steam.send(steam_loja::Comando::Esquecer((id & 0xFFFF_FFFF) as u32));
-                    } else {
-                        /* QUEM PAUSA E CANCELA É A STEAM. O X só escondia a linha: o jogo seguia
-                         * baixando inteiro, e a ficha dele nunca virava "Jogar". */
-                        launch::hand_to_system(steam_loja::DOWNLOADS);
-                        ui.status = "Pause, retome ou cancele na janela da Steam".into();
+                    if let Some(l) = steam_linhas.iter().find(|l| l.id == id) {
+                        let (comando, diz) = comando_da_steam(l, matches!(acao, layout::DownloadAction::Cancelar(_)));
+                        steam.send(comando);
+                        if !diz.is_empty() { ui.status = format!("{}: {diz}", l.titulo); }
                     }
                 }
                 layout::DownloadAction::Principal(id) if loja_ids.contains_key(&id) => {
@@ -14009,10 +14017,7 @@ fn apply_input(
             if pending.favorite {
                 // `X` cancela, e são DOIS APERTOS: apagar o trabalho de uma
                 // noite não pode ser um toque.
-                if ui.downloads[ui.download_sel].na_steam() {
-                    // Quem cancela é a Steam, na janela dela, e ela mesma confirma.
-                    *download_action = Some(layout::DownloadAction::Principal(escolhida));
-                } else if ui.download_confirm == escolhida {
+                if ui.download_confirm == escolhida {
                     *download_action = Some(layout::DownloadAction::Cancelar(escolhida));
                     ui.download_confirm = 0;
                 } else {
@@ -15373,6 +15378,50 @@ mod download_fiacao {
             ui.keyboard.as_ref().map(|k| k.target),
             Some(layout::Typing::DebridToken)
         ));
+    }
+
+    /// O download da Steam obedece aos mesmos botões dos outros, nos quatro temas: o A pausa e
+    /// retoma, e o X cancela em dois apertos. Antes os dois só abriam a janela da Steam.
+    #[test]
+    fn o_download_da_steam_pausa_retoma_e_cancela_em_todos_os_temas() {
+        use steam_loja::{Andamento, Comando};
+        let andamento = |etapa: &str, pct, pausado, na_fila| Andamento { etapa: etapa.into(), pct, pausado, na_fila, bytes_por_segundo: 40 << 20, restam: 9 << 30, ..Default::default() };
+        let exemplo = std::collections::HashMap::from([
+            (10u32, andamento("baixando", 42.37, false, false)),
+            (20, andamento("pausado na Steam", 18.0, true, false)),
+            (30, andamento("a Steam está baixando outro jogo", 0.0, false, true)),
+            (40, Andamento { fim: Some(Err("sem espaço".into())), ..Default::default() }),
+        ]);
+        let linhas = steam_loja_linhas(&exemplo, |_| None);
+        // A porcentagem com a casa decimal, a velocidade e o que falta; parada, sem velocidade.
+        assert_eq!((linhas[0].percentual.as_str(), linhas[0].velocidade.as_str(), linhas[0].falta.as_str()), ("42,4%", "40.0 MB/s", "faltam 3 min"));
+        assert_eq!((linhas[1].rotulo.as_str(), linhas[1].velocidade.as_str(), linhas[1].motivo.as_str()), ("PAUSADA", "", "pausado na Steam"));
+        for tema in [temas::Tema::Tungsten, temas::Tema::Xbox, temas::Tema::Ps5ish, temas::Tema::Xbox360] {
+            for (i, l) in linhas.iter().enumerate() {
+                let mut ui = UiState { tema, screen: layout::Screen::Downloads, debrid_ok: true, downloads: linhas.clone(), ..Default::default() };
+                rodar(&tecla(|p| p.down = i as _), &mut ui);
+                assert_eq!(rodar(&tecla(|p| p.accept = true), &mut ui), Some(layout::DownloadAction::Principal(l.id)), "{tema:?} {i}");
+                assert_eq!(rodar(&tecla(|p| p.favorite = true), &mut ui), None, "{tema:?} {i}: o primeiro X só arma");
+                assert_eq!(rodar(&tecla(|p| p.favorite = true), &mut ui), Some(layout::DownloadAction::Cancelar(l.id)), "{tema:?} {i}");
+            }
+        }
+        // E o que cada aperto pede à Steam.
+        assert!(matches!(comando_da_steam(&linhas[0], false).0, Comando::Pausar(10, true)));
+        assert!(matches!(comando_da_steam(&linhas[1], false).0, Comando::Pausar(20, false)));
+        assert!(matches!(comando_da_steam(&linhas[2], false).0, Comando::Pausar(30, true)));
+        assert!(matches!(comando_da_steam(&linhas[0], true).0, Comando::Cancelar(10)));
+        // O que já falhou só sai da lista: não há o que cancelar na Steam.
+        for cancelar in [false, true] { assert!(matches!(comando_da_steam(&linhas[3], cancelar).0, Comando::Esquecer(40))); }
+        // A ficha (a mesma conta nos temas todos): a barra anda e o botão pausa ou retoma.
+        let mut lib = library::Library::default();
+        for (appid, pct, rotulo) in [(10u32, 42u8, "Pausar"), (20, 18, "Retomar")] {
+            let i = lib.push("Jogo", library::Source::Steam, 0, appid as u64);
+            lib.set_target(i, &format!("{}{appid}", steam_loja::PREFIXO));
+            lib.baixando[i] = pct;
+            let ui = UiState { downloads: steam_loja_linhas(&exemplo, |_| None), ..Default::default() };
+            let ficha = layout::acoes_ficha(&lib, i, &ui);
+            assert_eq!((ficha.rotulo, ficha.fracao), (rotulo, Some(pct as f32 / 100.0)));
+        }
     }
 
     /// O Y põe o download na frente, nos temas todos, e só no que é da fila daqui: o da Steam

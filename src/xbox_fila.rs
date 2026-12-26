@@ -89,18 +89,14 @@ fn botoes(ui: &UiState) -> Vec<Botao> {
     vec![if todas_paradas { Botao::Retomar } else { Botao::Pausar }, Botao::Cancelar]
 }
 
-fn com(mais: Option<DownloadAction>, mut v: Vec<DownloadAction>) -> Vec<DownloadAction> { v.extend(mais); v }
-
 /// Uma ação da tela em ações de linha: as da fila inteira viram uma por download.
 pub fn acoes_da_fila(ui: &UiState, a: DownloadAction) -> Vec<DownloadAction> {
     let linhas = |quer: fn(&DownloadRow) -> bool, faz: fn(u64) -> DownloadAction| ui.downloads.iter().filter(|l| quer(l)).map(|l| faz(l.id)).collect();
-    // As da Steam se pausam e cancelam na janela dela, que abre uma vez só, e não uma por linha.
-    let steam = || ui.downloads.iter().find(|l| l.na_steam()).map(|l| DownloadAction::Principal(l.id));
     match a {
-        DownloadAction::PausarTudo => com(steam(), linhas(|l| pausavel(l) && !l.da_steam(), DownloadAction::Principal)),
-        DownloadAction::RetomarTudo => com(steam(), linhas(|l| l.rotulo == "PAUSADA" && !l.da_steam(), DownloadAction::Principal)),
+        DownloadAction::PausarTudo => linhas(pausavel, DownloadAction::Principal),
+        DownloadAction::RetomarTudo => linhas(|l| l.rotulo == "PAUSADA", DownloadAction::Principal),
         // As prontas não têm o que cancelar: continuam na lista.
-        DownloadAction::CancelarTudo => com(steam(), linhas(|l| l.cor != 1 && !l.na_steam(), DownloadAction::Cancelar)),
+        DownloadAction::CancelarTudo => linhas(|l| l.cor != 1, DownloadAction::Cancelar),
         DownloadAction::LimparProntas => linhas(|l| l.cor == 1, DownloadAction::Principal),
         _ => vec![a],
     }
@@ -203,8 +199,7 @@ pub fn passo_da_fila(ui: &mut UiState, p: &crate::Pending, acao: &mut Option<Dow
                 if p.toggle_search && ui.downloads[ui.download_sel].primeiro.is_some() { (*acao, ui.download_confirm) = (Some(DownloadAction::Priorizar(id)), 0); }
                 if p.favorite {
                     // São dois apertos, como nos outros temas.
-                    if ui.downloads[ui.download_sel].na_steam() { *acao = Some(DownloadAction::Principal(id)); }
-                    else if ui.download_confirm == id { (*acao, ui.download_confirm) = (Some(DownloadAction::Cancelar(id)), 0); } else { ui.download_confirm = id; }
+                    if ui.download_confirm == id { (*acao, ui.download_confirm) = (Some(DownloadAction::Cancelar(id)), 0); } else { ui.download_confirm = id; }
                 }
             }
         }
@@ -323,7 +318,6 @@ fn corpo(t: &mut Tela, lib: &Library) {
     let na_linha = ui.downloads.get(sel).filter(|_| f.zona == Zona::Lista);
     let y = na_linha.filter(|l| ui.download_confirm != l.id).and_then(|l| l.do_y()).map_or(String::new(), |y| format!("   [Y] {y}"));
     let dica = match na_linha {
-        Some(l) if l.na_steam() => "[A] Abrir na Steam",
         Some(l) if ui.download_confirm == l.id => "[X] Cancelar mesmo   [B] Deixar",
         Some(l) if pausavel(l) => "[A] Pausar   [X] Cancelar",
         Some(l) if l.rotulo == "PAUSADA" => "[A] Retomar   [X] Cancelar",
@@ -395,12 +389,12 @@ mod tests {
     fn aperta(ui: &mut UiState, p: Pending) -> Option<DownloadAction> { let mut a = None; passo_da_fila(ui, &p, &mut a); a }
 
     #[test]
-    fn a_fila_inteira_abre_a_steam_uma_vez_so() {
+    fn a_fila_inteira_vale_tambem_para_as_da_steam() {
         let linha = |id, rotulo: &str, cor, tamanho: &str| DownloadRow { id, rotulo: rotulo.into(), cor, tamanho: tamanho.into(), ..Default::default() };
         let mut ui = UiState::default();
         ui.downloads = vec![linha(1, "BAIXANDO", 0, "4 GB"), linha(2, "BAIXANDO", 0, "Steam · x"), linha(3, "NA FILA", 3, "Steam · x"), linha(4, "FALHOU", 2, "Steam · x"), linha(5, "PRONTA", 1, "Steam · x")];
-        assert_eq!(acoes_da_fila(&ui, DownloadAction::PausarTudo), [DownloadAction::Principal(1), DownloadAction::Principal(2)]);
-        assert_eq!(acoes_da_fila(&ui, DownloadAction::CancelarTudo), [DownloadAction::Cancelar(1), DownloadAction::Cancelar(4), DownloadAction::Principal(2)]);
+        assert_eq!(acoes_da_fila(&ui, DownloadAction::PausarTudo), [DownloadAction::Principal(1), DownloadAction::Principal(2), DownloadAction::Principal(3)]);
+        assert_eq!(acoes_da_fila(&ui, DownloadAction::CancelarTudo), [1, 2, 3, 4].map(DownloadAction::Cancelar));
         assert_eq!(acoes_da_fila(&ui, DownloadAction::LimparProntas), [DownloadAction::Principal(5)]);
     }
 
