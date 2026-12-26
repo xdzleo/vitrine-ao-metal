@@ -18,7 +18,9 @@
 
 // Release is a Windows GUI app: launching from Explorer never creates a console.
 // Redirected handles still carry diagnostics used by our CLI smoke tests.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Os testes ficam com o console de quem os roda: sem ele, cada programa que um teste abre cria o seu, à
+// vista, e toma a frente (o clique da pessoa na barra de tarefas se perdia).
+#![cfg_attr(not(any(debug_assertions, test)), windows_subsystem = "windows")]
 
 mod shell_link;
 mod alternar;
@@ -32,6 +34,7 @@ mod reserva_disco;
 mod instalado_onde;
 mod barra_tarefas;
 mod foco_trava;
+mod saida_da_pessoa;
 mod barra_console;
 mod encaixe;
 mod memoria_telas;
@@ -106,10 +109,10 @@ mod easyfps;
 mod input;
 mod installed;
 mod jogos_abertura;
+mod jogos_no_disco;
 mod emulators;
 mod emu_baixar;
 mod emu_config;
-mod jogos_no_disco;
 mod conquistas_emu;
 mod conquistas_gta6;
 mod vodka;
@@ -503,6 +506,7 @@ fn pedir_ao_remoto(ui:&mut layout::UiState,remote:Option<&remote_play::Service>,
 }
 unsafe fn focus_dashboard(hwnd:HWND) {
     // A Tungsten volta para a frente: o modo livre (o controle como mouse) acaba.
+    saida_da_pessoa::voltar();
     mouse_controle::LIVRE.store(false,std::sync::atomic::Ordering::Release);
     DASHBOARD_REQUESTED.with(|v|v.set(true));
     if diag(){eprintln!("diag foco: pedido; frente={:?} outra_tela={} fundo={}",GetForegroundWindow(),outra_tela_em_uso(hwnd),BACKGROUND_TEST.with(std::cell::Cell::get));}
@@ -1565,6 +1569,11 @@ fn tortura()->bool{
     *T.get_or_init(||std::env::var_os("LOCALAPPDATA").is_some_and(|d|std::path::Path::new(&d).join("Vitrine").join("tortura.on").is_file()))
 }
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // O Alt+Tab e a tecla Windows são da pessoa: a frente destranca antes de o Windows tentar trocar.
+    if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        foco_trava::pessoa();
+        if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) { saida_da_pessoa::tecla(w.0 as u16); } else { saida_da_pessoa::clique_nosso(); }
+    }
     match msg {
         game_capture::WM_UPDATE | system_panel::WM_UPDATE => {PENDING.with(|p|p.borrow_mut().restored=true);LRESULT(0)}
         system_audio::WM_AUDIO | baterias::WM_BATERIA => {PENDING.with(|p|p.borrow_mut().restored=true);LRESULT(0)}
@@ -2885,7 +2894,9 @@ unsafe fn run() -> windows::core::Result<()> {
             let adapter: IDXGIAdapter1 =
                 // `VITRINE_WARP`: a captura de tela desenhada pelo processador, sem tocar na placa.
                 if safe_graphics || std::env::var_os("VITRINE_WARP").is_some() { factory.EnumWarpAdapter()? } else {
-                    factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?
+                    // `VITRINE_GPU=menor`: o vídeo integrado, para testar com a placa ocupada.
+                    let qual = if std::env::var_os("VITRINE_GPU").is_some_and(|v| v == "menor") { DXGI_GPU_PREFERENCE_MINIMUM_POWER } else { DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE };
+                    factory.EnumAdapterByGpuPreference(0, qual)?
                 };
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
@@ -3808,6 +3819,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut recomp_capas_tela: Vec<String> = Vec::new();
     let mut recomp_capas_baixando: std::collections::HashSet<String> = Default::default();
     // As da tela de Downloads, que não dependem do que a grade mostra (ver `capas_da_fila.rs`).
+    // E as dos jogos no Armazenamento, do mesmo jeito.
+    let mut capas_disco = capas_da_fila::Capas::default();
+    let mut disco_linhas: Vec<layout::DownloadRow> = Vec::new();
     let mut capas_fila = capas_da_fila::Capas::novo(emulators::directory().join("downloads-capas.json"), !sample_library && !console_test && !background_test && shot.is_none());
     /* O mesmo para as capas: a primeira volta do laco tem que casar a arte ja
      * residente com os cartoes, porque ela chegou antes de o laco existir. */
@@ -3819,9 +3833,6 @@ unsafe fn run() -> windows::core::Result<()> {
     // A troca de aplicativo com janelas inventadas: só para fotografar a tela.
     if shot.is_some() && std::env::args().any(|a| a == "--trocar-exemplo") {
         ui.janelas = ["Vodka Launcher", "Navegador", "Explorador de Arquivos"].iter().map(|t| alternar::Janela { hwnd: 0, titulo: (*t).into(), icone: String::new(), slot: -1 }).collect();
-    // E as dos jogos no Armazenamento, do mesmo jeito.
-    let mut capas_disco = capas_da_fila::Capas::default();
-    let mut disco_linhas: Vec<layout::DownloadRow> = Vec::new();
         ui.screen = layout::Screen::Console; ui.console.open(console_model::Page::Switcher); ui.console.selected = 1;
     }
     // O gerenciador de tarefas e os apps com os dados desta máquina: só para fotografar (`--shot ... --tarefas-exemplo [--tarefas-armado]`).
@@ -5258,13 +5269,22 @@ unsafe fn run() -> windows::core::Result<()> {
         // frente e nada mudando, uma vez por segundo basta.
         let frente_das_barras = GetForegroundWindow();
         if std::mem::replace(&mut barras_frente, frente_das_barras) != frente_das_barras { barras_mudou = true; }
+        // Quem saiu pelo teclado ou mouse voltou (Alt+Tab, um clique, o aplicativo fechado): com um
+        // jogo aberto, a dashboard fica, como no botão Xbox.
+        if frente_das_barras == hwnd && saida_da_pessoa::voltar() {
+            if diag() { eprintln!("diag foco: a pessoa voltou"); }
+            if active_game.is_some() { DASHBOARD_REQUESTED.with(|v| v.set(true)); }
+            dirty = true;
+        }
         let barras_a_cada = std::time::Duration::from_millis(if barras_mudou { 40 }
             else if active_game.is_some() && launcher_stage.is_none() && !DASHBOARD_REQUESTED.with(std::cell::Cell::get) && frente_das_barras != hwnd
                 && !barra_console::focada() && !mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Relaxed) { 1000 } else { 200 });
         if barras_em.elapsed() >= barras_a_cada {
             barras_mudou = false;
             barras_em = Instant::now();
-            let livre = mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Relaxed);
+            if saida_da_pessoa::pelo_pc() && is_game_window(console_guard::foreground_root(), game_window.as_ref(), &game_roots) { saida_da_pessoa::voltar(); }
+            // Quem saiu pelo teclado ou mouse fica com a barra do Windows, e não com a do console.
+            let livre = mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Relaxed) && !saida_da_pessoa::pelo_pc();
             /* A BARRA DO CONSOLE (`barra_console`) no lugar da do Windows: à vista no modo
              * livre; por cima do jogo, só quando chamada (o toque no Xbox/PS). */
             let tela_console = monitors::of_window(hwnd);
@@ -5299,7 +5319,7 @@ unsafe fn run() -> windows::core::Result<()> {
              * instante (abrindo, ela também nasce encoberta), a frente volta para o jogo ou a
              * dashboard. No modo livre não: lá o mouse do controle continua valendo. */
             let frente = console_guard::foreground_root();
-            if !background_test && !console_test && !livre && !barra_console::focada() && monitors::encoberta(frente) {
+            if !background_test && !console_test && !livre && !saida_da_pessoa::pelo_pc() && !barra_console::focada() && monitors::encoberta(frente) {
                 let desde = *encoberta_desde.get_or_insert_with(Instant::now);
                 if desde.elapsed() >= std::time::Duration::from_millis(1500) {
                     encoberta_desde = None;
@@ -5357,7 +5377,7 @@ unsafe fn run() -> windows::core::Result<()> {
         /* O LAUNCHER DO JOGO QUE ESTÁ ABRINDO FICA ATRÁS DA ARTE. Ele nasce na frente e toma o foco;
          * aqui vai para trás do Tungsten, sem ser fechado nem minimizado (minimizado, há launcher
          * que para de carregar). Na outra tela, ele é de quem está lá: não é mexido. */
-        if let Some(t)=launcher_escondido.as_ref().filter(|_|!background_test&&active_game.is_none()&&launcher_stage.is_none()) {
+        if let Some(t)=launcher_escondido.as_ref().filter(|_|!background_test&&!saida_da_pessoa::pelo_pc()&&active_game.is_none()&&launcher_stage.is_none()) {
             let janela=bridge_win::hwnd(t);
             if bridge_win::check(t).is_ok()&&IsWindowVisible(janela).as_bool()&&monitors::on_console_screen(janela,hwnd) {
                 if launcher_overlay::above(janela,hwnd){let _=SetWindowPos(janela,hwnd,0,0,0,0,SWP_ASYNCWINDOWPOS|SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);}
@@ -5799,26 +5819,6 @@ unsafe fn run() -> windows::core::Result<()> {
                     reencontrar_foco(&mut ui,&lib,&visible,marcas);console_layout::refresh_home(&mut ui,&lib,&order);
                     if !snapshot.rows.is_empty()||!snapshot.message.is_empty(){ui.system.snapshot=snapshot;ui.system.selected=0;ui.system.busy=false;}
                 },
-                Event::EmulatorsBack=>{ui.screen=layout::Screen::Settings;ui.system.busy=false;},
-                Event::Emulador(recado)=>ui.status=recado,
-                Event::Snapshot(snapshot)=>if ui.system.page==snapshot.page{
-                    // Entrou no RetroAchievements pela ficha: o recado aparece lá, e a lista é pedida de novo.
-                    if std::mem::take(&mut retro_login){ui.retro_recado=snapshot.message.clone();retro_pedido=None;}
-                    let snapshot=if snapshot.page==system_panel::Page::Remote{remote_last.clone().unwrap_or(snapshot)}else{snapshot};
-                    ui.system.trocar(snapshot);
-                },
-                Event::Message(page,message)=>if ui.system.page==page{if std::mem::take(&mut retro_login){ui.retro_recado=message.clone();}ui.system.snapshot.message=message;ui.system.busy=false;},
-                Event::DisplayFinished(kept,message)=>{
-                    display_modal=false;ui.system.busy=false;ui.system.snapshot.message=message;
-                    if kept{restart_requested=true;running=false;}else{focus_dashboard(hwnd);}
-                }
-            }
-        }
-        if ui.screen==layout::Screen::SystemPanel&&ui.system.page==system_panel::Page::Remote&&remote.is_none(){remote=Some(remote_play::Service::start(console_test,hwnd.0 as isize));}
-        while let Some(snapshot)=remote.as_ref().and_then(|r|r.poll()){
-            dirty=true;
-            if ui.system.page==system_panel::Page::Remote{
-                ui.system.trocar(snapshot.clone());
                 Event::Apagado(jogo,fim)=>{
                     ui.status=fim.recado;
                     if fim.saiu{
@@ -5845,22 +5845,42 @@ unsafe fn run() -> windows::core::Result<()> {
                         }
                     }
                 },
+                Event::EmulatorsBack=>{ui.screen=layout::Screen::Settings;ui.system.busy=false;},
+                Event::Emulador(recado)=>ui.status=recado,
+                Event::Snapshot(snapshot)=>if ui.system.page==snapshot.page{
+                    // Entrou no RetroAchievements pela ficha: o recado aparece lá, e a lista é pedida de novo.
+                    if std::mem::take(&mut retro_login){ui.retro_recado=snapshot.message.clone();retro_pedido=None;}
+                    let snapshot=if snapshot.page==system_panel::Page::Remote{remote_last.clone().unwrap_or(snapshot)}else{snapshot};
+                    if snapshot.page==system_panel::Page::Storage{
+                        disco_linhas.clear();
+                        for (linha,capa) in jogos_no_disco::para_as_capas(&snapshot){capas_disco.semear(linha.id,&capa);disco_linhas.push(linha);}
+                    }
+                    ui.system.trocar(snapshot);
+                    // Só nas capturas: a linha em foco, e a pergunta de apagar o jogo dela.
+                    if shot.is_some(){
+                        if let Some(n)=std::env::args().skip_while(|a|a!="--sistema-foco").nth(1).and_then(|n|n.parse().ok()){ui.system.selected=n;}
+                        if std::env::args().any(|a|a=="--apagar-exemplo"){if let Some(system_panel::Action::Apagar(j))=ui.system.snapshot.rows.get(ui.system.selected).map(|r|r.action.clone()){ui.system.apagar=Some(j);}}
+                    }
+                },
+                Event::Message(page,message)=>if ui.system.page==page{if std::mem::take(&mut retro_login){ui.retro_recado=message.clone();}ui.system.snapshot.message=message;ui.system.busy=false;},
+                Event::DisplayFinished(kept,message)=>{
+                    display_modal=false;ui.system.busy=false;ui.system.snapshot.message=message;
+                    if kept{restart_requested=true;running=false;}else{focus_dashboard(hwnd);}
+                }
+            }
+        }
+        if ui.screen==layout::Screen::SystemPanel&&ui.system.page==system_panel::Page::Remote&&remote.is_none(){remote=Some(remote_play::Service::start(console_test,hwnd.0 as isize));}
+        while let Some(snapshot)=remote.as_ref().and_then(|r|r.poll()){
+            dirty=true;
+            if ui.system.page==system_panel::Page::Remote{
+                ui.system.trocar(snapshot.clone());
             }
             remote_last=Some(snapshot);
         }
         if display_modal{
             while events.pop().is_some(){}
             PENDING.with(|p|*p.borrow_mut()=Pending::default());
-                    if snapshot.page==system_panel::Page::Storage{
-                        disco_linhas.clear();
-                        for (linha,capa) in jogos_no_disco::para_as_capas(&snapshot){capas_disco.semear(linha.id,&capa);disco_linhas.push(linha);}
-                    }
             MsgWaitForMultipleObjectsEx(None,50,QS_ALLINPUT,MWMO_INPUTAVAILABLE);continue;
-                    // Só nas capturas: a linha em foco, e a pergunta de apagar o jogo dela.
-                    if shot.is_some(){
-                        if let Some(n)=std::env::args().skip_while(|a|a!="--sistema-foco").nth(1).and_then(|n|n.parse().ok()){ui.system.selected=n;}
-                        if std::env::args().any(|a|a=="--apagar-exemplo"){if let Some(system_panel::Action::Apagar(j))=ui.system.snapshot.rows.get(ui.system.selected).map(|r|r.action.clone()){ui.system.apagar=Some(j);}}
-                    }
         }
         while let Some(event) = sessions.poll() {
             if SESSION_TEST.with(std::cell::Cell::get){match &event {game_session::Event::History(_)|game_session::Event::Metrics(_)|game_session::Event::Preparing(..)=>{},other=>eprintln!("sessão: {other:?}")}}
@@ -6179,7 +6199,32 @@ unsafe fn run() -> windows::core::Result<()> {
         /* NO MODO LIVRE A GUARDA DORME: a pessoa escolheu o aplicativo (ou a área de
          * trabalho), e a janela da frente não é "estranha". Antes, escolher o Firefox na
          * troca de aplicativo trazia a Tungsten de volta na hora. */
-        if PENDING.with(|p|std::mem::take(&mut p.borrow_mut().foreground_changed)) && !background_test && !mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Acquire) && !barra_console::focada() {
+        let mut frente_mudou=PENDING.with(|p|std::mem::take(&mut p.borrow_mut().foreground_changed)) && !background_test && !mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Acquire) && !barra_console::focada();
+        /* E DORME QUANDO A PESSOA SAIU PELO TECLADO OU PELO MOUSE (ver `saida_da_pessoa`). Com o
+         * Alt+Tab ainda aberto, ninguém mexe na frente. Não vale para o que a Tungsten abriu e
+         * apresenta, nem com outra pessoa no monitor e o jogo na TV: o controle é de quem joga. */
+        if frente_mudou {
+            let foreground=console_guard::foreground_root();
+            let mut pid=0u32;
+            if !foreground.0.is_null(){GetWindowThreadProcessId(foreground,Some(&mut pid));}
+            let da_vitrine=ui.screen==layout::Screen::UiBridge || launcher_stage.is_some() || ui.bridge.launch_remaining.is_some() || ui.connecting || nexus::ENTRANDO_NO_SITE.load(std::sync::atomic::Ordering::Relaxed);
+            let de_fora=pid!=0 && pid!=std::process::id() && !da_vitrine;
+            if de_fora && saida_da_pessoa::escolhendo(foreground) {
+                frente_mudou=false;
+            } else if de_fora && !(active_game.is_some()&&jogo_sem_foco::ligado())
+                && monitors::on_console_screen(foreground,hwnd)
+                && !is_game_window(foreground,game_window.as_ref(),&game_roots)
+                && saida_da_pessoa::foi_a_pessoa(foreground) {
+                if diag(){eprintln!("diag foco: a pessoa saiu para {foreground:?}");}
+                resume_auto=false;resume_de_novo=None;DASHBOARD_REQUESTED.with(|v|v.set(false));FOCUS_RETURN.with(|v|v.set(None));
+                let _=UnregisterHotKey(hwnd,DASHBOARD_HOTKEY);
+                jogo_sem_foco::menu(false);
+                saida_da_pessoa::sair();
+                if launcher_overlay::topmost(hwnd){let _=SetWindowPos(hwnd,launcher_overlay::logo_atras(foreground),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);}
+                barras_mudou=true;frente_mudou=false;dirty=true;
+            }
+        }
+        if frente_mudou {
             // Registered launcher/authentication workflows retain their native
             // windows. During normal console/game operation, foreign windows
             // cannot leave the user on the desktop. UAC remains OS-owned.
@@ -7808,7 +7853,7 @@ unsafe fn run() -> windows::core::Result<()> {
             barra_console::soltar(false);
         } else if pending.guide && ui.esconder_barra && !background_test && !console_test && launcher_stage.is_none() && ui.screen!=layout::Screen::UiBridge && !bridge.fallback() {
             // A Tungsten sobrou na frente no modo livre: o botão é o dela, e não o da barra.
-            if mouse_controle::tungsten_esquecida(){focus_dashboard(hwnd);}
+            if mouse_controle::tungsten_esquecida()||saida_da_pessoa::pelo_pc(){focus_dashboard(hwnd);}
             let livre=mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Acquire);
             if livre {
                 barra_console::focar(monitors::of_window(hwnd),ui.barras_todas&&!dividida);
@@ -8430,6 +8475,21 @@ unsafe fn run() -> windows::core::Result<()> {
                 if pending.back{ui.system.confirmation=None;}
                 else if pending.accept{if ui.system.approve{ui.system.busy=system_panel.send(system_panel::Command::Boot(enable));}ui.system.confirmation=None;}
             }
+            // Apagar um jogo, da página de armazenamento.
+            else if let Some(jogo)=ui.system.apagar.clone(){
+                if pending.left>0{ui.system.approve=false;}if pending.right>0{ui.system.approve=true;}
+                if pending.back{ui.system.apagar=None;}
+                else if pending.accept{
+                    ui.system.apagar=None;
+                    if ui.system.approve{
+                        let chave=jogo.chave();
+                        if system_panel.send(system_panel::Command::Apagar(jogo)){
+                            ui.system.snapshot.message="Apagando…".into();
+                            if let Some(l)=ui.system.snapshot.rows.iter_mut().find(|l|l.key==chave){l.enabled=false;l.detail="Apagando…".into();}
+                        }else{ui.system.snapshot.message="O sistema está ocupado. Tente de novo em instantes.".into();}
+                    }
+                }
+            }
             // Reiniciar e desligar, da página de energia do tema Xbox.
             else if let Some(acao)=ui.system.energia{
                 if pending.left>0{ui.system.approve=false;}if pending.right>0{ui.system.approve=true;}
@@ -8475,21 +8535,6 @@ unsafe fn run() -> windows::core::Result<()> {
                     else if pending.accept {if let Some(row)=ui.system.snapshot.rows.get(ui.system.selected).filter(|r|r.enabled){match row.action.clone(){
                         system_panel::Action::Emulator(emulators::Work::RaLogin)=>{ui.system.ra_step=1;ui.system.ra_user.clear();ui.system.draft.clear();ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));},
                         system_panel::Action::Emulator(work)=>{ui.system.selected=0;ui.system.busy=system_panel.send(system_panel::Command::Emulator(work));},
-            // Apagar um jogo, da página de armazenamento.
-            else if let Some(jogo)=ui.system.apagar.clone(){
-                if pending.left>0{ui.system.approve=false;}if pending.right>0{ui.system.approve=true;}
-                if pending.back{ui.system.apagar=None;}
-                else if pending.accept{
-                    ui.system.apagar=None;
-                    if ui.system.approve{
-                        let chave=jogo.chave();
-                        if system_panel.send(system_panel::Command::Apagar(jogo)){
-                            ui.system.snapshot.message="Apagando…".into();
-                            if let Some(l)=ui.system.snapshot.rows.iter_mut().find(|l|l.key==chave){l.enabled=false;l.detail="Apagando…".into();}
-                        }else{ui.system.snapshot.message="O sistema está ocupado. Tente de novo em instantes.".into();}
-                    }
-                }
-            }
                         system_panel::Action::Audio(id)=>{ui.system.busy=system_panel.send(system_panel::Command::Audio(id));},
                         system_panel::Action::Update(work)=>{
                             if work==updater::Work::Token{ui.system.update_token=true;ui.system.draft.clear();ui.keyboard=Some(layout::Keyboard::new(layout::Typing::SystemText));}
@@ -8515,6 +8560,11 @@ unsafe fn run() -> windows::core::Result<()> {
                         system_panel::Action::Remote(remote_play::Action::CopyId(peer))=>{let recado=if sources::set_clipboard_text(&peer){format!("ID {peer} copiado. Mande para quem vai se conectar.")}else{"Não foi possível copiar o ID.".into()};pedir_ao_remoto(&mut ui,remote.as_ref(),remote_play::Action::Aviso(recado));},
                         system_panel::Action::Remote(remote_play::Action::PasteId)=>{match sources::clipboard_text().map(|t|t.trim().to_owned()).filter(|t|!t.is_empty()){Some(peer)=>pedir_ao_remoto(&mut ui,remote.as_ref(),remote_play::Action::Connect(peer)),None=>pedir_ao_remoto(&mut ui,remote.as_ref(),remote_play::Action::Aviso("Copie primeiro o ID do outro computador.".into()))}},
                         system_panel::Action::Remote(action)=>pedir_ao_remoto(&mut ui,remote.as_ref(),action),
+                        system_panel::Action::Apagar(jogo)=>{
+                            let aberto=jogo.alvos.iter().any(|a|active_game.as_ref().is_some_and(|g|g.target.eq_ignore_ascii_case(a))||retomar::guardado(a));
+                            if aberto{ui.system.snapshot.message=format!("Feche {} antes de apagar.",jogo.nome);}
+                            else{ui.system.apagar=Some(jogo);ui.system.approve=false;}
+                        },
                         system_panel::Action::Folder(path)=>{downloads.send(download::Command::Pasta(path.clone()));ui.system.snapshot.message=format!("Destino selecionado: {path}");},
                     }}}
                 }
@@ -8560,11 +8610,6 @@ unsafe fn run() -> windows::core::Result<()> {
                 } else if let Some((certo, frase)) = r.ultimo.as_ref().filter(|a| ui.mods.r.ultimo.as_ref().map(|u| u.n) != Some(a.n)).and_then(|a| a.fim.as_ref().map(|(c, _)| (*c, a.nome.clone()))) {
                     ui.status = if certo { format!("{frase} foi instalado") } else { format!("{frase} não foi instalado: veja em Downloads") };
                 }
-                        system_panel::Action::Apagar(jogo)=>{
-                            let aberto=jogo.alvos.iter().any(|a|active_game.as_ref().is_some_and(|g|g.target.eq_ignore_ascii_case(a))||retomar::guardado(a));
-                            if aberto{ui.system.snapshot.message=format!("Feche {} antes de apagar.",jogo.nome);}
-                            else{ui.system.apagar=Some(jogo);ui.system.approve=false;}
-                        },
             }
             ui.mods.receber(r);
             mods_capas_tela.clear();

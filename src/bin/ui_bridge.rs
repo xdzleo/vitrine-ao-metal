@@ -1,5 +1,5 @@
 //! A disposable MTA process contains slow or broken accessibility providers.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(any(debug_assertions, test)), windows_subsystem = "windows")]
 #[path = "../bridge_model.rs"]
 mod bridge_model;
 #[path = "../bridge_win.rs"]

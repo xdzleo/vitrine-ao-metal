@@ -19,7 +19,7 @@
 //!   o módulo assinado `AMDFamily17` (LGPL-2.1, embarcado sem modificação).
 //! - GPU NVIDIA pelo NVML do próprio driver: temperatura, uso, memória, consumo, clock.
 //! - Uso total da CPU por `GetSystemTimes`.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(any(debug_assertions, test)), windows_subsystem = "windows")]
 
 #[path = "../easyfps_shared.rs"]
 mod shared;

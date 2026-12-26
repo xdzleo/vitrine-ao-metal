@@ -9,7 +9,7 @@
 //!
 //! Para medir: `MATRIX_TORRENT_MOTOR=rqbit` ou `libtorrent` usa só aquele, e
 //! `MATRIX_TORRENT_AJUSTES=nome=valor;nome=valor` troca ajustes da libtorrent.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(any(debug_assertions, test)), windows_subsystem = "windows")]
 #[path = "../torrent_rqbit.rs"]
 mod rqbit;
 use serde_json::{json, Value};

@@ -13,7 +13,7 @@
 //! minuto só para ver se o Matrix abriu e guardar a lista dos jogos.
 //!
 //! PARA TESTAR: `--porta 18370 --ensaio` atende noutra porta e não muda nada no PC.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(any(debug_assertions, test)), windows_subsystem = "windows")]
 // Os módulos são os do Matrix, e cada programa usa só uma parte deles.
 #![allow(dead_code)]
 

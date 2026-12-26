@@ -8,7 +8,8 @@ use windows::Win32::{
 
 pub const WM_FOREGROUND_CHANGED: u32 = WM_APP + 33;
 thread_local! {static DASHBOARD:std::cell::Cell<HWND>=const{std::cell::Cell::new(HWND(std::ptr::null_mut()))};}
-pub struct ForegroundWatch(HWINEVENTHOOK);
+/// O aviso da frente e o do Alt+Tab (que abre e fecha sem, às vezes, nenhuma janela dele aparecer).
+pub struct ForegroundWatch(HWINEVENTHOOK, HWINEVENTHOOK);
 impl ForegroundWatch {
     pub unsafe fn new(dashboard: HWND, background: bool) -> Option<Self> {
         if background {
@@ -24,16 +25,21 @@ impl ForegroundWatch {
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
-        (!hook.0.is_null()).then_some(Self(hook))
+        let troca = SetWinEventHook(EVENT_SYSTEM_SWITCHSTART, EVENT_SYSTEM_SWITCHEND, None, Some(alt_tab), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        (!hook.0.is_null()).then_some(Self(hook, troca))
     }
 }
 impl Drop for ForegroundWatch {
     fn drop(&mut self) {
         unsafe {
             let _ = UnhookWinEvent(self.0);
+            if !self.1.0.is_null() { let _ = UnhookWinEvent(self.1); }
         }
         DASHBOARD.with(|w| w.set(HWND::default()));
     }
+}
+unsafe extern "system" fn alt_tab(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    crate::saida_da_pessoa::gesto();
 }
 unsafe extern "system" fn foreground_changed(
     _: HWINEVENTHOOK,
@@ -45,6 +51,7 @@ unsafe extern "system" fn foreground_changed(
     _: u32,
 ) {
     if !window.0.is_null() {
+        crate::saida_da_pessoa::ganhou_a_frente(window);
         DASHBOARD.with(|w| {
             let _ = PostMessageW(w.get(), WM_FOREGROUND_CHANGED, WPARAM(0), LPARAM(0));
         });

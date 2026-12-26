@@ -1,6 +1,6 @@
 //! Process supervisor and independent, event-driven Win32 recovery surface.
 //! Deliberately does not link the dashboard renderer, account or download code.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(any(debug_assertions, test)), windows_subsystem = "windows")]
 #![allow(dead_code)]
 #[path = "../deep_link.rs"]
 mod deep_link;
