@@ -649,6 +649,15 @@ pub fn achado_na_busca(resposta: &[u8], titulo: &str) -> Option<(u32, String)> {
     }).filter(|(id, _)| *id != 0)
 }
 
+/// TODOS os resultados da busca que são este jogo pelo nome (ver `cartuchos_ficha::casar`,
+/// que não escolhe quando há mais de um).
+pub fn todos_na_busca(resposta: &[u8], titulo: &str) -> Vec<(u32, String)> {
+    let raiz: serde_json::Value = serde_json::from_slice(resposta).unwrap_or_default();
+    raiz["items"].as_array().into_iter().flatten()
+        .filter_map(|i| Some((i["id"].as_u64().filter(|&n| n != 0)? as u32, i["name"].as_str()?.to_string())))
+        .filter(|(_, nome)| titulo.is_empty() || mesmo_jogo(titulo, nome)).collect()
+}
+
 /// Os resultados da busca com um APELIDO no nome da loja: "Attack on Titan 2 - A.O.T.2"
 /// para o título "Attack on Titan 2". Um lado do traço é este título, e o outro é o
 /// apelido: (número, nome na loja, apelido).

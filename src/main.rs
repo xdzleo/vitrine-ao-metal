@@ -48,6 +48,14 @@ mod fan_nct;
 mod launchbox_fichas;
 mod extras_console;
 mod atalhos;
+mod cartuchos;
+mod cartuchos_abrir;
+mod cartuchos_arte;
+mod cartuchos_editor;
+mod cartuchos_ficha;
+mod cartuchos_plano;
+mod cartuchos_plugin;
+mod cartuchos_preparo;
 mod avatar;
 mod avatar_cena;
 mod avatar_dados;
@@ -465,6 +473,7 @@ fn save_prefs(ui: &layout::UiState) {
         bridge_auto: ui.bridge_auto,
         pular_launcher: ui.pular_launcher,
         quick_resume: ui.quick_resume,
+        cartuchos_steam: ui.cartuchos_steam,
         avisos_firewall: ui.avisos_firewall,
         monitor: ui.monitor_id.clone(),
         games_follow: ui.games_follow,
@@ -3927,6 +3936,9 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.pular_launcher = preferences.pular_launcher;
     sem_launcher::escolher(ui.pular_launcher);
     ui.quick_resume = preferences.quick_resume;
+    /* SEM A ESCOLHA NO ARQUIVO, VALE O QUE ESTÁ NA STEAM: uma versão mais antiga do Matrix apaga
+     * do arquivo a opção que não conhece, e lê-la como "desligada" tiraria os jogos de lá. */
+    ui.cartuchos_steam = preferences.cartuchos_steam || !settings::gravada("cartuchos_steam") && cartuchos::ha_jogos_na_steam(&raiz_vitrine);
     ui.avisos_firewall = preferences.avisos_firewall;
     retomar::ligar(ui.quick_resume);
     // O primeiro a saber que o PC vai desligar: ver `WM_QUERYENDSESSION`.
@@ -3953,6 +3965,19 @@ unsafe fn run() -> windows::core::Result<()> {
     let atalhos_srv = (!background_test && shot.is_none()).then(atalhos::Servico::start);
     let mut atalhos_at = std::time::Instant::now() - std::time::Duration::from_secs(25);
     let mut atalhos_enviados: Vec<atalhos::Jogo> = Vec::new();
+    /* OS JOGOS DO MATRIX NA STEAM (ver `cartuchos`): recebe a biblioteca pelo mesmo relógio dos
+     * atalhos. Desligado de fábrica, ele só dorme; ligado antes e desligado agora, termina de
+     * tirar da Steam o que é dele. */
+    let cartuchos_srv = (!background_test && shot.is_none()).then(|| cartuchos::Servico::start(
+        raiz_vitrine.clone(),
+        std::env::current_exe().unwrap_or_default().with_file_name("vitrine_shell.exe"),
+        ui.cartuchos_steam,
+    ));
+    let mut cartuchos_enviados: Option<(Vec<cartuchos_preparo::Jogo>, bool)> = None;
+    let mut cartuchos_confirma: Option<std::time::Instant> = None;
+    let mut cartuchos_visto = false;
+    let mut cartuchos_at = std::time::Instant::now() - std::time::Duration::from_secs(20);
+    frases_dos_cartuchos(&mut ui, false);
     let mut ventoinhas = fans::Fans::new(if background_test { fans::Choice::default() } else { fans::load() });
     let mut easy = easyfps::EasyFps::new(preferences.easyfps && !background_test, ventoinhas.choice.active());
     ui.easyfps_on = easy.enabled;
@@ -4351,11 +4376,24 @@ unsafe fn run() -> windows::core::Result<()> {
     } else {
         deep_link::recolher(&raiz_vitrine).into()
     };
+    /* O JOGO PEDIDO PELO ATALHO DA STEAM (ver `cartuchos_abrir`), à espera de aparecer na
+     * biblioteca: o clique pode ter sido o que abriu o Matrix, com a lista ainda chegando. */
+    let mut jogo_do_atalho: Option<(String, std::time::Instant)> = if sample_library || shot.is_some() { None } else { cartuchos_abrir::recolher(&raiz_vitrine).map(|id| (id, std::time::Instant::now())) };
+    let mut atalho_olhado = std::time::Instant::now();
+    let mut atalho_abrindo: Option<(String, std::time::Instant)> = None;
+    // O que o atalho sabe: que jogo está aberto agora.
+    let mut dito_ao_atalho: Option<String> = None;
     if !sample_library {
         sources.send(sources::Command::LoadCached);
         ui.catalogue_sources = catalogue.urls().len();
     }
     ui.sources_path = catalogue.list_path().to_string_lossy().to_string();
+    // Só nas capturas: a opção ligada, sem serviço e sem Steam.
+    if shot.is_some() && std::env::args().any(|a| a == "--cartuchos-exemplo") {
+        ui.cartuchos_steam = true;
+        ui.cartuchos = std::sync::Arc::new(cartuchos::exemplo());
+        frases_dos_cartuchos(&mut ui, false);
+    }
     if open_settings {
         ui.screen = layout::Screen::Settings;
         if let Some((secao, linha)) = settings_secao {
@@ -4410,6 +4448,9 @@ unsafe fn run() -> windows::core::Result<()> {
         ui.screen = layout::Screen::Detail;
         ui.download_sheet = open_sheet;
         ui.jogo_ajustes = open_ajustes;
+        if std::env::args().any(|a| a == "--cartuchos-exemplo") {
+            if let Some(&g) = visible.get(ui.detail) { ui.ficha_steam = Some(Box::new(cartuchos_editor::exemplo(lib.title(g as usize)))); }
+        }
         if open_achievements { ui.detail_tab = 1; }
     }
     /* CAPTURAS DO DISCORD: `--discord` abre a aba; `--discord-qr` já pede o QR de
@@ -6607,6 +6648,34 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
                 if let Some(frase) = srv.aviso.lock().unwrap_or_else(|e| e.into_inner()).take() { ui.status = frase; dirty = true; }
             }
+            if let Some(srv) = cartuchos_srv.as_ref() {
+                // A Steam da abertura vem de uma leitura guardada: espera a de verdade.
+                if cartuchos_at.elapsed() >= std::time::Duration::from_secs(30) && ui.cartuchos_steam && steam_pendente.is_none() {
+                    cartuchos_at = std::time::Instant::now();
+                    let agora = (jogos_para_steam(&lib, &ui), active_game.is_some());
+                    if cartuchos_enviados.as_ref() != Some(&agora) {
+                        srv.jogos(agora.0.clone(), agora.1);
+                        cartuchos_enviados = Some(agora);
+                    }
+                }
+                let estado = srv.estado();
+                if !std::sync::Arc::ptr_eq(&estado, &ui.cartuchos) {
+                    ui.cartuchos = estado;
+                    frases_dos_cartuchos(&mut ui, cartuchos_confirma.is_some());
+                    if let Some(e) = ui.ficha_steam.as_mut() {
+                        if let Some(p) = ui.cartuchos.fichas.get(&e.id) { e.montada = Some(p.clone()); }
+                        if let Some((id, texto, achados)) = &ui.cartuchos.achados { if *id == e.id { e.chegaram(texto, achados); } }
+                    }
+                    dirty = true;
+                }
+                if let Some(frase) = srv.aviso() { ui.catalogue_status = frase.clone(); ui.status = frase; dirty = true; }
+                if cartuchos_confirma.take_if(|t| t.elapsed() > std::time::Duration::from_secs(15)).is_some() { frases_dos_cartuchos(&mut ui, false); dirty = true; }
+                match ui.ficha_steam_faz.take() {
+                    Some(cartuchos_editor::Faz::Gravar) => if let Some(e) = &ui.ficha_steam { srv.editar(&e.id, e.edicao.clone()); },
+                    Some(cartuchos_editor::Faz::Procurar(texto)) => if let Some(e) = &ui.ficha_steam { srv.procurar(&e.id, &texto); },
+                    _ => {}
+                }
+            }
             /* A PÁGINA DAS VENTOINHAS: as leituras do ajudante (ligado por quem for) e se
              * outro programa de ventoinhas está aberto (conferido a cada 3 s). */
             let fans_open = ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Fans&&VISIVEL.with(std::cell::Cell::get);
@@ -7472,6 +7541,7 @@ unsafe fn run() -> windows::core::Result<()> {
         /* LIDO AQUI, antes dos caminhos que zeram `pending` (menu rápido, janela
          * por cima): um clique no site não pode se perder por causa deles. */
         if pending.link && !sample_library {
+            if let Some(id) = cartuchos_abrir::recolher(&raiz_vitrine) { jogo_do_atalho = Some((id, std::time::Instant::now())); }
             let novas = deep_link::recolher(&raiz_vitrine);
             // O vigia também acorda quando a própria Tungsten apaga o link lido: aí não há o que trazer à frente.
             if !novas.is_empty() {
@@ -8948,6 +9018,39 @@ unsafe fn run() -> windows::core::Result<()> {
          * como a ação da ficha, para o jogo que ele escolheu, e pausar/cancelar como a
          * ação da tela de Downloads. A lista e a fila que ele vê são estas mesmas. */
         let mut jogo_do_celular: Option<usize> = None;
+        /* O ATALHO DA STEAM ENTRA PELA MESMA PORTA. O número só acha jogo que já está na
+         * biblioteca; o que não aparecer em dois minutos é recusado, e a Steam para de esperar. */
+        let id_aberto = active_game.as_ref().map(|g| cartuchos_abrir::id_do_alvo(&g.target));
+        if let Some((id, desde)) = jogo_do_atalho.clone() {
+            if id_aberto.as_ref() == Some(&id) {
+                jogo_do_atalho = None;
+                dito_ao_atalho = None;
+            } else if atalho_olhado.elapsed() >= std::time::Duration::from_millis(300) {
+                atalho_olhado = std::time::Instant::now();
+                let achado = (0..lib.len()).find(|&i| vai_a_steam(&lib, i) && cartuchos_abrir::id_do_alvo(lib.target(i)) == id);
+                if let (Some(i), None) = (achado, detail_action) {
+                    detail_action = Some(layout::DetailAction::Play);
+                    jogo_do_celular = Some(i);
+                    ui.status = format!("Abrindo {}, pedido pela Steam", lib.title(i));
+                    jogo_do_atalho = None;
+                    atalho_abrindo = Some((id, std::time::Instant::now()));
+                } else if desde.elapsed() > std::time::Duration::from_secs(120) {
+                    jogo_do_atalho = None;
+                    cartuchos_abrir::dizer(&raiz_vitrine, Some((&id, cartuchos_abrir::Situacao::Recusado)));
+                    ui.status = "O jogo deste atalho da Steam não está mais na biblioteca".into();
+                    dirty = true;
+                }
+            }
+        }
+        if id_aberto != dito_ao_atalho {
+            cartuchos_abrir::dizer(&raiz_vitrine, id_aberto.as_deref().map(|id| (id, cartuchos_abrir::Situacao::Jogando)));
+            atalho_abrindo = None;
+            dito_ao_atalho = id_aberto;
+        }
+        // Mandou abrir e nada abriu: a Steam não fica dizendo "Em execução".
+        if let Some((id, _)) = atalho_abrindo.take_if(|(_, desde)| desde.elapsed() > std::time::Duration::from_secs(180)) {
+            cartuchos_abrir::dizer(&raiz_vitrine, Some((&id, cartuchos_abrir::Situacao::Recusado)));
+        }
         while let Some((pedido, resposta)) = celular.as_ref().and_then(|c| c.proximo()) {
             let v = match pedido {
                 celular::Pedido::Lista { aba, desde, n, .. } if aba == "recentes" => {
@@ -9897,6 +10000,11 @@ unsafe fn run() -> windows::core::Result<()> {
             let secao = layout::SettingsSection::ALL[ui.settings_section];
             // Entrar em Segurança lê de novo: o estado pode ter mudado por fora.
             if secao == layout::SettingsSection::Seguranca && secao_antes != ui.settings_section { protecoes.atualizar(); }
+            // O mesmo para a Steam e o plugin: a pessoa pode ter instalado algo agora há pouco.
+            if secao == layout::SettingsSection::Aplicativos && (secao_antes != ui.settings_section || !cartuchos_visto) {
+                cartuchos_visto = true;
+                if let Some(srv) = &cartuchos_srv { srv.detectar(); }
+            }
 
             if let Some(acao) = escolhida.filter(|_| ui.keyboard.is_none()) {
                 match (secao, acao) {
@@ -10184,6 +10292,33 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.steam_bridge=!ui.steam_bridge;
                             ponte_steam::escolher(ui.steam_bridge);
                             save_prefs(&ui);
+                        }
+                        // OS JOGOS DO MATRIX NA STEAM: ligar, o plugin e gravar já (ver `cartuchos`).
+                        else if action==6 {
+                            ui.cartuchos_steam=!ui.cartuchos_steam;
+                            save_prefs(&ui);
+                            cartuchos_enviados=None;
+                            if let Some(srv)=&cartuchos_srv { srv.ligar(ui.cartuchos_steam); }
+                            // A biblioteca vai na próxima volta, sem esperar o relógio.
+                            cartuchos_at=std::time::Instant::now()-std::time::Duration::from_secs(31);
+                            frases_dos_cartuchos(&mut ui,false);
+                        }
+                        else if action==7 {
+                            if ui.cartuchos.deteccao.steam.is_some()&&!ui.cartuchos.deteccao.millennium {
+                                launch::hand_to_system(cartuchos_plugin::PAGINA_DO_MILLENNIUM);
+                                ui.catalogue_status="Abri a página do Millennium no navegador. Depois de instalar, volte aqui".into();
+                            } else if let Some(srv)=&cartuchos_srv { srv.instalar_plugin(); }
+                        }
+                        else if action==8 {
+                            let Some(srv)=&cartuchos_srv else {continue};
+                            let aberta=steam_overlay::steam_aberta();
+                            if !ui.cartuchos_steam&&!ui.cartuchos.falta_tirar&&ui.cartuchos.plugin_pronto.is_none() {
+                                ui.catalogue_status="Ligue antes os jogos do Matrix na Steam".into();
+                            } else if aberta&&cartuchos_confirma.take().is_none() {
+                                cartuchos_confirma=Some(std::time::Instant::now());
+                                ui.catalogue_status="Aperte de novo para fechar a Steam, gravar e abri-la outra vez".into();
+                            } else { srv.agora(aberta); }
+                            frases_dos_cartuchos(&mut ui,cartuchos_confirma.is_some());
                         }
                         else if action==5 {
                             ui.quick_resume=!ui.quick_resume;
@@ -12049,6 +12184,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     && (!lib.target(g).starts_with(xbox_loja::PREFIXO) || lib.baixando[g] == library::INSTALADO)
             });
         if !ui.detail_ajustavel { ui.jogo_ajustes = false; }
+        // A linha da ficha na Steam, só no jogo que vai para lá por aqui.
+        let vai = if ui.jogo_ajustes && ui.cartuchos_steam { visible.get(ui.detail).map(|&g| g as usize).filter(|&g| vai_a_steam(&lib, g)).map(|g| cartuchos_abrir::id_do_alvo(lib.target(g))) } else { None };
+        ui.ficha_steam_id = vai.unwrap_or_default();
+        if ui.ficha_steam.as_ref().is_some_and(|e| e.id != ui.ficha_steam_id) && !(shot.is_some() && ui.jogo_ajustes) { ui.ficha_steam = None; }
         ui.detail_apagavel = ui.screen == layout::Screen::Detail
             && visible.get(ui.detail).is_some_and(|&g| {
                 let g = g as usize;
@@ -12218,11 +12357,11 @@ unsafe fn run() -> windows::core::Result<()> {
                             if !l.parcial { ui.status = format!("saves diferentes {nomes}: escolha qual vale nos Ajustes do jogo"); }
                         }
                         save_lev = Some(l);
-                        if ui.jogo_ajustes {
+                        if ui.jogo_ajustes && ui.ficha_steam.is_none() {
                             let linhas = layout::ajustes_linhas(&ui);
                             // Quem estava no RenoDX ou nas conquistas continua lá; quem estava num save vai para o marcado.
                             ui.ajuste_linha = foco_antes
-                                .filter(|f| matches!(f, layout::AjusteLinha::RenoDx | layout::AjusteLinha::Dlss5 | layout::AjusteLinha::SyncXbox | layout::AjusteLinha::Nuvem))
+                                .filter(|f| matches!(f, layout::AjusteLinha::RenoDx | layout::AjusteLinha::Dlss5 | layout::AjusteLinha::SyncXbox | layout::AjusteLinha::Nuvem | layout::AjusteLinha::FichaSteam))
                                 .and_then(|f| linhas.iter().position(|l| *l == f))
                                 .or_else(|| linhas.iter().position(|l| *l == layout::AjusteLinha::Save(ui.save_escolha)))
                                 .unwrap_or(0)
@@ -13614,6 +13753,7 @@ fn apply_input(
             layout::Typing::ModsBusca => &mut ui.mods.rascunho,
             layout::Typing::NexusChave => &mut ui.mods.chave,
             layout::Typing::NuvemCampo => &mut ui.nuvem_form.texto,
+            layout::Typing::FichaSteam => match ui.ficha_steam.as_mut() { Some(e) => &mut e.rascunho, None => { ui.keyboard = None; return; } },
         };
 
         // Tudo entra e sai onde o cursor está: no fim, fora dos temas Xbox e PS5ish.
@@ -13666,6 +13806,7 @@ fn apply_input(
                     layout::Typing::ModsBusca => ui.mods.rascunho.clear(),
                     layout::Typing::NexusChave => ui.mods.chave.clear(),
                     layout::Typing::NuvemCampo => ui.nuvem_form.cancelar(),
+                    layout::Typing::FichaSteam => if let Some(e) = ui.ficha_steam.as_mut() { e.campo = None; e.rascunho.clear(); },
                 }
             }
             if confirm && target == layout::Typing::Chat && !ui.social.rascunho.trim().is_empty() {
@@ -13703,6 +13844,7 @@ fn apply_input(
                 }
             }
             if confirm && target == layout::Typing::NuvemCampo { ui.nuvem_form.confirmado = true; }
+            if confirm && target == layout::Typing::FichaSteam { ui.ficha_steam_faz = ui.ficha_steam.as_mut().map(|e| e.digitado()); }
             if confirm && target == layout::Typing::ModsBusca { ui.mods.buscar(); }
             if confirm && target == layout::Typing::NexusChave { ui.mods.confirmar_chave(); }
             if confirm && target==layout::Typing::SystemText {ui.system.submit=true;}
@@ -13793,6 +13935,12 @@ fn apply_input(
         // A imagem na tela inteira fecha primeiro, e a ficha continua.
         if ui.screen == layout::Screen::Detail && std::mem::take(&mut ui.galeria_cheia) { return; }
         if ui.screen == layout::Screen::Detail && ui.jogo_ajustes {
+            // Dentro da ficha da Steam, o B volta uma página por vez.
+            if let Some(e) = ui.ficha_steam.as_mut() {
+                let de = match e.voltar() { Some(l) => layout::AjusteLinha::Ficha(l), None => { ui.ficha_steam = None; layout::AjusteLinha::FichaSteam } };
+                ui.ajuste_linha = layout::ajustes_linhas(ui).iter().position(|l| *l == de).unwrap_or(0);
+                return;
+            }
             ui.jogo_ajustes = false;
             return;
         }
@@ -13858,6 +14006,27 @@ fn apply_input(
                     Some(layout::AjusteLinha::SyncXbox) => *detail_action = Some(layout::DetailAction::SyncXbox),
                     Some(layout::AjusteLinha::Nuvem) => *detail_action = Some(layout::DetailAction::SyncNuvem),
                     Some(layout::AjusteLinha::Vodka) => *detail_action = Some(layout::DetailAction::Vodka),
+                    Some(layout::AjusteLinha::FichaSteam) => if let Some(&g) = visible.get(ui.detail) {
+                        let id = ui.ficha_steam_id.clone();
+                        let (edicao, montada) = (ui.cartuchos.edicoes.get(&id).cloned().unwrap_or_default(), ui.cartuchos.fichas.get(&id).cloned());
+                        ui.ficha_steam = Some(Box::new(cartuchos_editor::Editor::novo(id, lib.title(g as usize).to_owned(), edicao, montada)));
+                        ui.ajuste_linha = 0;
+                    },
+                    Some(&layout::AjusteLinha::Ficha(l)) => if let Some(e) = ui.ficha_steam.as_mut() {
+                        match e.aceitar(l) {
+                            cartuchos_editor::Faz::Escrever => {
+                                // Imagem ou página copiada: o campo abre com ela, como o das fontes.
+                                if e.rascunho.is_empty() { if let Some(t) = sources::clipboard_text().map(|t| t.trim().trim_matches('"').to_owned()).filter(|t| t.len() < 1024 && (t.starts_with("https://") || std::path::Path::new(t).is_file())) { e.rascunho = t; } }
+                                ui.keyboard = Some(layout::Keyboard::new(layout::Typing::FichaSteam));
+                            }
+                            // Entrou numa página de dentro.
+                            cartuchos_editor::Faz::Nada => ui.ajuste_linha = 0,
+                            faz => {
+                                ui.ficha_steam_faz = Some(faz);
+                                ui.ajuste_linha = ui.ajuste_linha.min(layout::ajustes_linhas(ui).len().saturating_sub(1));
+                            }
+                        }
+                    },
                     _ => {}
                 }
             }
@@ -15884,6 +16053,45 @@ fn jogos_para_atalho(lib: &library::Library) -> Vec<atalhos::Jogo> {
     saida.sort_by(|a, b| a.exe.cmp(&b.exe));
     saida.dedup_by(|a, b| a.exe == b.exe);
     saida
+}
+
+/// Este jogo vai à biblioteca da Steam por aqui? O que não é dela e está instalado.
+fn vai_a_steam(lib: &library::Library, g: usize) -> bool {
+    !matches!(lib.source[g], library::Source::Steam | library::Source::Catalogue) && lib.instalado(g) && !lib.target(g).starts_with("steam://")
+}
+
+/// Os jogos que vão à Steam, com o que a biblioteca já sabe deles. NENHUM ARQUIVO É LIDO AQUI,
+/// pela mesma razão de `jogos_para_atalho`.
+fn jogos_para_steam(lib: &library::Library, ui: &layout::UiState) -> Vec<cartuchos_preparo::Jogo> {
+    let mut v: Vec<cartuchos_preparo::Jogo> = (0..lib.len()).filter(|&g| vai_a_steam(lib, g)).map(|g| {
+        let alvo = lib.target(g);
+        let jogado = ui.play_history.get(alvo);
+        cartuchos_preparo::Jogo {
+            id: cartuchos_abrir::id_do_alvo(alvo),
+            alvo: alvo.to_owned(),
+            titulo: lib.title(g).to_owned(),
+            plataforma: lib.plataforma[g].to_owned(),
+            capa: lib.cover_key(g).to_owned(),
+            appid: if lib.appid[g] != 0 { lib.appid[g] } else { steam::appid_da_capa(lib.cover_key(g)).unwrap_or(0) },
+            minutos: lib.minutes[g],
+            ultimo: lib.last_played[g],
+            vezes: jogado.map_or(0, |p| p.sessions),
+            port: lib.source[g] == library::Source::Recomp,
+        }
+    }).collect();
+    v.sort_by(|a, b| a.id.cmp(&b.id));
+    v.dedup_by(|a, b| a.id == b.id);
+    v
+}
+
+/// As linhas dos jogos na Steam em Configurações, escritas uma vez a cada mudança.
+fn frases_dos_cartuchos(ui: &mut layout::UiState, confirma: bool) {
+    let mut e = (*ui.cartuchos).clone();
+    e.ligado = ui.cartuchos_steam;
+    ui.cartuchos_frases = [
+        e.frase(), e.frase_do_plugin(),
+        if confirma { "Aperte de novo para confirmar: a Steam fecha, grava e abre outra vez." } else { "Sem esperar você fechar a Steam. Ela fecha e abre de novo, depois de você confirmar." }.into(),
+    ];
 }
 
 /// Espera o jogo (o processo `pid`) estar na frente e manda a tecla que abre o menu do

@@ -201,7 +201,8 @@ Xbox, PlayStation e Switch Pro. Os ícones na tela acompanham o seu.
 A biblioteca nasceu inspirada no [Omakade](https://github.com/btsouth/omakade). O Matrix também usa
 [rqbit](https://github.com/ikatson/rqbit), [libtorrent](https://libtorrent.org),
 [HatchZip](https://github.com/xevrion/hatchzip), [Xodus](https://github.com/xodus-gaming/xodus),
-[Nexus](https://github.com/domsvoboda/nexus-backend), [DashX360](https://github.com/ZivvoZ/dashx360) e outros projetos,
+[Nexus](https://github.com/domsvoboda/nexus-backend), [DashX360](https://github.com/ZivvoZ/dashx360),
+[Steam Cartridges](https://github.com/gunCannoli/steam-cartridges) (com o [Millennium](https://steambrew.app)) e outros projetos,
 listados nas notas de cada versão. As licenças vão junto na instalação.
 
 <sub>O Matrix não é afiliado à NVIDIA, à Microsoft, à Sony, à Valve, à Ubisoft nem às outras marcas citadas, nem ao filme de

@@ -65,7 +65,14 @@ fn ler_mapa(d: &mut &[u8], fundo: usize) -> Option<Vec<(String, Valor)>> {
         let chave = ler_texto(d)?;
         let valor = match tipo {
             0 => Valor::Mapa(ler_mapa(d, fundo + 1)?),
-            1 => Valor::Texto(ler_texto(d)?),
+            /* NOME QUE NÃO É UTF-8 (acento gravado por outro programa): vai e volta byte a byte.
+             * Lido como texto, ele era regravado com o sinal de "não entendi" no lugar. */
+            1 => {
+                let fim = d.iter().position(|&b| b == 0)?;
+                let v = match std::str::from_utf8(&d[..fim]) { Ok(t) => Valor::Texto(t.into()), Err(_) => Valor::Bruto(1, d[..=fim].to_vec()) };
+                *d = &d[fim + 1..];
+                v
+            }
             2 => { let v = u32::from_le_bytes(d.get(..4)?.try_into().ok()?); *d = &d[4..]; Valor::Int(v) }
             3 | 4 | 6 => { let v = d.get(..4)?.to_vec(); *d = &d[4..]; Valor::Bruto(tipo, v) }
             7 => { let v = d.get(..8)?.to_vec(); *d = &d[8..]; Valor::Bruto(tipo, v) }
@@ -105,7 +112,7 @@ pub fn gravar_vdf(raiz: &[(String, Valor)]) -> Vec<u8> {
 }
 
 /// CRC-32 (IEEE), o que a Steam usa no número dos atalhos.
-fn crc32(dados: &[u8]) -> u32 {
+pub(crate) fn crc32(dados: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in dados {
         crc ^= b as u32;
@@ -260,7 +267,7 @@ fn rgba(bytes: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
 
 /// Uma imagem RGBA reduzida, esticada com interpolação bilinear para `w`×`h`, cortando o
 /// meio de `(sw, sh)` na proporção de destino ("cobrir"). Escurece por `luz`.
-fn cobrir(src: &[u8], sw: u32, sh: u32, w: u32, h: u32, luz: f32) -> Vec<u8> {
+pub(crate) fn cobrir(src: &[u8], sw: u32, sh: u32, w: u32, h: u32, luz: f32) -> Vec<u8> {
     let (sw_f, sh_f) = (sw as f32, sh as f32);
     let escala = (w as f32 / sw_f).max(h as f32 / sh_f);
     let (ox, oy) = ((sw_f - w as f32 / escala) * 0.5, (sh_f - h as f32 / escala) * 0.5);
@@ -447,7 +454,7 @@ fn chave(onde: &str, j: &Jogo) -> String {
 /* ------------------------------ o serviço ------------------------------ */
 
 /// As contas da Steam neste PC (`userdata/<número>/config`).
-fn contas(raiz: &Path) -> Vec<PathBuf> {
+pub(crate) fn contas(raiz: &Path) -> Vec<PathBuf> {
     let Ok(d) = std::fs::read_dir(raiz.join("userdata")) else { return Vec::new() };
     d.flatten()
         .filter(|e| e.file_name().to_str().is_some_and(|n| n.parse::<u64>().is_ok_and(|v| v != 0)))
@@ -510,7 +517,8 @@ async fn rodada(cliente: Option<&reqwest::Client>, jogos: &[Jogo], em_jogo: bool
     /* COM UM JOGO ABERTO E A STEAM ABERTA, nada da Steam: ela não pode ser fechada, e baixar as
      * artes só para descobrir isso no fim repetia o download inteiro a cada minuto, durante o
      * jogo. Espera o jogo fechar. */
-    let steam_presa = em_jogo && crate::steam_overlay::steam_aberta();
+    // Com os jogos do Matrix na Steam ligados, os atalhos de lá são de `cartuchos`.
+    let steam_presa = crate::cartuchos::ligado() || em_jogo && crate::steam_overlay::steam_aberta();
     let faltam: Vec<&Jogo> = if steam_presa { Vec::new() } else { jogos.iter().filter(|j| !feitas.contains(&chave("steam", j))).collect() };
     /* AS ARTES DE NOVO para os que já estão na Steam de uma versão anterior (que só tinha a
      * loja pelo número): agora também a loja pelo nome, o LaunchBox e a arte montada. */

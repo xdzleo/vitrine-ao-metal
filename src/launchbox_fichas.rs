@@ -344,6 +344,15 @@ impl Indice {
             .or_else(|| achadas.first()?.iter().min_by_key(|(pp, id)| (ordem_da_plataforma(pp), *id)).map(|(_, id)| *id))
     }
 
+    /// TODOS os jogos com este nome exato nesta plataforma. Mais de um é sinal de dúvida: há um
+    /// "Prey" de 2006 e outro de 2017.
+    pub fn todos(&self, titulo: &str, plataforma: &str) -> Vec<u32> {
+        let mut v: Vec<u32> = self.0.get(&crate::steam::chave(titulo)).into_iter().flatten().filter(|(p, _)| p == plataforma).map(|(_, id)| *id).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
     /// Este nome é, no LaunchBox, o jogo `id`: o nome dele ou um dos nomes alternativos
     /// ("A.O.T. 2" é o Attack on Titan 2 de PC na Europa).
     pub fn e_o_mesmo(&self, nome: &str, id: u32) -> bool {

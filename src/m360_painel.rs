@@ -800,7 +800,7 @@ fn janela(p: &mut Pano, sel: usize, n: usize, w: f32, h: f32) {
 /// Os ajustes do jogo: de que save ele abre, o RenoDX, os mods e as conquistas.
 fn ajustes_do_jogo(p: &mut Pano, nome: &str, sel: usize, n: usize, w: f32, h: f32) {
     let ui = p.ui();
-    moldura(p, &juntar(&["Ajustes do jogo", nome]), w, h);
+    moldura(p, &juntar(&[layout::ajustes_titulo(ui, "Ajustes do jogo"), nome]), w, h);
     let de = p.marca();
     let linhas = layout::ajustes_linhas(ui);
     let so_diz = |l: layout::AjusteLinha| matches!(l, layout::AjusteLinha::SemSave | layout::AjusteLinha::AvisoXbox | layout::AjusteLinha::XboxConsultando);

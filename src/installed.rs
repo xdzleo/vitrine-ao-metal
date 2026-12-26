@@ -544,7 +544,7 @@ pub fn juntar(mut steam: Vec<Game>, daqui: Vec<Game>) -> Vec<Game> {
 /* ------------------------------------------------------------------ */
 
 /// Lê um texto de `HKEY_CURRENT_USER`.
-fn registry_string(subkey: &str, value: &str) -> Option<String> {
+pub(crate) fn registry_string(subkey: &str, value: &str) -> Option<String> {
     use windows::core::HSTRING;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,

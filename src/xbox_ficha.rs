@@ -482,6 +482,8 @@ fn colunas(ui: &UiState) -> Colunas {
             AjusteLinha::RenoDx | AjusteLinha::Dlss5 | AjusteLinha::Mods => "Imagem e mods",
             AjusteLinha::SyncXbox => "Conquistas",
             AjusteLinha::Vodka => "Emulador",
+            AjusteLinha::FichaSteam => "Steam",
+            AjusteLinha::Ficha(_) => "Ficha na Steam",
         };
         match c.iter().rposition(|c| c.0 == nome).filter(|&k| c[k].1.len() < LINHAS) {
             Some(k) => c[k].1.push((i, l)),
@@ -510,7 +512,7 @@ pub(super) fn ajustes(t: &mut Tela, lib: &Library, jogo: usize, w: f32, h: f32, 
     t.list.rect(0.0, 0.0, w, h, alpha(FUNDO_P, aberto), 0.0);
     layout::alvos_cobrir();
     let at = t.list.mark();
-    t.titulo_da_pagina(111.0, 88.0, "Gerenciar", lib.title(jogo));
+    t.titulo_da_pagina(111.0, 88.0, layout::ajustes_titulo(ui, "Gerenciar"), lib.title(jogo));
     let c = colunas(ui);
     let foco = onde(&c, ui.ajuste_linha);
     let rola = ui.xbox.centro.desliza.agora(ROLAR);
@@ -524,7 +526,7 @@ pub(super) fn ajustes(t: &mut Tela, lib: &Library, jogo: usize, w: f32, h: f32, 
             let (nome, detalhe, _, marcada) = layout::ajuste_texto(ui, *l);
             let em_foco = (k, n) == foco;
             // Os dois lados do rótulo do save ("PC • ontem, 21:04") são o nome e o valor.
-            let (nome, valor) = match l { AjusteLinha::Save(_) => nome.split_once(" · ").unwrap_or((nome.as_str(), "")), _ => (nome.as_str(), "") };
+            let (nome, valor) = match l { AjusteLinha::Save(_) => nome.split_once(" · ").unwrap_or((nome.as_str(), "")), AjusteLinha::Ficha(_) if marcada.is_none() => (nome.as_str(), detalhe.as_str()), _ => (nome.as_str(), "") };
             t.botao_da_pagina(x, y, Botao { nome, valor, marca: if marcada == Some(true) { Marca::Uso } else { Marca::Nenhuma }, apagado: matches!(l, AjusteLinha::SemSave) }, em_foco);
             if let (AjusteLinha::XboxConsultando, Some((feito, total))) = (l, ui.save_nuvem_andamento.filter(|a| a.1 > 0)) {
                 t.ret(x, y + CH - 6.0, CW, 6.0, 0.0, argb(0xff616161));

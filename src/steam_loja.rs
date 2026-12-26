@@ -973,7 +973,7 @@ fn motivo_da_parada(resultado: u64) -> Option<String> {
 }
 
 /// A Steam tem um jogo aberto agora (`RunningAppID` no registro dela).
-fn jogo_aberto_na_steam() -> bool {
+pub(crate) fn jogo_aberto_na_steam() -> bool {
     dword_da_steam("Software\\Valve\\Steam", "RunningAppID") != 0
 }
 

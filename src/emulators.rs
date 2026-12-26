@@ -284,6 +284,8 @@ pub(crate) fn decode(uri: &str) -> Result<Game, String> {
         .map_err(|_| "Alvo inválido")?;
     serde_json::from_slice(&bytes).map_err(|_| "Alvo de emulador inválido".into())
 }
+/// O arquivo do jogo de um alvo de emulador (o alvo é um código, não um caminho).
+pub fn rom_of(uri: &str) -> Option<PathBuf> { decode(uri).ok().map(|g| g.rom) }
 /// O console de um alvo de emulador, para escolher quem vigia as conquistas.
 pub fn system_of(uri: &str) -> Option<System> {
     decode(uri).ok().map(|g| g.system)

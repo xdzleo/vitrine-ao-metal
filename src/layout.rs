@@ -1422,10 +1422,16 @@ pub enum AjusteLinha {
     SyncXbox,
     /// A versão do VODKA (o emulador do GTA VI) e atualizar para a última.
     Vodka,
+    /// Abrir a ficha deste jogo na Steam, para editar.
+    FichaSteam,
+    /// Uma linha da ficha aberta.
+    Ficha(crate::cartuchos_editor::Linha),
 }
 
 /// As linhas dos Ajustes do jogo agora. Uma lista só para desenhar e para andar.
 pub fn ajustes_linhas(ui: &UiState) -> Vec<AjusteLinha> {
+    // A ficha da Steam aberta toma o lugar da lista, em todos os temas.
+    if let Some(e) = &ui.ficha_steam { return e.linhas().into_iter().map(AjusteLinha::Ficha).collect(); }
     let mut v: Vec<AjusteLinha> = (0..ui.save_opcoes.len()).map(AjusteLinha::Save).collect();
     if v.is_empty() { v.push(AjusteLinha::SemSave); }
     // O Xbox sempre diz em que pé está: vindo da nuvem, ou por que ficou de fora. Sem save
@@ -1442,7 +1448,13 @@ pub fn ajustes_linhas(ui: &UiState) -> Vec<AjusteLinha> {
     if !ui.steam_unlocked.is_empty() { v.push(AjusteLinha::SyncXbox); }
     // Só no jogo que roda pelo VODKA (o serviço responde só para ele).
     if !ui.vodka.alvo.is_empty() { v.push(AjusteLinha::Vodka); }
+    if ui.cartuchos_steam && !ui.ficha_steam_id.is_empty() { v.push(AjusteLinha::FichaSteam); }
     v
+}
+
+/// O nome da página dos Ajustes: a ficha da Steam tem as dela.
+pub fn ajustes_titulo<'a>(ui: &UiState, padrao: &'a str) -> &'a str {
+    ui.ficha_steam.as_ref().map_or(padrao, |e| e.nome_da_pagina())
 }
 
 /// Uma conquista, como a ficha a mostra.
@@ -1956,6 +1968,17 @@ pub struct UiState {
     /// O quick resume (ver `retomar.rs`): a chave das Configurações, se há o que mostrar na página
     /// dele, e as linhas dela.
     pub quick_resume: bool,
+    /// Os jogos do Matrix na Steam (ver `cartuchos`): o que o serviço publicou, e as linhas das
+    /// Configurações já escritas (jogos, plugin e atualizar).
+    pub cartuchos_steam: bool,
+    pub cartuchos: std::sync::Arc<crate::cartuchos::Estado>,
+    pub cartuchos_frases: [String; 3],
+    /// O número do jogo aberto na ficha, quando ele vai à Steam por aqui.
+    pub ficha_steam_id: String,
+    /// A ficha da Steam sendo editada, dentro dos Ajustes do jogo.
+    pub ficha_steam: Option<Box<crate::cartuchos_editor::Editor>>,
+    /// O que ela pediu ao laço.
+    pub ficha_steam_faz: Option<crate::cartuchos_editor::Faz>,
     /// Ver `settings::Settings::avisos_firewall`.
     pub avisos_firewall: bool,
     pub tem_quick_resume: bool,
@@ -2199,7 +2222,7 @@ impl Default for UiState {
             arte_de: 0,
             home_appid: 0, logo_de: 0, logo_falta: 0, ps5_folha: None, xbox: Default::default(), xbox_grupos: Vec::new(), pacote: Default::default(),
             x360: Default::default(), blades: Default::default(), x360_listas: Vec::new(),
-            overlay_jogo: false, dlss5: None, quick_resume: true, avisos_firewall: false, tem_quick_resume: false, guardados: Default::default(), jogo_atras: None,
+            overlay_jogo: false, dlss5: None, quick_resume: true, cartuchos_steam: false, cartuchos: Default::default(), cartuchos_frases: Default::default(), ficha_steam_id: String::new(), ficha_steam: None, ficha_steam_faz: None, avisos_firewall: false, tem_quick_resume: false, guardados: Default::default(), jogo_atras: None,
             detail_tamanho: String::new(),
             renodx: Default::default(),
             renodx_ocupado: false,
@@ -3349,6 +3372,19 @@ pub fn ajuste_texto(ui: &UiState, linha: AjusteLinha) -> (String, String, char, 
             };
             (titulo, detalhe, glifo, None)
         }
+        AjusteLinha::Ficha(l) => ui.ficha_steam.as_ref().map(|e| e.texto(l)).unwrap_or_default(),
+        AjusteLinha::FichaSteam => {
+            let detalhe = match ui.cartuchos.fichas.get(&ui.ficha_steam_id) {
+                None => "Montando a ficha…".into(),
+                Some(p) if p.duvida => "Há mais de um jogo com este nome na loja. Escolha qual é".into(),
+                Some(p) => {
+                    let falta = crate::cartuchos_preparo::falta(p);
+                    let de = if p.ficha.steam != 0 { "Ficha da loja da Steam" } else { "Ficha montada pelo Matrix" };
+                    if falta.is_empty() { format!("{de}, completa. Aperte A para editar") } else { format!("{de}. Falta: {}", falta.join(", ")) }
+                }
+            };
+            ("Ficha na Steam".into(), detalhe, ic::TAG, None)
+        }
         AjusteLinha::Mods => (
             "Nexus Mods".into(),
             "Ver, buscar e instalar mods deste jogo".into(),
@@ -3408,15 +3444,17 @@ fn ajustes_sheet(
 
     let linhas = ajustes_linhas(ui);
     // Uma etiqueta antes de cada grupo (SAVE, RENODX, CONQUISTAS).
-    let grupo = |l: &AjusteLinha| match l { AjusteLinha::Save(_) | AjusteLinha::SemSave | AjusteLinha::AvisoXbox | AjusteLinha::XboxConsultando | AjusteLinha::Nuvem => 0, AjusteLinha::RenoDx | AjusteLinha::Dlss5 => 1, AjusteLinha::Mods => 3, AjusteLinha::SyncXbox => 2, AjusteLinha::Vodka => 4 };
+    let grupo = |l: &AjusteLinha| match l { AjusteLinha::Save(_) | AjusteLinha::SemSave | AjusteLinha::AvisoXbox | AjusteLinha::XboxConsultando | AjusteLinha::Nuvem => 0, AjusteLinha::RenoDx | AjusteLinha::Dlss5 => 1, AjusteLinha::Mods => 3, AjusteLinha::SyncXbox => 2, AjusteLinha::Vodka => 4, AjusteLinha::FichaSteam => 5, AjusteLinha::Ficha(_) => 6 };
     let grupos = { let mut g: Vec<u8> = linhas.iter().map(grupo).collect(); g.dedup(); g.len() };
     let pw = s(1000.0).min(width - s(96.0));
     let side = s(36.0);
     let head_h = s(150.0);
     let label_h = micro.line_height + s(14.0);
-    let row_h = s(76.0);
-    let pitch = row_h + s(8.0);
     let foot_h = s(70.0);
+    // Lista comprida (a ficha da Steam): as linhas apertam para a folha caber na tela.
+    let livre = height - s(48.0) - head_h - foot_h - grupos as f32 * (label_h + s(10.0));
+    let pitch = s(84.0).min(livre / linhas.len().max(1) as f32).max(bold.line_height + micro.line_height + s(8.0));
+    let row_h = pitch - s(8.0).min(pitch * 0.1);
     let ph = head_h + grupos as f32 * (label_h + s(10.0)) + linhas.len() as f32 * pitch + foot_h;
     let px = ((width - pw) * 0.5).round();
     let py = ((height - ph) * 0.5).round().max(s(24.0));
@@ -3432,9 +3470,9 @@ fn ajustes_sheet(
         list.ramp(px, py, pw * 0.78, head_h, alpha(body_c, 0.94), alpha(body_c, 0.0), radius);
         list.shade(px, py + head_h * 0.30, pw, head_h * 0.70 + 1.0, body_c, radius);
     }
-    list.text(title_font, lx, py + s(34.0), "Ajustes do jogo", text_c);
+    list.text(title_font, lx, py + s(34.0), ajustes_titulo(ui, "Ajustes do jogo"), text_c);
     let at = list.mark();
-    let close_w = list.prompt(micro, ui, 0.0, py + s(36.0), "[B] Fechar", soft);
+    let close_w = list.prompt(micro, ui, 0.0, py + s(36.0), if ui.ficha_steam.is_some() { "[B] Voltar" } else { "[B] Fechar" }, soft);
     list.shift_fade(at, lx + lw - close_w, 0.0, 1.0);
     list.text(atlas.font(fonts.sub), lx, py + s(34.0) + title_font.line_height, &atlas.font(fonts.sub).elide(library.title(game), lw), soft);
 
@@ -3460,7 +3498,7 @@ fn ajustes_sheet(
         let g = grupo(l);
         if g != ultimo_grupo {
             ultimo_grupo = g;
-            let nome = match g { 0 => "Save", 1 => "Imagem", 3 => "Mods", 4 => "Emulador", _ => "Conquistas" };
+            let nome = match g { 0 => "Save", 1 => "Imagem", 3 => "Mods", 4 => "Emulador", 5 => "Steam", 6 => "Como o jogo aparece na Steam", _ => "Conquistas" };
             list.text(micro, lx, yy + s(6.0), nome, soft);
             yy += label_h + s(10.0);
         }
@@ -3468,7 +3506,7 @@ fn ajustes_sheet(
         let (titulo, detalhe, glifo, marcada) = ajuste_texto(ui, *l);
         let focada = i == ui.ajuste_linha;
         list.alvo_foco(lx, yy, lw, row_h, focada, |ui, i| ui.ajuste_linha = i, i);
-        let tile = s(32.0);
+        let tile = s(32.0).min(row_h * 0.62);
         crate::settings_screen::symbol(list, icons, glifo, lx + s(20.0), yy + (row_h - tile) * 0.5, tile, crate::glass::letra(text_c, e));
         let nx = lx + s(20.0) + tile + s(20.0);
         let nw = lw - (nx - lx) - s(70.0);
@@ -3493,7 +3531,7 @@ fn ajustes_sheet(
         yy += pitch;
     }
     let at = list.mark();
-    list.prompt(micro, ui, lx, py + ph - foot_h + s(22.0), "[A] Escolher     [DPAD] Navegar     [B] Voltar à ficha", soft);
+    list.prompt(micro, ui, lx, py + ph - foot_h + s(22.0), if ui.ficha_steam.is_some() { "[A] Escolher     [DPAD] Navegar     [B] Voltar" } else { "[A] Escolher     [DPAD] Navegar     [B] Voltar à ficha" }, soft);
     list.shift_fade(at, 0.0, 0.0, 1.0);
 
     let k = 0.965 + 0.035 * open;
@@ -4408,7 +4446,7 @@ impl SettingsSection {
             // Um tema por linha, os dois vídeos de fundo, e a intro e os sons de fora.
             SettingsSection::Temas => crate::temas::Tema::TODOS.len() + 5,
             SettingsSection::Controle => crate::settings_screen::CONTROLE_FIXAS,
-            SettingsSection::Aplicativos => 6,
+            SettingsSection::Aplicativos => 9,
             // Mais uma linha por conta guardada: ver `settings_screen::action_count`.
             SettingsSection::Xbox => crate::settings_screen::XBOX_ACTIONS,
             // Uma linha por provedor, o automático, sincronizar tudo, a credencial e sair.
@@ -4579,6 +4617,8 @@ pub enum Typing {
     NexusChave,
     /// Um campo da conta da nuvem dos saves (ver `nuvem::Formulario`).
     NuvemCampo,
+    /// Um campo da ficha do jogo na Steam (ver `cartuchos_editor`).
+    FichaSteam,
 }
 
 /// O estado do teclado enquanto ele está aberto.
@@ -4686,6 +4726,7 @@ pub(crate) fn teclado_titulo(ui: &UiState, alvo: Typing) -> &str {
         Typing::ModsBusca => "Buscar mods",
         Typing::NexusChave => "Chave da conta Nexus Mods",
         Typing::NuvemCampo => ui.nuvem_form.campo().0,
+        Typing::FichaSteam => ui.ficha_steam.as_ref().map_or("", |e| e.titulo_do_teclado()),
     }
 }
 /// O que o campo mostra enquanto está vazio.
@@ -4707,6 +4748,7 @@ pub(crate) fn teclado_dica(ui: &UiState, alvo: Typing) -> &str {
         Typing::ModsBusca => "O nome do mod...",
         Typing::NexusChave => "A chave de nexusmods.com, sua conta, aba API...",
         Typing::NuvemCampo => ui.nuvem_form.campo().1,
+        Typing::FichaSteam => ui.ficha_steam.as_ref().map_or("", |e| e.dica_do_teclado()),
     }
 }
 /// Senhas e chaves aparecem em bolinhas.
@@ -4907,6 +4949,7 @@ pub fn typing_text(ui: &UiState, target: Typing) -> &str {
         Typing::ModsBusca => &ui.mods.rascunho,
         Typing::NexusChave => &ui.mods.chave,
         Typing::NuvemCampo => &ui.nuvem_form.texto,
+        Typing::FichaSteam => ui.ficha_steam.as_ref().map_or("", |e| &e.rascunho),
     }
 }
 
