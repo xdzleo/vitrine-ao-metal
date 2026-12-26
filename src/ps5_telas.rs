@@ -190,9 +190,10 @@ pub fn downloads(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, lib: &Librar
 
 fn um_download(t: &mut Tela, lib: &Library, d: &DownloadRow, y: f32, fim: f32) {
     let jogo = (!d.alvo.is_empty()).then(|| (0..lib.len()).find(|&i| lib.target(i) == d.alvo)).flatten().filter(|&i| lib.cover[i] >= 0);
-    match jogo {
-        Some(i) => t.capa(lib, i, 192.0, y + 18.0, 116.0, 116.0, 6.0),
-        None => {
+    match (jogo, t.ui.fila_capas.get(&d.id).copied()) {
+        (Some(i), _) => t.capa(lib, i, 192.0, y + 18.0, 116.0, 116.0, 6.0),
+        (None, Some(f)) => t.capa_da_fatia(f, 192.0, y + 18.0, 116.0, 116.0, 6.0),
+        (None, None) => {
             t.ret(192.0, y + 18.0, 116.0, 116.0, 6.0, alpha(BRANCO, 0.08));
             t.icone(if d.cor == 1 { ic::CERTO } else { ic::BAIXAR }, 250.0, y + 76.0, 46.0, alpha(BRANCO, 0.75));
         }

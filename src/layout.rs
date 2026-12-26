@@ -1804,6 +1804,8 @@ pub struct UiState {
     /* ---------------- downloads ---------------- */
     /// A fila, na ordem em que a tela mostra.
     pub downloads: Vec<DownloadRow>,
+    /// A capa de cada linha na placa, pelo id dela (ver `capas_da_fila.rs`).
+    pub fila_capas: std::collections::HashMap<u64, i32>,
     /// Qual tarefa esta em foco, POR IDENTIDADE. Zero quando nenhuma.
     pub download_pick: u64,
     /// A posicao correspondente, derivada a cada quadro por varredura linear
@@ -2134,6 +2136,7 @@ impl Default for UiState {
             avatar: -1,
             avatar_url: String::new(),
             downloads: Vec::new(),
+            fila_capas: Default::default(),
             download_pick: 0,
             download_sel: 0,
             download_confirm: 0,

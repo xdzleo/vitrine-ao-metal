@@ -535,6 +535,11 @@ impl<'a, 'b, 'c> Pano<'a, 'b, 'c> {
         true
     }
     /// A capa de pé.
+    /// Uma capa pela fatia dela na placa.
+    pub fn capa_da_fatia(&mut self, fatia: i32, x: f32, y: f32, w: f32, h: f32) {
+        let r = [self.x(x), self.y(y), self.l(w), self.l(h)];
+        self.t.list.cover_fill_em(r[0], r[1], r[2], r[3], fatia as u32, 0.0, 0.5);
+    }
     pub fn capa(&mut self, lib: &Library, i: usize, x: f32, y: f32, w: f32, h: f32) {
         let r = [self.x(x), self.y(y), self.l(w), self.l(h)];
         if lib.cover[i] >= 0 {

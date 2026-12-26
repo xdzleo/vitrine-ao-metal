@@ -118,6 +118,7 @@ mod tela_cheia;
 mod perfil;
 mod g_estimado;
 mod github;
+mod capas_da_fila;
 mod aparelhos;
 mod jogo_sem_foco;
 mod retomar;
@@ -3805,6 +3806,8 @@ unsafe fn run() -> windows::core::Result<()> {
     /* AS CAPAS DA ABA RECOMP: os endereços já pedidos ao cache (vazio: pedir de novo). */
     let mut recomp_capas_tela: Vec<String> = Vec::new();
     let mut recomp_capas_baixando: std::collections::HashSet<String> = Default::default();
+    // As da tela de Downloads, que não dependem do que a grade mostra (ver `capas_da_fila.rs`).
+    let mut capas_fila = capas_da_fila::Capas::novo(emulators::directory().join("downloads-capas.json"), !sample_library && !console_test && !background_test && shot.is_none());
     /* O mesmo para as capas: a primeira volta do laco tem que casar a arte ja
      * residente com os cartoes, porque ela chegou antes de o laco existir. */
     let mut covers_dirty = true;
@@ -10308,6 +10311,8 @@ unsafe fn run() -> windows::core::Result<()> {
             cover_array.arte_nova();
             // Capa nova no disco pode ser de quem já está na tela.
             capas_tela.0 = usize::MAX;
+            capas_fila.de_novo();
+            capas_fila.procurar();
             recomp_capas_tela.clear();
             mods_capas_tela.clear();
             ui.sources = snapshot
@@ -10822,6 +10827,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 // deles de novo. (Sem isso, a capa quadrada que já estava no disco nunca entrava:
                 // só aparecia na abertura em que era baixada.)
                 recomp_capas_tela.clear();
+                capas_fila.de_novo();
+                capas_fila.procurar();
                 mods_capas_tela.clear();
                 ps5_pedidas.clear();
                 for i in 0..capas_perto.len() {
@@ -10852,6 +10859,20 @@ unsafe fn run() -> windows::core::Result<()> {
                     if fatia >= 0 { ui.recomp_fatias.insert(url.clone(), fatia); }
                 }
                 recomp_capas_tela = perto;
+            }
+        }
+        /* AS CAPAS DE DOWNLOADS, em qualquer tela: ao abri-la, elas já estão na placa. */
+        {
+            let pedidas = capas_fila.passo(&ui.downloads, ui.download_sel, &lib);
+            if !pedidas.is_empty() {
+                if !sample_library {
+                    let novas = capas_fila.faltam(&pedidas, &cover_cache);
+                    if !novas.is_empty() { sources.send(sources::Command::Covers(novas)); }
+                }
+                for (id, chave) in &pedidas {
+                    let fatia = cover_array.pedir(chave);
+                    if fatia >= 0 && ui.fila_capas.insert(*id, fatia) != Some(fatia) { dirty = true; }
+                }
             }
         }
         /* AS MINIATURAS DOS MODS, pelo mesmo cache e do mesmo jeito. */
@@ -10955,6 +10976,12 @@ unsafe fn run() -> windows::core::Result<()> {
                 if fatia >= 0 && ui.ps5_capas.insert(*g, fatia) != Some(fatia) { dirty = true; }
             }
         }
+        if subiram > 0 {
+            for (id, chave) in capas_fila.na_tela() {
+                let fatia = cover_array.slice_of(chave);
+                if fatia >= 0 && ui.fila_capas.insert(*id, fatia) != Some(fatia) { dirty = true; }
+            }
+        }
         if subiram > 0 && !mods_capas_tela.is_empty() {
             for url in &mods_capas_tela {
                 let fatia = cover_array.slice_of(url);
@@ -10971,6 +10998,7 @@ unsafe fn run() -> windows::core::Result<()> {
             // A vaga mudou de dono: quem apontava para ela volta a não ter capa.
             // Capa refeita no disco: quem mostrava a velha passa para a nova, se dissolvendo.
             for (velha, nova) in cover_array.trocadas() {
+                for f in ui.fila_capas.values_mut().filter(|f| **f == velha) { *f = nova; }
                 for i in 0..lib.len() {
                     if lib.cover[i] == velha {
                         lib.cover[i] = nova;
@@ -10986,6 +11014,9 @@ unsafe fn run() -> windows::core::Result<()> {
                     ps5_pedidas.clear();
                 }
                 ui.recomp_fatias.retain(|_, fatia| !tomadas.contains(fatia));
+                let antes = ui.fila_capas.len();
+                ui.fila_capas.retain(|_, fatia| !tomadas.contains(fatia));
+                if ui.fila_capas.len() != antes { capas_fila.de_novo(); }
                 ui.mods.fatias.retain(|_, fatia| !tomadas.contains(fatia));
                 mods_capas_tela.clear();
                 for slice in lib.cover.iter_mut() {

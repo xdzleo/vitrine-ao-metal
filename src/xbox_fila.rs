@@ -338,9 +338,13 @@ fn corpo(t: &mut Tela, lib: &Library) {
 fn cartao(t: &mut Tela, lib: &Library, l: &DownloadRow, jogo: Option<u32>, y: f32, foco: bool) {
     let (x, fim) = (450.0, 1736.0);
     t.ret(IX, y, CARTAO_W, CARTAO_H, 4.0, if foco { argb(0xff454545) } else { CARTAO_COR });
-    match jogo.filter(|&i| (i as usize) < lib.len()) {
-        Some(i) => t.quadrada(lib, i as usize, IX, y, CARTAO_H),
-        None => {
+    let jogo = jogo.filter(|&i| (i as usize) < lib.len());
+    let tem_arte = jogo.is_some_and(|i| t.ui.ps5_capas.contains_key(&i) || lib.cover[i as usize] >= 0);
+    match (jogo, t.ui.fila_capas.get(&l.id).copied()) {
+        // A do jogo na biblioteca some quando a vaga dela na placa vai para outro: a da linha, não.
+        (_, Some(f)) if !tem_arte => t.capa_da_fatia(f, IX, y, CARTAO_H, CARTAO_H, 4.0),
+        (Some(i), _) => t.quadrada(lib, i as usize, IX, y, CARTAO_H),
+        (None, _) => {
             t.ret(IX, y, CARTAO_H, CARTAO_H, 4.0, VAZIO);
             t.fino(icon::DOWNLOAD, IX + CARTAO_H * 0.5, y + CARTAO_H * 0.5, 64.0, APAGADO);
         }

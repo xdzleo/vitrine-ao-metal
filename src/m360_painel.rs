@@ -731,8 +731,9 @@ fn downloads(p: &mut Pano, lib: &Library, sel: usize, n: usize, w: f32, h: f32) 
     let d = &ui.downloads[sel];
     let cor = match d.cor { 2 => argb(0xff9a6a00), 3 => CINZA, _ => VERDE_TEXTO };
     // A capa e, ao lado dela, o nome e o estado.
-    let capa = (!d.alvo.is_empty()).then(|| (0..lib.len()).find(|&i| lib.target(i) == d.alvo)).flatten().filter(|&i| lib.cover[i] >= 0);
-    let x = if let Some(i) = capa { p.capa(lib, i, DX, 146.0, 100.0, 136.7); DX + 116.0 } else { DX };
+    let capa = ui.fila_capas.get(&d.id).copied()
+        .or_else(|| (!d.alvo.is_empty()).then(|| (0..lib.len()).find(|&i| lib.target(i) == d.alvo)).flatten().map(|i| lib.cover[i])).filter(|&f| f >= 0);
+    let x = if let Some(f) = capa { p.capa_da_fatia(f, DX, 146.0, 100.0, 136.7); DX + 116.0 } else { DX };
     let mut y = 166.0;
     for li in p.quebra_dash(CABECA, &d.titulo, DX + DW - x, 3) { p.dash(CABECA, x, y, &li, TINTA); y += CABECA_LINHA; }
     p.dash(CORPO, x, y, &em_frase(&d.rotulo), cor);

@@ -716,6 +716,11 @@ impl<'c> Tela<'_, '_, 'c> {
         let f = if d > 36.0 { self.letra(ICONE54) } else { self.atlas.font(self.fonts.system_icons) };
         symbol(self.list, f, g, (cx - d * 0.5) * s, (cy - d * 0.5) * s, d * s, cor);
     }
+    /// Uma capa em pé pela fatia dela na placa, cortada igual em cima e embaixo.
+    pub(crate) fn capa_da_fatia(&mut self, fatia: i32, x: f32, y: f32, w: f32, h: f32, raio: f32) {
+        let s = self.r.s;
+        self.list.cover_fill_em(x * s, y * s, w * s, h * s, fatia as u32, raio * s, 0.5);
+    }
     pub(crate) fn capa(&mut self, lib: &Library, i: usize, x: f32, y: f32, w: f32, h: f32, raio: f32) {
         let s = self.r.s;
         if let Some(&fatia) = self.ui.ps5_capas.get(&(i as u32)) {

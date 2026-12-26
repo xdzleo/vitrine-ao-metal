@@ -1030,12 +1030,13 @@ pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: 
         return;
     }
 
-    let capa_de = |alvo: &str| {
-        (!alvo.is_empty())
-            .then(|| (0..library.len()).find(|&i| library.target(i) == alvo))
-            .flatten()
-            .map(|i| library.cover[i])
-            .filter(|&c| c >= 0)
+    let capa_de = |row: &crate::layout::DownloadRow| {
+        ui.fila_capas.get(&row.id).copied().or_else(|| {
+            (!row.alvo.is_empty())
+                .then(|| (0..library.len()).find(|&i| library.target(i) == row.alvo))
+                .flatten()
+                .map(|i| library.cover[i])
+        }).filter(|&c| c >= 0)
     };
     let on_list = ui.focus == Focus::Grid;
     let sel = ui.download_sel.min(ui.downloads.len() - 1);
@@ -1053,7 +1054,7 @@ pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: 
         let ch = (sh * 0.56).min(420.0 * s);
         let cw = ch * 2.0 / 3.0;
         let (ax, ay) = (sx + pad, sy + pad);
-        match capa_de(&row.alvo) {
+        match capa_de(row) {
             Some(c) => list.cover(ax, ay, cw, ch, c as u32, 10.0 * s),
             None => capa_sem_arte(list, title, &row.titulo, ax, ay, cw, ch, 10.0 * s, s),
         }
@@ -1146,7 +1147,7 @@ pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: 
         let mh = row_h - 22.0 * s;
         let mw = mh * 0.72;
         let (mx, my) = (lx + 16.0 * s, y + 11.0 * s);
-        match capa_de(&row.alvo) {
+        match capa_de(row) {
             Some(c) => list.cover(mx, my, mw, mh, c as u32, 12.0 * s),
             None => {
                 list.rect(mx, my, mw, mh, mix_color(glass::CHAPA_ALTA, alpha(glass::TINTA, 0.18), e), 8.0 * s);
