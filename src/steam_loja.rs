@@ -355,8 +355,15 @@ fn auxiliar() -> Option<PathBuf> {
 
 /// Uma ordem ao cliente Steam (`install`, `pause`, `resume`, `cancel`), e a resposta dela.
 /// Com prazo: a Steam travada não pode prender as ordens seguintes.
-fn mandar(aux: &std::path::Path, steam: &str, appid: u32, ordem: &str) -> Result<(), String> {
-    let mut filho = std::process::Command::new(aux).args([steam, &appid.to_string(), ordem])
+fn mandar(aux: &std::path::Path, steam: &str, appid: u32, ordem: &str) -> Result<(), String> { mandar_com(aux, steam, appid, &[ordem]) }
+
+/// O mesmo, para quem não é a tela de downloads.
+pub(crate) fn ordem(steam: &str, appid: u32, ordem: &[&str]) -> Result<(), String> {
+    mandar_com(&auxiliar().ok_or("falta o auxiliar da Steam: reinstale o Matrix")?, steam, appid, ordem)
+}
+
+fn mandar_com(aux: &std::path::Path, steam: &str, appid: u32, ordem: &[&str]) -> Result<(), String> {
+    let mut filho = std::process::Command::new(aux).args([steam, &appid.to_string()]).args(ordem)
         .creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null()).spawn().map_err(|e| format!("o auxiliar da Steam não abriu ({e})"))?;
     let limite = Instant::now() + Duration::from_secs(20);

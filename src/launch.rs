@@ -236,6 +236,14 @@ fn run_and_get_process(uri: &str) -> Option<u32> {
 fn run_and_get_handle(uri: &str) -> Option<HANDLE> {
     executar(uri, crate::sem_launcher::parametros(uri).unwrap_or_default())
 }
+/// O jogo da Steam pelo endereço dela, sem ninguém para acompanhar: a sessão o acha pela pasta.
+pub(crate) fn pelo_endereco(uri: &str) {
+    if let Some(h) = run_and_get_handle(uri).filter(|h| !h.is_invalid()) { unsafe { let _ = CloseHandle(h); } }
+}
+/// A Steam em segundo plano, sem a janela dela.
+pub(crate) fn abrir_steam(raiz: &std::path::Path) {
+    if let Some(h) = abrir_programa(&raiz.join("steam.exe"), "-silent").filter(|h| !h.is_invalid()) { unsafe { let _ = CloseHandle(h); } }
+}
 /// O cliente de uma loja: sem herdar o administrador, como quando a pessoa o abre.
 fn abrir_programa(exe: &std::path::Path, parametros: &str) -> Option<HANDLE> {
     let exe = exe.to_string_lossy();

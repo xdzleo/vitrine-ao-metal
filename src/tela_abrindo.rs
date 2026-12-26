@@ -45,6 +45,8 @@ pub struct Abrindo {
     pub na_loja: bool,
     /// O launcher dele está aberto atrás desta tela (ver `sem_launcher`): o Y o mostra.
     pub launcher: bool,
+    /// O jogo tem mais de um jeito de abrir, e a pessoa ainda não disse qual (ver `inicio_steam`).
+    pub escolha: Option<Escolha>,
     /// Quando o jogo apareceu.
     pub abriu: Option<Instant>,
     /// Desde quando a janela do jogo está por cima.
@@ -52,9 +54,53 @@ pub struct Abrindo {
     saindo: Option<Instant>,
 }
 
+/// A pergunta "como você quer jogar?", na tela do jogo.
+#[derive(Clone, Debug)]
+pub struct Escolha {
+    pub jogo: crate::game_session::Game,
+    pub opcoes: Vec<crate::inicio_steam::Opcao>,
+    pub foco: usize,
+    /// Guardar a resposta e não perguntar mais. Muda-se depois nos Ajustes do jogo.
+    pub sempre: bool,
+    /// De onde a chapa do foco sai, e desde quando.
+    de: f32,
+    andou: Instant,
+    surgiu: Instant,
+}
+/// Quantas linhas cabem; o resto rola.
+const A_VISTA: usize = 5;
+const PASSO: f32 = 0.14;
+
+impl Escolha {
+    pub fn nova(jogo: crate::game_session::Game, opcoes: Vec<crate::inicio_steam::Opcao>) -> Self {
+        Self { jogo, opcoes, foco: 0, sempre: true, de: 0.0, andou: Instant::now(), surgiu: Instant::now() }
+    }
+    fn chapa(&self) -> f32 { self.de + (self.foco as f32 - self.de) * assenta(self.andou.elapsed().as_secs_f32() / PASSO) }
+    fn anda(&self) -> bool { self.andou.elapsed().as_secs_f32() < PASSO + 0.05 || self.surgiu.elapsed().as_secs_f32() < 0.5 }
+    pub fn ir(&mut self, n: usize) {
+        let n = n.min(self.opcoes.len().saturating_sub(1));
+        if n != self.foco { self.de = self.chapa(); self.foco = n; self.andou = Instant::now(); }
+    }
+    fn primeira(&self) -> usize { (self.foco + 1).saturating_sub(A_VISTA) }
+    /// A linha `i` na tela: x, y, largura e altura.
+    fn linha(&self, i: f32, w: f32, h: f32) -> [f32; 4] {
+        let s = (w / 1920.0).min(h / 1080.0);
+        let n = self.opcoes.len().min(A_VISTA) as f32;
+        let pe = h - 150.0 * s;
+        [96.0 * s, pe - (n - (i - self.primeira() as f32)) * 84.0 * s, 860.0 * s, 74.0 * s]
+    }
+    /// A linha debaixo do ponteiro.
+    pub fn em(&self, x: f32, y: f32, w: f32, h: f32) -> Option<usize> {
+        (self.primeira()..self.opcoes.len().min(self.primeira() + A_VISTA)).find(|&i| {
+            let r = self.linha(i as f32, w, h);
+            x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]
+        })
+    }
+}
+
 impl Abrindo {
     pub fn nova(nome: String, appid: u32, capa: i32) -> Self {
-        Self { nome, appid, capa, desde: Instant::now(), dispensada: false, confirmada: false, na_loja: false, launcher: false, abriu: None, coberta: None, saindo: None }
+        Self { nome, appid, capa, desde: Instant::now(), dispensada: false, confirmada: false, na_loja: false, launcher: false, escolha: None, abriu: None, coberta: None, saindo: None }
     }
     /// Não abriu: a tela some de uma vez, mas esmaecendo, e a mensagem fica no menu de trás.
     pub fn sair(&mut self) { self.saindo.get_or_insert_with(Instant::now); }
@@ -63,13 +109,20 @@ impl Abrindo {
     /// Não há mais o que mostrar. `a_vista`: a janela do Tungsten é a da frente.
     pub fn acabou(&self, voltando: bool, a_vista: bool) -> bool {
         if let Some(t) = self.saindo { return t.elapsed().as_secs_f32() >= SAIDA; }
+        if self.escolha.is_some() { return false; }
         if let Some(t) = self.coberta { return a_vista && t.elapsed() >= ATRAS; }
         !voltando && self.abriu.is_some_and(|t| t.elapsed() > SOBRA)
     }
     /// De quanto em quanto tempo um quadro novo: cheio na entrada e na saída, e depois só o bastante
     /// para a espera andar. O jogo está carregando, e a placa é dele.
     pub fn ritmo(&self) -> Duration {
-        Duration::from_millis(if self.saindo.is_some() || self.desde.elapsed().as_secs_f32() < ASSENTA + 0.3 { 16 } else { 66 })
+        Duration::from_millis(if self.saindo.is_some() || self.desde.elapsed().as_secs_f32() < ASSENTA + 0.3 || self.escolha.as_ref().is_some_and(Escolha::anda) { 16 } else { 66 })
+    }
+    /// Já escolheu: a arte fica como está e a espera começa a contar agora.
+    pub fn escolheu(&mut self) -> Option<Escolha> {
+        let e = self.escolha.take()?;
+        self.desde = Instant::now().checked_sub(Duration::from_secs_f32(ASSENTA)).unwrap_or_else(Instant::now);
+        Some(e)
     }
     fn opacidade(&self) -> f32 {
         let entra = if self.coberta.is_some() { 1.0 } else { suave(self.desde.elapsed().as_secs_f32() / ENTRADA) };
@@ -109,7 +162,10 @@ pub fn desenhar(a: &Abrindo, list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, 
 
         // O pé escurece para o logotipo e a espera se lerem sobre qualquer arte.
         list.shade(0.0, h * 0.42, w, h * 0.58, [0.0, 0.0, 0.0, 0.82 * o], 0.0);
-        let (x, pe) = (96.0 * s, h - 176.0 * s);
+        // Com a pergunta, o logotipo sobe para cima dela.
+        let topo = a.escolha.as_ref().map(|e| e.linha(e.primeira() as f32, w, h)[1] - atlas.font(fonts.sub).line_height - 30.0 * s);
+        if topo.is_some() { list.shade(0.0, 0.0, w, h, [0.0, 0.0, 0.0, 0.55 * o], 0.0); }
+        let (x, pe) = (96.0 * s, topo.map_or(h - 176.0 * s, |t| t - 34.0 * s));
         let depois = o * suave((t - 0.12) / 0.40);
         let com_logo = a.appid != 0 && ui.logo_de == a.appid;
         if com_logo {
@@ -120,6 +176,11 @@ pub fn desenhar(a: &Abrindo, list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, 
             let f = atlas.font(fonts.detail_title);
             let linha = f.elide(&a.nome, w * 0.6);
             list.text(f, x, pe - f.line_height, &linha, [1.0, 1.0, 1.0, depois]);
+        }
+
+        if let (Some(e), Some(topo)) = (&a.escolha, topo) {
+            perguntar(e, list, atlas, fonts, ui, w, h, topo, o);
+            return;
         }
 
         // A espera: oito pontos em roda, o mais aceso dando a volta.
@@ -141,9 +202,62 @@ pub fn desenhar(a: &Abrindo, list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, 
     });
 }
 
+/// As linhas, a chapa branca do foco e a legenda. As cores são as do console em qualquer tema.
+#[allow(clippy::too_many_arguments)]
+fn perguntar(e: &Escolha, list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, w: f32, h: f32, topo: f32, o: f32) {
+    let s = (w / 1920.0).min(h / 1080.0);
+    let o = o * if ui.motion.reduced { 1.0 } else { suave((e.surgiu.elapsed().as_secs_f32() - 0.05) / 0.30) };
+    let (f, linha) = (atlas.font(fonts.sub), atlas.font(fonts.chip_bold));
+    let x = 96.0 * s;
+    list.text(f, x, topo, "Como você quer jogar?", [1.0, 1.0, 1.0, 0.86 * o]);
+    let (de, ate) = (e.primeira(), e.opcoes.len().min(e.primeira() + A_VISTA));
+    for i in de..ate {
+        let r = e.linha(i as f32, w, h);
+        list.rect(r[0], r[1], r[2], r[3], [1.0, 1.0, 1.0, 0.12 * o], 10.0 * s);
+    }
+    let k = if ui.motion.reduced { e.foco as f32 } else { e.chapa().clamp(de as f32, ate.saturating_sub(1) as f32) };
+    let r = e.linha(k, w, h);
+    list.rect(r[0], r[1], r[2], r[3], [1.0, 1.0, 1.0, 0.96 * o], 10.0 * s);
+    for i in de..ate {
+        let r = e.linha(i as f32, w, h);
+        // A letra escurece conforme a chapa branca chega por baixo dela.
+        let claro = (i as f32 - k).abs().min(1.0);
+        list.text(linha, r[0] + 28.0 * s, r[1] + (r[3] - linha.line_height) * 0.5, &linha.elide(&e.opcoes[i].nome, r[2] - 56.0 * s), [claro, claro, claro, o]);
+    }
+    let resto = e.opcoes.len().saturating_sub(ate);
+    let y = h - 150.0 * s + 34.0 * s;
+    let sempre = if e.sempre { "[A]  Jogar     [Y]  Não perguntar de novo: ligado     [B]  Voltar" } else { "[A]  Jogar     [Y]  Não perguntar de novo: desligado     [B]  Voltar" };
+    let fim = x + list.prompt(f, ui, x, y, sempre, [1.0, 1.0, 1.0, 0.86 * o]);
+    if resto > 0 { list.text(f, fim + 40.0 * s, y, &format!("mais {resto} abaixo"), [1.0, 1.0, 1.0, 0.60 * o]); }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_pergunta_segura_a_tela_e_o_mouse_acha_a_linha() {
+        let op = |n: u32| crate::inicio_steam::Opcao { numero: n, nome: format!("Jeito {n}") };
+        let mut a = Abrindo::nova("Jogo".into(), 10, -1);
+        a.abriu = Some(Instant::now() - Duration::from_secs(9));
+        let mut e = Escolha::nova(Default::default(), (0..7).map(op).collect());
+        for (w, h) in [(1920.0, 1080.0), (3840.0, 2160.0), (2560.0, 1080.0), (1280.0, 800.0)] {
+            for foco in [0, 3, 6] {
+                e.ir(foco);
+                for i in e.primeira()..(e.primeira() + A_VISTA).min(7) {
+                    let r = e.linha(i as f32, w, h);
+                    assert!(r[1] > h * 0.2 && r[1] + r[3] < h - 100.0 * (w / 1920.0f32).min(h / 1080.0), "{r:?} em {w}x{h}");
+                    assert_eq!(e.em(r[0] + 5.0, r[1] + 5.0, w, h), Some(i));
+                }
+                assert!(e.primeira() <= foco && foco < e.primeira() + A_VISTA);
+            }
+        }
+        e.ir(99);
+        assert_eq!((e.foco, e.em(1.0, 1.0, 1920.0, 1080.0)), (6, None));
+        a.escolha = Some(e);
+        assert!(!a.acabou(false, true), "sem resposta, ela não some");
+        assert_eq!(a.escolheu().unwrap().foco, 6);
+        assert!(a.escolha.is_none() && a.opacidade() == 1.0, "sem entrar de novo");
+    }
     #[test]
     fn entra_na_hora_e_descansa_depois() {
         let mut a = Abrindo::nova("Jogo".into(), 10, -1);

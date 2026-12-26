@@ -9,6 +9,8 @@ pub struct Game {
     pub steam_id: u32,
     pub xbox_id: Option<u64>,
     pub xbox_account: String,
+    /// O jeito de abrir que a pessoa escolheu, no jogo da Steam que tem mais de um.
+    pub inicio: Option<u32>,
 }
 pub enum Command { Launch(Game), Resume, ProcessExited, Shutdown, Close, Capture(crate::game_capture::Kind), Metrics,
     /// Quick resume: leva o jogo aberto para o SSD; fecha um dos guardados.
@@ -19,6 +21,8 @@ pub enum Command { Launch(Game), Resume, ProcessExited, Shutdown, Close, Capture
 #[derive(Debug)]
 pub enum Event { /// Um jogo rodando que a Tungsten não abriu (ou perdeu de vista) virou a sessão.
     Adopted(Game), ResumeTarget(crate::bridge_model::Target,u64), Launcher(crate::bridge_model::Target), TimedOut(String), Preparing(String,u8), Notice(String), Capture(crate::bridge_model::Target,crate::game_capture::Kind), Metrics(Metrics), Started(Game), Recovered(Game),
+    /// Este jogo da Steam tem mais de um jeito de abrir: a tela pergunta e manda o `Launch` de novo.
+    Escolher(Game,Vec<crate::inicio_steam::Opcao>),
     /// O jogo está indo para o SSD; já foi, e a sessão ficou vazia; a lista dos guardados mudou.
     Guardando(String), Guardado(Game), Guardados,
     History(std::collections::BTreeMap<String,crate::session_store::Played>), Ended, Error(String) }
@@ -137,12 +141,14 @@ impl Service {
                     }
                     Some((_,Command::Descartar(alvo)))=>{crate::retomar::descartar(&alvo);let _=events.send(Event::Guardados);}
                     Some((_,Command::Close))=>{
+                        crate::inicio_steam::desistir();
                         if let Some(s)=active.as_mut(){
                             match s.close(){Ok(())=>{finish(&mut store,s,&events);active=None;let _=events.send(Event::Ended);},Err(e)=>{let _=events.send(Event::Error(e));}}
                         }
                     }
                     Some((ticket,Command::Resume)) => { if current_focus(ticket) {if let Some(s) = &active { s.resume(ticket,&events); }} }
-                    Some((_,Command::Launch(game))) => {
+                    Some((_,Command::Launch(mut game))) => {
+                        crate::inicio_steam::desistir();
                         if store.is_none(){let _=events.send(Event::Error("Não foi possível adquirir o histórico de sessões. Outro Matrix pode estar aberto; consulte o diagnóstico.".into()));continue;}
                         // Crack de hypervisor sem o Windows preparado: o carregador só mostraria um erro em inglês.
                         if let Some(aviso)=crate::crack_hv::bloqueio(&game.target){let _=events.send(Event::Error(aviso));continue;}
@@ -150,6 +156,15 @@ impl Service {
                             active.as_ref().unwrap().resume(next_focus(),&events);
                             if active.as_ref().unwrap().started {let _ = events.send(Event::Started(game));}
                             continue;
+                        }
+                        /* A PERGUNTA VEM ANTES DE TUDO: enquanto a pessoa não responde, o jogo aberto
+                         * continua aberto e a Steam não sabe de nada. O que volta do SSD já escolheu. */
+                        if game.inicio.is_none() && !crate::retomar::guardado(&game.target) {
+                            match crate::inicio_steam::resolver(&game.target,&game.name) {
+                                crate::inicio_steam::Resolve::Perguntar(opcoes)=>{let _=events.send(Event::Escolher(game,opcoes));continue;}
+                                crate::inicio_steam::Resolve::Com(n)=>game.inicio=Some(n),
+                                crate::inicio_steam::Resolve::Direto=>{}
+                            }
                         }
                         // QUICK RESUME: o jogo aberto vai para o SSD em vez de fechar.
                         if let Some((s,quem)) = active.as_mut().and_then(|s|s.guardavel(&pecas).map(|q|(s,q))) {
@@ -539,7 +554,7 @@ impl Session {
         } else {
             None // Local targets are tracked by returned handle, never by a broad folder.
         };
-        let handle = if game.target.starts_with(crate::emulators::PREFIX){crate::emulators::start(&game.target)?}else{crate::launch::start_tracked(&game.target).ok_or("Nao consegui abrir esse jogo")?};
+        let handle = if let (Some(n),Some(id))=(game.inicio,crate::inicio_steam::appid(&game.target)){crate::foco_trava::liberar();crate::inicio_steam::abrir(id,n);HANDLE::default()}else if game.target.starts_with(crate::emulators::PREFIX){crate::emulators::start(&game.target)?}else{crate::launch::start_tracked(&game.target).ok_or("Nao consegui abrir esse jogo")?};
         let mut session = Self { game, root, processes: Vec::new(), last_alive: Instant::now(),opened:Instant::now(),waiting:Instant::now(),started:false,counted:Instant::now(),nao_guarda:false };
         // Steam's returned process is the client or a temporary launcher, never the game.
         if !handle.is_invalid() {

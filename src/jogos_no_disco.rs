@@ -98,7 +98,7 @@ const OUTRO_PC: &str = "Está em outro PC da rede";
 
 /// O caminho leva a outro PC? Por escrito (`\\pc\jogos`), por uma unidade de rede ou por um atalho de
 /// pasta no meio dele. Não toca na rede: para no atalho, e o outro PC pode estar desligado.
-fn em_outro_pc(p: &Path) -> bool {
+pub(crate) fn em_outro_pc(p: &Path) -> bool {
     use std::path::{Component, Prefix};
     fn ver(p: &Path, fundo: u32) -> bool {
         match p.components().next() {

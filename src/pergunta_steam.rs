@@ -8,6 +8,9 @@
 //! a do "Iniciando…" aparece em toda abertura e não pergunta nada. Dois desses passos (`CreatingProcess`,
 //! `ShowInterstitials`) a Steam responde sozinha no mesmo segundo: só conta a espera que dura.
 //!
+//! O JEITO DE INICIAR O MATRIX JÁ PERGUNTOU antes, na tela dele (ver `inicio_steam`). Isto é para o que
+//! sobra: o contrato de uso, o save em conflito, e o jogo cuja ficha não se leu.
+//!
 //! O QUE SE FAZ: a janela dela vem para a tela do console, com o controle de mouse, como qualquer
 //! janela que aparece por cima. Quem responde é a pessoa.
 use crate::bridge_model::Target;
@@ -33,6 +36,7 @@ pub struct Vigia {
     /// O fim de uma linha que ainda não chegou inteira.
     resto: Vec<u8>,
     esperando: Option<Instant>,
+    passos: u32,
     conferido: Option<Instant>,
     /// As janelas já trazidas: a que a pessoa minimizou não volta sozinha.
     trazidas: Vec<u64>,
@@ -50,7 +54,7 @@ impl Vigia {
     pub fn novo(appid: u32, nome: &str, steam: &Path) -> Self {
         let arquivo = steam.join("logs").join("console_log.txt");
         let lido = std::fs::metadata(&arquivo).map_or(0, |m| m.len()).saturating_sub(ANTES);
-        Self { appid, nome: nome.into(), arquivo, lido, resto: Vec::new(), esperando: None, conferido: None, trazidas: Vec::new() }
+        Self { appid, nome: nome.into(), arquivo, lido, resto: Vec::new(), esperando: None, passos: 0, conferido: None, trazidas: Vec::new() }
     }
 
     pub fn e_de(&self, appid: u32) -> bool { self.appid == appid }
@@ -68,13 +72,21 @@ impl Vigia {
         let Some(fim) = self.resto.iter().rposition(|b| *b == b'\n') else { return };
         let inteiras: Vec<u8> = self.resto.drain(..=fim).collect();
         for l in String::from_utf8_lossy(&inteiras).lines() {
-            match passo(l, self.appid) {
+            let p = passo(l, self.appid);
+            self.passos += p.is_some() as u32;
+            match p {
                 Some(true) => { self.esperando.get_or_insert_with(Instant::now); }
                 Some(false) => self.esperando = None,
                 None => {}
             }
         }
     }
+
+    /// Só o que for escrito a partir de agora.
+    pub fn daqui(&mut self) { self.lido = std::fs::metadata(&self.arquivo).map_or(0, |m| m.len()); }
+
+    /// A Steam já deu algum passo deste jogo desde a última olhada.
+    pub fn andou(&mut self) -> bool { self.ler(); self.passos > 0 }
 
     /// A Steam está parada esperando a pessoa.
     pub fn perguntando(&self) -> bool { self.esperando.is_some_and(|t| t.elapsed() >= DURA) }

@@ -51,10 +51,11 @@ pub fn parametros(exe: &str) -> Option<&'static str> {
 /// à pessoa se aceita os parâmetros, numa janela dela. As opções de inicialização que a pessoa pôs no
 /// jogo continuam valendo.
 pub fn pela_steam(alvo: &str) -> Option<String> {
-    if !ligado() { return None; }
-    let id: u32 = alvo.strip_prefix("steam://rungameid/")?.trim_end_matches('/').parse().ok()?;
-    da_steam(id).map(|p| format!("-applaunch {id} {p}"))
+    let id = crate::inicio_steam::appid(alvo)?;
+    parametros_da_steam(id).map(|p| format!("-applaunch {id} {p}"))
 }
+/// Só os parâmetros do jogo, para quem o pede à Steam de outro jeito (`inicio_steam`).
+pub fn parametros_da_steam(id: u32) -> Option<&'static str> { ligado().then(|| da_steam(id)).flatten() }
 
 /// Quanto tempo um launcher fica escondido, à espera de o jogo abrir sozinho.
 pub const DO_JOGO: Duration = Duration::from_secs(20);

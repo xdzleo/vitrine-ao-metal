@@ -390,6 +390,7 @@ mod engine_vtable {
 mod app_manager_vtable {
     pub const INSTALL_APP: (&str, usize) = ("InstallApp", 0);
     pub const UNINSTALL_APP: (&str, usize) = ("UninstallApp", 1);
+    pub const LAUNCH_APP: (&str, usize) = ("LaunchApp", 2);
     pub const GET_APP_INSTALL_STATE: (&str, usize) = ("GetAppInstallState", 4);
     pub const GET_UPDATE_INFO: (&str, usize) = ("GetUpdateInfo", 20);
     pub const SET_DOWNLOADING_ENABLED: (&str, usize) = ("SetDownloadingEnabled", 39);
@@ -397,6 +398,9 @@ mod app_manager_vtable {
     pub const GET_DOWNLOADING_APP_ID: (&str, usize) = ("GetDownloadingAppID", 42);
     pub const CHANGE_QUEUE_PLACEMENT: (&str, usize) = ("ChangeAppDownloadQueuePlacement", 56);
 }
+
+/// `ELaunchSource`: a pagina do jogo na biblioteca.
+const LAUNCH_FROM_LIBRARY: u32 = 100;
 
 /// `EAppDownloadQueuePlacement`: o lugar de UM app na fila da Steam (os outros nao mudam).
 mod queue_placement {
@@ -699,6 +703,18 @@ impl SteamAppManager {
         Ok(install(self.manager, app_id, folder, false))
     }
 
+    /// Abre o jogo pelo jeito `option` (o numero dele na ficha), sem a pergunta da Steam: e o que
+    /// a janela dela manda depois do clique. Conferida na `steamclient64.dll` de 12/2026: o jogo
+    /// vai por PONTEIRO, e o que volta e o numero do pedido.
+    unsafe fn launch(&self, app_id: u32, option: u32, args: &str) -> Result<i32, String> {
+        let launch: unsafe extern "C" fn(*mut c_void, *const u64, u32, u32, *const c_char) -> u64 =
+            std::mem::transmute(self.method(app_manager_vtable::LAUNCH_APP)?);
+        let args = CString::new(args).map_err(|_| "parametros invalidos".to_string())?;
+        let game = app_id as u64;
+        launch(self.manager, &game, option, LAUNCH_FROM_LIBRARY, args.as_ptr());
+        Ok(0)
+    }
+
     unsafe fn uninstall(&self, app_id: u32) -> Result<i32, String> {
         let uninstall: unsafe extern "C" fn(*mut c_void, u32) -> i32 =
             std::mem::transmute(self.method(app_manager_vtable::UNINSTALL_APP)?);
@@ -893,7 +909,7 @@ fn main() {
 
     // Instalar, desinstalar e o progresso usam uma conexao PROPRIA (IClientAppManager)
     // e precisam funcionar para jogo que ainda nem esta instalado.
-    if matches!(command.as_str(), "install" | "uninstall" | "pause" | "resume" | "cancel" | "state" | "progress" | "watch-install") {
+    if matches!(command.as_str(), "install" | "uninstall" | "launch" | "pause" | "resume" | "cancel" | "state" | "progress" | "watch-install") {
         let manager = match unsafe { SteamAppManager::connect(&steam_path, app_id) } {
             Ok(manager) => manager,
             Err(message) => fail(message),
@@ -906,6 +922,10 @@ fn main() {
         let result = unsafe {
             match command.as_str() {
                 "install" => manager.install(app_id, args.get(3).and_then(|v| v.parse::<i32>().ok()).unwrap_or(-1)).map(Some),
+                "launch" => match args.get(3).and_then(|v| v.parse::<u32>().ok()) {
+                    Some(option) => manager.launch(app_id, option, args.get(4).map_or("", String::as_str)).map(Some),
+                    None => Err("diga o numero do jeito de abrir".into()),
+                },
                 "uninstall" => manager.uninstall(app_id).map(Some),
                 "pause" => manager.place(app_id, queue_placement::PAUSED).map(|ok| Some(!ok as i32)),
                 "resume" => manager.resume(app_id).map(Some),

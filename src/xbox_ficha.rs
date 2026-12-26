@@ -482,6 +482,7 @@ fn colunas(ui: &UiState) -> Colunas {
             AjusteLinha::RenoDx | AjusteLinha::Dlss5 | AjusteLinha::Mods => "Imagem e mods",
             AjusteLinha::SyncXbox => "Conquistas",
             AjusteLinha::Vodka => "Emulador",
+            AjusteLinha::Inicio => "Início",
         };
         match c.iter().rposition(|c| c.0 == nome).filter(|&k| c[k].1.len() < LINHAS) {
             Some(k) => c[k].1.push((i, l)),

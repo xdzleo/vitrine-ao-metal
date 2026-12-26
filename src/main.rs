@@ -35,6 +35,7 @@ mod instalado_onde;
 mod barra_tarefas;
 mod foco_trava;
 mod saida_da_pessoa;
+mod inicio_steam;
 mod pergunta_steam;
 mod barra_console;
 mod encaixe;
@@ -4060,6 +4061,8 @@ unsafe fn run() -> windows::core::Result<()> {
     // O RenoDX do jogo da ficha (ver `renodx.rs`): consultado ao abrir, junto com os saves.
     let renodx = renodx::Servico::start();
     let vodka_srv = vodka::Servico::start();
+    let (inicio_tx, inicio_rx) = wake::channel::<(u32, Vec<inicio_steam::Opcao>, Option<u32>)>();
+    let mut inicio_no_disco: Option<u32> = None;
     // Os ajustes do DLSS 5 do jogo aberto (o submenu do menu rápido).
     let dlss5_srv = dlss5::Servico::start();
     let dlss5_ficha_srv = dlss5_ficha::Servico::start();
@@ -5925,6 +5928,14 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     if let Some(a)=abrindo.as_mut(){a.confirmada=true;a.na_loja=false;}
                     ui.bridge.launch_name=name;ui.bridge.launch_remaining=Some(remaining);},
+                /* MAIS DE UM JEITO DE ABRIR: a pergunta é daqui, na tela do jogo, e não da Steam. */
+                game_session::Event::Escolher(jogo,opcoes)=>{
+                    if abrindo.is_none() {
+                        abrindo=(0..lib.len()).find(|&i|lib.target(i)==jogo.target).and_then(|i|tela_do_jogo(&lib,&nomes_steam,i,None,""))
+                            .or_else(||Some(tela_abrindo::Abrindo::nova(jogo.name.clone(),jogo.steam_id,-1)));
+                    }
+                    if let Some(a)=abrindo.as_mut(){a.dispensada=false;a.escolha=Some(tela_abrindo::Escolha::nova(jogo,opcoes));}
+                }
                 game_session::Event::Notice(message)=>{ui.console.message=message.clone();ui.status=message;},
                 game_session::Event::Metrics(metrics)=>ui.metrics=metrics,
                 game_session::Event::Capture(target,kind)=>{
@@ -6324,7 +6335,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         /* A STEAM PAROU E PERGUNTOU, NUMA JANELA ATRÁS DO "ABRINDO": ela vem para a frente, com o
          * controle de mouse. Sem isso a espera não acabava nunca. */
-        match abrindo.as_ref().filter(|a|a.appid!=0&&a.abriu.is_none()&&active_game.is_none()&&!background_test) {
+        match abrindo.as_ref().filter(|a|a.appid!=0&&a.abriu.is_none()&&a.escolha.is_none()&&active_game.is_none()&&!background_test) {
             Some(a)=>{
                 if !pergunta.as_ref().is_some_and(|p|p.e_de(a.appid)) { pergunta=installed::steam_root().map(|r|pergunta_steam::Vigia::novo(a.appid,&a.nome,&r)); }
                 if let Some(janela)=pergunta.as_mut().filter(|_|launcher_stage.is_none()&&ui.screen!=layout::Screen::UiBridge).and_then(|p|p.janela()) {
@@ -7045,7 +7056,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 if let Some(i) = (0..lib.len()).find(|&i| lib.target(i) == alvo) {
                     let xbox_id = xbox_loja::title_id(&exe);
                     if let Some(t) = xbox_id { lib.title_id[i] = t; }
-                    let game = game_session::Game {
+                    let game = game_session::Game { inicio: None,
                         target: format!("{}{}", xbox_loja::JOGAR, exe.display()),
                         name: lib.title(i).to_owned(),
                         steam_id: 0,
@@ -7320,6 +7331,12 @@ unsafe fn run() -> windows::core::Result<()> {
                 abrindo = i.and_then(|i| tela_do_jogo(&lib, &nomes_steam, i, None, ""));
                 // Com `--abrindo-sem-arte`, como a de um jogo que só tem a capa.
                 if let Some(a) = abrindo.as_mut().filter(|_| args.iter().any(|a| a == "--abrindo-sem-arte")) { a.appid = 0; }
+                // Com `--escolha-exemplo`, a pergunta de como abrir: a do jogo, ou uma inventada.
+                if let Some(a) = abrindo.as_mut().filter(|_| args.iter().any(|a| a == "--escolha-exemplo")) {
+                    let mut v = inicio_steam::opcoes(a.appid, &a.nome);
+                    if v.is_empty() { v = vec![inicio_steam::Opcao { numero: 0, nome: format!("Jogar {}", a.nome) }, inicio_steam::Opcao { numero: 6, nome: format!("{} Custom Game", a.nome) }]; }
+                    a.escolha = Some(tela_abrindo::Escolha::nova(game_session::Game { name: a.nome.clone(), target: "exemplo".into(), ..Default::default() }, v));
+                }
             }
         }
         // O jogo abriu, falhou, ou a pessoa chamou o menu por cima dele: a tela da abertura acabou.
@@ -7688,7 +7705,45 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         /* COM A TELA DO JOGO ABRINDO, os botões não andam no menu escondido atrás dela. O B volta ao
          * menu, e o botão Xbox/PS também; o jogo continua abrindo. */
-        if abrindo_a_vista {
+        if abrindo_a_vista && abrindo.as_ref().is_some_and(|a| a.escolha.is_some()) {
+            /* COMO ABRIR: cima e baixo escolhem, A joga, Y guarda a resposta ou não, B desiste. O
+             * mouse aponta a linha, e o clique joga. Nada chega ao menu de trás. */
+            let (w, h) = (width as f32, height as f32);
+            let mut joga = pending.accept || pending.enter;
+            let mut volta = pending.back || pending.guide;
+            if let Some(e) = abrindo.as_mut().and_then(|a| a.escolha.as_mut()) {
+                e.ir((e.foco + pending.down as usize).saturating_sub(pending.up as usize));
+                if pending.toggle_search { e.sempre = !e.sempre; }
+                if let Some(i) = pending.mouse.and_then(|(x, y)| e.em(x as f32, y as f32, w, h)) { e.ir(i); }
+                if let Some((x, y)) = pending.clique {
+                    if let Some(i) = e.em(x as f32, y as f32, w, h) { e.ir(i); joga = true; }
+                    else if let Some(layout::Gesto::Botao(b)) = layout::alvo_em(x as f32, y as f32).map(|a| a.gesto) {
+                        match b {
+                            controller_glyphs::Button::Accept => joga = true,
+                            controller_glyphs::Button::Back => volta = true,
+                            controller_glyphs::Button::Search => e.sempre = !e.sempre,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            engolir_entrada(&mut pending);
+            dirty = true;
+            if volta {
+                if let Some(a) = abrindo.as_mut() { a.sair(); }
+                ui.status.clear();
+                ui.console.busy = false;
+                bridge.send(ui_bridge::Command::Forget);
+            } else if joga {
+                if let Some(e) = abrindo.as_mut().and_then(|a| a.escolheu()) {
+                    let numero = e.opcoes[e.foco].numero;
+                    let mut jogo = e.jogo;
+                    if e.sempre { if let Some(id) = inicio_steam::appid(&jogo.target) { inicio_steam::guardar(id, Some(numero)); } }
+                    jogo.inicio = Some(numero);
+                    sessions.send(game_session::Command::Launch(jogo));
+                }
+            }
+        } else if abrindo_a_vista {
             let (guia, guia_em, volta) = (pending.guide, pending.guide_at, pending.back);
             if pending.toggle_search && launcher_escondido.is_some() { bridge.send(ui_bridge::Command::Reveal); }
             engolir_entrada(&mut pending);
@@ -8172,7 +8227,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     } else if matches!(console_action,Action::FecharGuardado(_)) {
                         sessions.send(game_session::Command::Descartar(chave));
                     } else if let Some(g)=retomar::lista().into_iter().find(|g|g.jogo.target==chave) {
-                        let game=game_session::Game{target:g.jogo.target.clone(),name:g.jogo.name.clone(),steam_id:g.jogo.steam_id,xbox_id:g.jogo.xbox_id,xbox_account:service.account_id()};
+                        let game=game_session::Game{inicio:None,target:g.jogo.target.clone(),name:g.jogo.name.clone(),steam_id:g.jogo.steam_id,xbox_id:g.jogo.xbox_id,xbox_account:service.account_id()};
                         // O da loja do Xbox abre por outro endereço que o da Biblioteca: vale o nome.
                         let i=(0..lib.len()).find(|&i|lib.target(i)==game.target).or_else(||(0..lib.len()).find(|&i|lib.source[i]!=library::Source::Catalogue&&lib.title(i)==game.name));
                         abrindo=i.and_then(|i|tela_do_jogo(&lib,&nomes_steam,i,active_game.as_ref(),&game.target)).or_else(||Some(tela_abrindo::Abrindo::nova(game.name.clone(),game.steam_id,-1)));
@@ -9286,7 +9341,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             let xbox_id = xbox_loja::title_id(&pasta.join("MicrosoftGame.Config"));
                             if let Some(t) = xbox_id { lib.title_id[game] = t; }
                             let (alvo_lib, indice_lib) = (lib.target(game).to_owned(), game);
-                            let jogo = game_session::Game {
+                            let jogo = game_session::Game { inicio: None,
                                 target: alvo_pacote, name: lib.title(game).to_owned(), steam_id: 0,
                                 xbox_id, xbox_account: service.account_id(),
                             };
@@ -9397,7 +9452,7 @@ unsafe fn run() -> windows::core::Result<()> {
                              * continuasse ali, o jogo abriria atrás dela e a
                              * pessoa veria o menu. */
                             let (alvo_lib, indice_lib) = (lib.target(game).to_owned(), game);
-                            let game = game_session::Game {
+                            let game = game_session::Game { inicio: None,
                                 target: uri.clone(), name: lib.title(game).to_owned(),
                                 steam_id: if lib.source[game] == library::Source::Steam { lib.title_id[game] as u32 } else { 0 },
                                 xbox_id: presence_title_for(&lib, game, xbox_games.as_deref()),
@@ -12126,6 +12181,13 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.dlss5_ficha = Default::default();
                     ui.dlss5_ocupado = false;
                     dlss5_ficha_srv.send(dlss5_ficha::Comando::Consultar(jogo));
+                    // Os jeitos de abrir, das fichas da Steam: leitura de disco, fora do quadro.
+                    ui.inicio_opcoes.clear();
+                    ui.inicio_escolhido = None;
+                    if let Some(id) = inicio_steam::appid(&save_pedido) {
+                        let (tx, nome) = (inicio_tx.clone(), lib.title(g).to_string());
+                        let _ = std::thread::Builder::new().name("matrix-inicio-ficha".into()).spawn(move || { let _ = tx.send((id, inicio_steam::opcoes(id, &nome), inicio_steam::guardada(id))); });
+                    }
                     ui.vodka = Default::default();
                     vodka_srv.send(vodka::Comando::Consultar(save_pedido.clone()));
                     }
@@ -12162,6 +12224,19 @@ unsafe fn run() -> windows::core::Result<()> {
                 ui.detail_api = local.api.to_string();
                 ui.detail_tamanho = local.bytes.filter(|b| *b > 0).map(queue::tamanho).unwrap_or_default();
             }
+        }
+        while let Ok((id, opcoes, escolhido)) = inicio_rx.try_recv() {
+            if inicio_steam::appid(&save_pedido) == Some(id) {
+                dirty = true;
+                ui.inicio_escolhido = escolhido.filter(|n| opcoes.iter().any(|o| o.numero == *n));
+                inicio_no_disco = ui.inicio_escolhido;
+                ui.inicio_opcoes = opcoes;
+            }
+        }
+        // A escolha feita nos Ajustes do jogo vai para o disco.
+        if !ui.inicio_opcoes.is_empty() && ui.inicio_escolhido != inicio_no_disco {
+            inicio_no_disco = ui.inicio_escolhido;
+            if let Some(id) = inicio_steam::appid(&save_pedido) { inicio_steam::guardar(id, inicio_no_disco); }
         }
         while let Some(estado) = vodka_srv.poll() {
             if estado.alvo == save_pedido {
@@ -13875,6 +13950,11 @@ fn apply_input(
                     Some(layout::AjusteLinha::SyncXbox) => *detail_action = Some(layout::DetailAction::SyncXbox),
                     Some(layout::AjusteLinha::Nuvem) => *detail_action = Some(layout::DetailAction::SyncNuvem),
                     Some(layout::AjusteLinha::Vodka) => *detail_action = Some(layout::DetailAction::Vodka),
+                    // Cada A passa ao próximo jeito, e depois do último volta a perguntar.
+                    Some(layout::AjusteLinha::Inicio) => ui.inicio_escolhido = match ui.inicio_opcoes.iter().position(|o| Some(o.numero) == ui.inicio_escolhido) {
+                        None => ui.inicio_opcoes.first(),
+                        Some(i) => ui.inicio_opcoes.get(i + 1),
+                    }.map(|o| o.numero),
                     _ => {}
                 }
             }

@@ -1412,6 +1412,8 @@ pub enum AjusteLinha {
     XboxConsultando,
     /// Sincronizar o save deste jogo com a nuvem da pessoa (ver `nuvem.rs`).
     Nuvem,
+    /// Como o jogo da Steam abre, quando há mais de um jeito (ver `inicio_steam`).
+    Inicio,
     /// Instalar ou remover o RenoDX.
     RenoDx,
     /// Instalar ou remover o DLSS 5, pelo RHI.
@@ -1436,6 +1438,7 @@ pub fn ajustes_linhas(ui: &UiState) -> Vec<AjusteLinha> {
         v.push(AjusteLinha::AvisoXbox);
     }
     if ui.nuvem.conectado.is_some() { v.push(AjusteLinha::Nuvem); }
+    if ui.inicio_opcoes.len() > 1 { v.push(AjusteLinha::Inicio); }
     v.push(AjusteLinha::RenoDx);
     v.push(AjusteLinha::Dlss5);
     v.push(AjusteLinha::Mods);
@@ -1973,6 +1976,10 @@ pub struct UiState {
     pub dlss5_ocupado: bool,
     /// O VODKA do jogo da ficha (só GTA VI pelo emulador; vazio nos outros).
     pub vodka: crate::vodka::Estado,
+    /// Os jeitos de abrir o jogo da ficha, quando a Steam tem mais de um, e o que ele usa sempre
+    /// (`None`: pergunta).
+    pub inicio_opcoes: Vec<crate::inicio_steam::Opcao>,
+    pub inicio_escolhido: Option<u32>,
     /// No menu, baixar pelo Real-Debrid (quando há conta e o link serve).
     pub download_via_debrid: bool,
     /// Os monitores ligados, para a seção Tela das Configurações.
@@ -2206,6 +2213,8 @@ impl Default for UiState {
             dlss5_ficha: Default::default(),
             dlss5_ocupado: false,
             vodka: Default::default(),
+            inicio_opcoes: Vec::new(),
+            inicio_escolhido: None,
             download_via_debrid: false,
             monitors: Vec::new(),
             monitor_choices: Vec::new(),
@@ -3349,6 +3358,12 @@ pub fn ajuste_texto(ui: &UiState, linha: AjusteLinha) -> (String, String, char, 
             };
             (titulo, detalhe, glifo, None)
         }
+        AjusteLinha::Inicio => (
+            "Como abrir".into(),
+            ui.inicio_escolhido.and_then(|n| ui.inicio_opcoes.iter().find(|o| o.numero == n)).map_or_else(|| "Perguntar toda vez".into(), |o| o.nome.clone()),
+            ic::PLAY,
+            None,
+        ),
         AjusteLinha::Mods => (
             "Nexus Mods".into(),
             "Ver, buscar e instalar mods deste jogo".into(),
@@ -3408,7 +3423,7 @@ fn ajustes_sheet(
 
     let linhas = ajustes_linhas(ui);
     // Uma etiqueta antes de cada grupo (SAVE, RENODX, CONQUISTAS).
-    let grupo = |l: &AjusteLinha| match l { AjusteLinha::Save(_) | AjusteLinha::SemSave | AjusteLinha::AvisoXbox | AjusteLinha::XboxConsultando | AjusteLinha::Nuvem => 0, AjusteLinha::RenoDx | AjusteLinha::Dlss5 => 1, AjusteLinha::Mods => 3, AjusteLinha::SyncXbox => 2, AjusteLinha::Vodka => 4 };
+    let grupo = |l: &AjusteLinha| match l { AjusteLinha::Save(_) | AjusteLinha::SemSave | AjusteLinha::AvisoXbox | AjusteLinha::XboxConsultando | AjusteLinha::Nuvem => 0, AjusteLinha::RenoDx | AjusteLinha::Dlss5 => 1, AjusteLinha::Mods => 3, AjusteLinha::SyncXbox => 2, AjusteLinha::Vodka => 4, AjusteLinha::Inicio => 5 };
     let grupos = { let mut g: Vec<u8> = linhas.iter().map(grupo).collect(); g.dedup(); g.len() };
     let pw = s(1000.0).min(width - s(96.0));
     let side = s(36.0);
@@ -3460,7 +3475,7 @@ fn ajustes_sheet(
         let g = grupo(l);
         if g != ultimo_grupo {
             ultimo_grupo = g;
-            let nome = match g { 0 => "Save", 1 => "Imagem", 3 => "Mods", 4 => "Emulador", _ => "Conquistas" };
+            let nome = match g { 0 => "Save", 1 => "Imagem", 3 => "Mods", 4 => "Emulador", 5 => "Início", _ => "Conquistas" };
             list.text(micro, lx, yy + s(6.0), nome, soft);
             yy += label_h + s(10.0);
         }
