@@ -293,10 +293,15 @@ fn steam_game(path: &Path) -> Option<Game> {
 
     let install_dir = path.parent()?.join("common").join(&install_dir);
     if !install_dir.is_dir() { return None; }
+    Some(jogo_da_steam(app_id, name, install_dir))
+}
+
+/// O jogo da Steam a partir do que só ela sabe: o resto sai do número.
+pub fn jogo_da_steam(app_id: u32, name: String, install_dir: PathBuf) -> Game {
     // "Sekiro™: Shadows Die Twice": a fonte não tem o ™, que virava um espaço
     // antes dos dois-pontos.
     let name: String = name.chars().filter(|c| !matches!(c, '™' | '®' | '©' | '℠')).collect();
-    Some(Game {
+    Game {
         name,
         app_id,
         /* `rungameid` E NÃO `launch`: o primeiro é o que a própria Steam usa
@@ -306,33 +311,45 @@ fn steam_game(path: &Path) -> Option<Game> {
         cover_url: crate::steam::cover_url(app_id),
         store: Store::Steam,
         install_dir,
-    })
+    }
+}
+
+/// `f` em cada item, até oito ao mesmo tempo, com as respostas na ordem dos itens.
+pub fn em_paralelo<T: Sync, R: Send>(itens: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    const JUNTOS: usize = 8;
+    if itens.len() < 2 { return itens.iter().map(f).collect(); }
+    let proximo = std::sync::atomic::AtomicUsize::new(0);
+    let mut feitos: Vec<(usize, R)> = std::thread::scope(|s| {
+        let maos: Vec<_> = (0..JUNTOS.min(itens.len())).map(|_| s.spawn(|| {
+            let mut meus = Vec::new();
+            loop {
+                let i = proximo.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(item) = itens.get(i) else { break meus };
+                meus.push((i, f(item)));
+            }
+        })).collect();
+        maos.into_iter().flat_map(|m| m.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    feitos.sort_unstable_by_key(|(i, _)| *i);
+    feitos.into_iter().map(|(_, r)| r).collect()
 }
 
 /// Todos os jogos instalados pela Steam nesta máquina.
 pub fn steam_games() -> Vec<Game> {
-    let Some(root) = steam_root() else {
-        return Vec::new();
-    };
+    steam_root().map(|root| steam_games_em(&steam_libraries(&root))).unwrap_or_default()
+}
 
-    let mut out = Vec::new();
-    for library in steam_libraries(&root) {
-        let Ok(entries) = std::fs::read_dir(&library) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let is_manifest = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("appmanifest_") && n.ends_with(".acf"));
-            if is_manifest {
-                if let Some(game) = steam_game(&path) {
-                    out.push(game);
-                }
-            }
-        }
-    }
+/// O mesmo, com as bibliotecas (`steam_libraries`) já conhecidas.
+pub fn steam_games_em(bibliotecas: &[PathBuf]) -> Vec<Game> {
+    let listas = em_paralelo(bibliotecas, |library| -> Vec<PathBuf> {
+        std::fs::read_dir(library).map(|e| e.flatten().map(|e| e.path()).filter(|path| {
+            path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("appmanifest_") && n.ends_with(".acf"))
+        }).collect()).unwrap_or_default()
+    });
+    /* OITO MANIFESTOS POR VEZ. No disco daqui não faz diferença; numa biblioteca em outro PC
+     * cada um é uma ida à rede, e em fila 38 jogos somavam uns 200 ms. */
+    let manifestos: Vec<PathBuf> = listas.into_iter().flatten().collect();
+    let mut out: Vec<Game> = em_paralelo(&manifestos, |m| steam_game(m)).into_iter().flatten().collect();
 
     /* MESMO JOGO EM DUAS BIBLIOTECAS acontece quando a pessoa move e a Steam
      * deixa o manifesto velho para trás. Fica um. */
@@ -482,8 +499,12 @@ pub fn is_playable_local_target(target: &str) -> bool {
 /// A varredura, com as pastas de downloads da Vitrine quando elas são conhecidas (a de
 /// agora e as de antes de uma troca: ver `download::Prefs::pastas_de_jogos`).
 pub fn scan_com(pastas_vitrine: &[std::path::PathBuf]) -> Vec<Game> {
-    let mut out = steam_games();
-    out.extend(crate::lojas_pc::jogos());
+    juntar(steam_games(), daqui(pastas_vitrine))
+}
+
+/// Tudo menos a Steam: as outras lojas, os clássicos e o que a Vitrine baixou.
+pub fn daqui(pastas_vitrine: &[std::path::PathBuf]) -> Vec<Game> {
+    let mut out = crate::lojas_pc::jogos();
     out.extend(crate::emulators::cached());
     /* O GTA VI DO VODKA mora numa pasta qualquer (a que o launcher dele aponta), sem o
      * `vitrine.jogo`: entra pela configuração do launcher. Uma vez só, mesmo que a pasta
@@ -491,15 +512,19 @@ pub fn scan_com(pastas_vitrine: &[std::path::PathBuf]) -> Vec<Game> {
     if let Some(gta) = crate::conquistas_gta6::jogo_instalado() {
         out.push(gta);
     }
-    if !pastas_vitrine.is_empty() {
-        for pasta in pastas_vitrine {
-            out.extend(vitrine_games(pasta));
-        }
-        let mut vistos = std::collections::HashSet::new();
-        out.retain(|g| vistos.insert(g.target.to_lowercase()));
-        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    for pasta in pastas_vitrine {
+        out.extend(vitrine_games(pasta));
     }
     out
+}
+
+/// A lista da grade: uma vez cada jogo, por nome.
+pub fn juntar(mut steam: Vec<Game>, daqui: Vec<Game>) -> Vec<Game> {
+    steam.extend(daqui);
+    let mut vistos = std::collections::HashSet::new();
+    steam.retain(|g| vistos.insert(g.target.to_lowercase()));
+    steam.sort_by_cached_key(|g| g.name.to_lowercase());
+    steam
 }
 
 /* ------------------------------------------------------------------ */
@@ -582,6 +607,15 @@ pub fn guardar_capa(alvo: &std::path::Path, capa: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn em_paralelo_devolve_na_ordem() {
+        let itens: Vec<u64> = (0..100).collect();
+        let r = em_paralelo(&itens, |&n| { std::thread::sleep(std::time::Duration::from_micros((n * 37) % 300)); n * 2 });
+        assert_eq!(r, itens.iter().map(|n| n * 2).collect::<Vec<_>>());
+        assert_eq!(em_paralelo(&[7], |n| n + 1), [8]);
+        assert!(em_paralelo(&[], |n: &u8| *n).is_empty());
+    }
 
     #[test]
     fn a_capa_fica_no_marcador_uma_vez_so() {

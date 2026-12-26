@@ -105,6 +105,7 @@ mod easyfps_shared;
 mod easyfps;
 mod input;
 mod installed;
+mod jogos_abertura;
 mod emulators;
 mod emu_baixar;
 mod emu_config;
@@ -2845,6 +2846,14 @@ unsafe fn run() -> windows::core::Result<()> {
 
     let boot_entry = since_process_start_ms();
 
+    /* OS JOGOS INSTALADOS COMEÇAM A SER LIDOS AGORA, e não quando a grade precisa deles: nada
+     * disto depende da placa (ver `jogos_abertura`). */
+    let raiz_vitrine = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Vitrine");
+    let varredura = jogos_abertura::comecar(raiz_vitrine.clone());
+
     /* ---------------- dispositivo, desde o primeiro instante ----------------
      *
      * Criar o dispositivo D3D12 é carregar e inicializar o driver da placa:
@@ -2854,6 +2863,14 @@ unsafe fn run() -> windows::core::Result<()> {
      * de thread: o dispositivo e a fila criados lá servem igual aqui. */
     // O som da abertura (alguns milissegundos de síntese) fica pronto em paralelo.
     let mut abertura_som = std::thread::Builder::new().name("vitrine-abertura-som".into()).spawn(|| [matrix_som::intro(), sound::render_abertura_xbox()]).ok();
+    // Os shaders também não precisam da placa. Guardados, são uma leitura; na primeira abertura
+    // de uma versão que mexeu neles, a compilação leva mais de um segundo.
+    let shaders = [("vs", "vs_5_1"), ("ps", "ps_5_1")].map(|(entrada, alvo)| std::thread::spawn(move || compile(entrada, alvo)));
+    // A memória dos quadros: em páginas grandes o Windows leva uns 10 ms para achá-las.
+    struct ArenaDeOutraThread(arena::Arena);
+    // Quem a criou não guarda nada dela: daqui em diante é só da thread da tela.
+    unsafe impl Send for ArenaDeOutraThread {}
+    let arena_thread = std::thread::Builder::new().name("matrix-arena".into()).spawn(|| ArenaDeOutraThread(arena::Arena::with_capacity(ARENA_BYTES))).ok();
     let device_thread = std::thread::Builder::new()
         .name("vitrine-d3d".into())
         .spawn(move || -> windows::core::Result<(IDXGIFactory6, ID3D12Device)> {
@@ -3006,14 +3023,20 @@ unsafe fn run() -> windows::core::Result<()> {
         }).expect("não consegui criar a thread da fila")
     };
     let icon_cache = covers::Cache::icons();
+    /* CABEM TODAS NA PLACA? Só isto importa na abertura: com mais capas que vagas nenhuma sobe
+     * antes do primeiro quadro. Contar todas (e procurar as comprimidas entre elas) percorria a
+     * pasta inteira duas vezes (ver `Cache::ate`). */
+    let capas_no_disco = cover_cache.ate(cover_array::VAGAS_DE_CAPAS as usize + 1);
+    let capas_cabem = capas_no_disco <= cover_array::VAGAS_DE_CAPAS as usize;
     let storage_thread = {
         let device = device.clone();
-        let (covers_root, icons_root) = (cover_cache.root().to_path_buf(), icon_cache.root().to_path_buf());
+        let covers_root = cover_cache.root().to_path_buf();
         std::thread::Builder::new().name("vitrine-dstorage".into()).spawn(move || {
             let decompression = match dstorage_cpu_decomp {
                 Some(true) => dstorage::Decompression::Cpu,
                 Some(false) => dstorage::Decompression::Gpu,
-                None if covers::has_packed(&covers_root) || covers::has_packed(&icons_root) => dstorage::Decompression::Gpu,
+                // Só as capas sobem por aqui (os ícones são lidos pela CPU, uns por vez).
+                None if capas_cabem && covers::has_packed(&covers_root) => dstorage::Decompression::Gpu,
                 None => dstorage::Decompression::None,
             };
             let storage = if no_dstorage { None } else {
@@ -3117,20 +3140,16 @@ unsafe fn run() -> windows::core::Result<()> {
     let descriptor_size =
         device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
     mem_mark("antes das capas");
-    /* CONTADAS UMA VEZ: cada contagem lista a pasta inteira (76 mil arquivos numa
-     * biblioteca com catálogo grande, uns 50 ms cada), e eram três antes do primeiro
-     * quadro. */
-    let capas_no_disco = cover_cache.len();
     let mut cover_array = cover_array::CoverArray::new(
         &device,
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: srv_heap.GetCPUDescriptorHandleForHeapStart().ptr + descriptor_size,
         },
-        capas_no_disco.min(u32::MAX as usize) as u32,
+        capas_no_disco as u32,
     )?;
     println!(
-        "capas                       {} no cache, {} fatias reservadas",
-        capas_no_disco,
+        "capas                       {}{} no cache, {} fatias reservadas",
+        capas_no_disco.min(cover_array::VAGAS_DE_CAPAS as usize), if capas_cabem { "" } else { " ou mais" },
         cover_array.capacity()
     );
     mem_mark("vetor de capas");
@@ -3251,8 +3270,8 @@ unsafe fn run() -> windows::core::Result<()> {
 
     let boot_swapchain = since_process_start_ms();
 
-    let vs = compile("vs", "vs_5_1");
-    let ps = compile("ps", "ps_5_1");
+    let [vs, ps] = shaders.map(|t| t.join().expect("a compilação do shader caiu"));
+    boot_mark("shaders");
 
     let names: [&[u8]; 5] = [b"RECT\0", b"FILL\0", b"BORDER\0", b"PARAMS\0", b"UV\0"];
     let input_layout: Vec<D3D12_INPUT_ELEMENT_DESC> = names
@@ -3522,7 +3541,7 @@ unsafe fn run() -> windows::core::Result<()> {
     /* SUBIR TUDO NA ABERTURA SÓ QUANDO TUDO CABE. Com mais capas no disco que vagas, o
      * que subiria são as primeiras na ordem dos nomes dos arquivos, que nada têm a ver
      * com a tela: leitura e cópia jogadas fora, e elas sairiam na primeira rolagem. */
-    let (preloaded, preload_ms) = if capas_no_disco > cover_array.capacity() as usize {
+    let (preloaded, preload_ms) = if !capas_cabem {
         (0, 0.0)
     } else {
         match storage.as_ref() {
@@ -3685,28 +3704,20 @@ unsafe fn run() -> windows::core::Result<()> {
     /* ---------------- estado ---------------- */
     let theme = Theme::tungsten();
 
-    /* OS JOGOS INSTALADOS ENTRAM ANTES DO PRIMEIRO QUADRO, e não depois.
-     *
-     * A varredura custa três milissegundos para cinquenta e um jogos, porque é
-     * leitura de texto que o sistema já tem em cache. Isso cabe folgado na
-     * abertura, e pagar aqui é o que garante que a grade nasça CERTA — sem um
-     * quadro com a lista de exemplo, sem a lista trocando por baixo da pessoa,
-     * sem pop-in. Jogar isto numa thread economizaria três milissegundos e
-     * custaria exatamente o defeito que este programa promete não ter.
+    /* OS JOGOS INSTALADOS ENTRAM ANTES DO PRIMEIRO QUADRO, e não depois: é o que garante que a
+     * grade nasça CERTA, sem um quadro com a lista de exemplo e sem pop-in. Quem lê são as
+     * threads abertas lá no começo; os da Steam são os da última vez quando a lista de agora
+     * ainda não chegou (ver `jogos_abertura`), e o laço acerta se algo mudou.
      *
      * A lista de exemplo continua existindo para quem não tem loja nenhuma
      * instalada, e para `--games N`, que é como o custo por quadro é medido em
      * bibliotecas que ninguém tem. */
     mem_mark("arte horizontal");
     let installed_start = input::qpc();
-    /* A PASTA DE DOWNLOADS ENTRA NA VARREDURA, e é isto que faz um jogo baixado
-     * ontem continuar na biblioteca hoje. As preferências do subsistema são
-     * lidas aqui direto porque o serviço dele ainda não subiu — e ler um
-     * arquivo de texto de seis linhas na abertura não é custo. */
-    let raiz_vitrine = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Vitrine");
+    /* A PASTA DE DOWNLOADS ENTRA NA VARREDURA (a de agora e as de antes de uma troca), e é isto
+     * que faz um jogo baixado ontem continuar na biblioteca hoje. As preferências do subsistema
+     * são lidas aqui direto porque o serviço dele ainda não subiu — e ler um arquivo de texto de
+     * seis linhas na abertura não é custo. */
     let prefs_download = download::Prefs::ler(&raiz_vitrine);
     let pasta_download = if prefs_download.pasta.trim().is_empty() {
         raiz_vitrine.join("Jogos")
@@ -3717,18 +3728,11 @@ unsafe fn run() -> windows::core::Result<()> {
     let pasta_do_recomp = prefs_download.pastas_de_jogos(&raiz_vitrine).into_iter().map(|p| p.join("Recomp"))
         .find(|p| std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_some()))
         .unwrap_or_else(|| pasta_download.join("Recomp"));
-    // A pasta de agora e as de antes da troca: os jogos baixados nelas continuam aqui.
-    let installed = installed::scan_com(&prefs_download.pastas_de_jogos(&raiz_vitrine));
-    /* AS PASTAS DE JOGOS: um processo com executável dentro delas é jogo,
-     * mesmo aberto por fora da Vitrine (pela Steam, por atalho). É o que deixa
-     * trazer a janela dele para a tela do console e não tratá-lo como janela
-     * estranha. Cada biblioteca da Steam entra inteira (`steamapps\common`). */
-    let game_roots: Vec<std::path::PathBuf> = installed
-        .iter()
-        .map(|g| g.install_dir.clone())
-        .chain(installed::steam_root().map(|root| installed::steam_libraries(&root)).unwrap_or_default().into_iter().map(|l| l.join("common")))
-        .filter(|dir| dir.components().count() > 2)
-        .collect();
+    let so_a_de_verdade = shot.is_some() || background_test || console_test || frame_limit.is_some() || bench_entrada > 0;
+    let (jogos_steam, jogos_daqui, mut steam_pendente) = varredura.para_a_abertura(so_a_de_verdade);
+    let mut game_roots = jogos_abertura::pastas_de_jogos(&jogos_steam, &jogos_daqui);
+    let sem_data = |v: &[jogos_abertura::Datado]| v.iter().map(|(g, _)| g.clone()).collect::<Vec<_>>();
+    let installed = installed::juntar(sem_data(&jogos_steam.jogos), sem_data(&jogos_daqui));
     let installed_ms = input::ticks_to_ms(input::qpc() - installed_start);
     boot_mark("instalados varridos");
 
@@ -3851,14 +3855,8 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.animations_always = preferences.animations_always;
     ui.abertura = preferences.abertura;
     ui.notificacao = toast_estilos::Estilo::de_chave(&preferences.notificacao);
-    // Os instalados há pouco, para a fila do tema Xbox: a data é a da pasta do jogo. A das
-    // ROMs é a pasta do emulador inteiro, e não diz nada.
-    if !sample_library {
-        let mut datados: Vec<(std::time::SystemTime, &str)> = installed.iter().filter(|g| g.store != installed::Store::Classics && !g.target.is_empty())
-            .filter_map(|g| Some((std::fs::metadata(&g.install_dir).and_then(|m| m.created()).ok()?, g.target.as_str()))).collect();
-        datados.sort_by(|a, b| b.0.cmp(&a.0));
-        ui.instalados = datados.into_iter().take(24).map(|d| d.1.to_owned()).collect();
-    }
+    // Os instalados há pouco, para a fila do tema Xbox.
+    if !sample_library { ui.instalados = jogos_abertura::ultimos(&jogos_steam, &jogos_daqui); }
     let social_rolando: Option<usize> = std::env::args().skip_while(|a| a != "--social-rolando").nth(1).and_then(|v| v.parse().ok());
     let bancada = shot.is_some() || background_test || console_test || frame_limit.is_some();
     ui.motion.reduced = match std::env::var("VITRINE_MOTION").as_deref() {
@@ -3904,8 +3902,12 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.steam_bridge = preferences.steam_bridge;
     ponte_steam::escolher(ui.steam_bridge);
     ui.aparelho_escolhas = preferences.aparelhos.clone();
-    ui.aparelhos = aparelhos::listar();
-    aplicar_aparelhos(&ui);
+    /* Quais controles existem o Windows leva um segundo para dizer: a lista chega pelo laço.
+     * O controle que a pessoa mandou para outra tela já fica de fora desde agora. */
+    input::bloquear_controles(&ui.aparelho_escolhas.controles_fora_guardados(&ui.monitors, &ui.monitor_id));
+    let mut aparelhos_lista = aparelhos::Lista::nova();
+    aparelhos_lista.pedir();
+    boot_mark("telas e aparelhos");
     tela_cheia::ligar(preferences.fullscreen_always);
     /* EASYFPS: o ajudante elevado só é iniciado aqui se já estiver instalado e
      * for desta versão — a abertura nunca pede o aviso do Windows. */
@@ -3914,6 +3916,7 @@ unsafe fn run() -> windows::core::Result<()> {
      * Windows na abertura. */
     /* OS ATALHOS DOS JOGOS INSTALADOS (Steam e área de trabalho): a lista é conferida a
      * cada 30 s e mandada ao serviço só quando muda; ele cria o que falta, uma vez por jogo. */
+    boot_mark("preferencias aplicadas");
     let atalhos_srv = (!background_test && shot.is_none()).then(atalhos::Servico::start);
     let mut atalhos_at = std::time::Instant::now() - std::time::Duration::from_secs(25);
     let mut atalhos_enviados: Vec<atalhos::Jogo> = Vec::new();
@@ -3957,6 +3960,7 @@ unsafe fn run() -> windows::core::Result<()> {
             gpu: "GPU 62°C 87% 412 W".into(), cpu: "CPU 71°C 34%".into() };
     }
     if shot.is_some()||console_test { if let Some(preference) = preview_controller { ui.controller_icons = preference; } }
+    boot_mark("ventoinhas e easyfps");
     let mut sound = sound_thread.join().map(|s| s.0).unwrap_or(None);
     boot_mark("som");
     match sound.as_mut() {
@@ -3980,7 +3984,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut visible = filtrar(&lib, &order, &ui);
     boot_mark("biblioteca ordenada");
 
-    let mut arena = arena::Arena::with_capacity(ARENA_BYTES);
+    let mut arena = arena_thread.and_then(|t| t.join().ok()).map_or_else(|| arena::Arena::with_capacity(ARENA_BYTES), |a| a.0);
+    boot_mark("arena");
     let events = input::EventQueue::new();
     let input_stats = input::Stats::new();
     // Isolate automated controller-handler tests from a person's real gamepad.
@@ -4007,6 +4012,7 @@ unsafe fn run() -> windows::core::Result<()> {
         ui.status = format!("No celular, na mesma rede: {} · código {}", c.endereco_curto, c.codigo);
     }
     mostrar_celular(&mut ui, celular.as_ref(), preferences.celular);
+    boot_mark("servicos: xbox e celular");
     // VBS, assinatura de drivers e Secure Boot: lidos em segundo plano.
     let mut protecoes = seguranca::Seguranca::new();
     // A entrada do Run (1.19.8) vira a tarefa de login, em segundo plano: a abertura não espera o schtasks.
@@ -4043,12 +4049,18 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut firewall_cartao: Option<aviso_firewall::Cartao> = None;
     /* SEM O AVISO DO WINDOWS enquanto o Tungsten roda (o objetivo é nunca precisar de teclado
      * nem mouse). Ao fechar, ele volta como a pessoa tinha deixado no Windows. */
-    struct AvisosDoWindows(bool);
-    impl Drop for AvisosDoWindows { fn drop(&mut self) { if self.0 { aviso_firewall::devolver_avisos(); } } }
-    let _avisos_do_windows = AvisosDoWindows(de_verdade && aviso_firewall::assumir_avisos());
+    /* NUMA THREAD: quem muda a opção é o `netsh` (e, na primeira vez, o PowerShell diz como ela
+     * estava), e o primeiro quadro esperava por eles. Ao fechar, espera-se a thread antes de
+     * devolver: senão ela poderia desligar o aviso depois de ele ter voltado. */
+    struct AvisosDoWindows(Option<std::thread::JoinHandle<bool>>);
+    impl Drop for AvisosDoWindows { fn drop(&mut self) { if self.0.take().is_some_and(|t| t.join().unwrap_or(false)) { aviso_firewall::devolver_avisos(); } } }
+    let _avisos_do_windows = AvisosDoWindows(de_verdade.then(|| {
+        std::thread::Builder::new().name("matrix-avisos-firewall".into()).spawn(aviso_firewall::assumir_avisos).ok()
+    }).flatten());
     if !background_test && shot.is_none() {
         let _ = std::thread::Builder::new().name("vitrine-gamebar".into()).spawn(aviso::calar_gamebar);
     }
+    boot_mark("servicos: saves a firewall");
     let nexus_srv = nexus::Servico::start();
     let mut nexus_visto = 0u64;
     let mut mods_capas_tela: Vec<String> = Vec::new();
@@ -4083,7 +4095,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut loja_ditos: std::collections::HashSet<String> = Default::default();
     let mut steam_instalados_vistos: std::collections::HashSet<u32> = Default::default();
     // O Xbox, a Steam e a Ubisoft, numa lista só.
+    boot_mark("servicos: lojas");
     let social = redes::Redes::start();
+    boot_mark("servicos: redes");
     let mut redes_versao = [0u64; 2];
     let mut lendo_na_rede = 0usize;
     let mut social_versao = 0u64;
@@ -4111,7 +4125,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let amigos_exemplo = shot.is_some() && std::env::args().any(|a| a == "--amigos-exemplo");
     let whatsapp_exemplo = shot.is_some() && std::env::args().any(|a| a.starts_with("--whatsapp") && a.ends_with("exemplo"));
     // As notificações do Windows: mensagem e chamada do WhatsApp com a Vitrine atrás.
+    boot_mark("servicos: conversas");
     let mut avisos = notificacoes::Avisos::new();
+    boot_mark("servicos: notificacoes");
     // Os avisos de jogo que esperam a vez: o cartão da Vitrine mostra um de cada vez.
     let mut avisos_de_jogo: std::collections::VecDeque<notificacoes::DeJogo> = Default::default();
     let mut loja_jogado = 0u64;
@@ -4137,6 +4153,7 @@ unsafe fn run() -> windows::core::Result<()> {
 
     /* O catálogo. A leitura do que já está em disco é pedida na abertura, então
      * os títulos aparecem sem esperar rede nenhuma. */
+    boot_mark("servicos: contas");
     let catalogue = sources::Catalogue::open();
     let sources = sources::Service::start();
     jogo_sem_foco::querer_cedo(!std::env::args().any(|a| a == "--background-test" || a == "--console-test"));
@@ -4149,6 +4166,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut metric_at=Instant::now()-std::time::Duration::from_secs(2);
     let mut display_modal=false;
     let mut restart_requested=false;
+    boot_mark("servicos: catalogo a captura");
     let system_audio=system_audio::Service::start(hwnd,console_test).ok();
     // Numa captura não se pergunta nada aos aparelhos: `--baterias-exemplo` inventa um de cada.
     if shot.is_none(){baterias::iniciar(hwnd);}
@@ -4166,6 +4184,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Uma captura (`--shot`) nunca assume a janela que estiver na frente: sairia a tela
     // da ponte no lugar da que se quis conferir, e a janela da pessoa seria tomada.
     let bridge = ui_bridge::Service::start(preferences.bridge_auto && !background_test && shot.is_none());
+    boot_mark("servicos: audio e ponte");
     let mut launcher_stage:Option<launcher_overlay::Stage>=None;
     // O launcher do jogo que está abrindo, mantido atrás da arte (ver `sem_launcher`).
     let mut launcher_escondido:Option<bridge_model::Target>=None;
@@ -4207,6 +4226,7 @@ unsafe fn run() -> windows::core::Result<()> {
         bridge.send(ui_bridge::Command::Watch{name:"Teste de sessão".into(),target:target.clone(),steam_id:0});
         sessions.send(game_session::Command::Launch(game_session::Game { name:"Teste de sessao 1".into(),target,..Default::default() }));
     }
+    boot_mark("tela principal conferida");
     let mut active_game: Option<game_session::Game> = None;
     // O máximo com a Vitrine na tela, o mínimo com um jogo na frente (ver prioridade.rs).
     let mut prioridade = prioridade::Prioridade::default();
@@ -5343,6 +5363,7 @@ unsafe fn run() -> windows::core::Result<()> {
          * caía POR CIMA de todas as janelas comuns, a Vitrine inclusive. O menu
          * estava aberto e com o controle, mas não aparecia. Em tela cheia sem bordas
          * a janela do jogo é comum e isso não acontece. (Medido com o Lies of P.) */
+        if frame == 0 { boot_mark("laco: a frente"); }
         let frente_agora=GetAncestor(GetForegroundWindow(),GA_ROOT);
         let pedida=DASHBOARD_REQUESTED.with(std::cell::Cell::get);
         let jogo=game_window.as_ref().filter(|g|bridge_win::check(g).is_ok()).map(bridge_win::hwnd);
@@ -6105,6 +6126,7 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
+        if frame == 0 { boot_mark("laco: janelas"); }
         /* NO MODO LIVRE A GUARDA DORME: a pessoa escolheu o aplicativo (ou a área de
          * trabalho), e a janela da frente não é "estranha". Antes, escolher o Firefox na
          * troca de aplicativo trazia a Tungsten de volta na hora. */
@@ -6257,6 +6279,12 @@ unsafe fn run() -> windows::core::Result<()> {
          * aparelho entra ou sai. Resposta pedida antes de uma mudança feita aqui (o X, o A,
          * o arranjo novo) vai fora: as telas ligadas dela não batem mais com as de agora. */
         let aparelhos_mudaram=PENDING.with(|p|std::mem::take(&mut p.borrow_mut().aparelhos_mudaram));
+        // Um controle, teclado ou mouse entrou ou saiu com as Configurações abertas: a lista de novo.
+        if aparelhos_mudaram && ui.screen==layout::Screen::Settings { aparelhos_lista.pedir(); }
+        if let Some(lista)=aparelhos_lista.chegou() {
+            if lista!=ui.aparelhos { settings_screen::trocar_aparelhos(&mut ui,lista); dirty=true; }
+            aplicar_aparelhos(&ui);
+        }
         while let Ok((ativas,lista))=telas_rx.try_recv() {
             telas_pedidas=false;
             if ativas==ui.monitors && lista!=ui.monitor_choices { settings_screen::trocar_telas(&mut ui,lista); dirty=true; }
@@ -6485,6 +6513,7 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
+        if frame == 0 { boot_mark("laco: telas"); }
         /* ---------------- dormir quando nada muda ----------------
          *
          * ESTA É A DIFERENÇA ENTRE UM PROGRAMA E UM APARELHO. Um menu de
@@ -6845,6 +6874,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
             }
         }
+        if frame == 0 { boot_mark("laco: recados"); }
         /* A MICROSOFT STORE: a conta, a biblioteca (na aba Xbox) e os downloads. */
         if let Some(r) = loja.poll(&mut loja_versao) {
             dirty = true;
@@ -6998,6 +7028,26 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some(p) = presenca_xbox.poll(&mut presenca_visto) {
             ui.xbox_status = p.map(|p| (p.online, p.frase));
             dirty = true;
+        }
+        /* A LISTA DE INSTALADOS DA STEAM, a de verdade (ver `jogos_abertura`): só muda a grade se
+         * algo entrou ou saiu desde a última vez que o Tungsten abriu. */
+        if let Some(chegou) = steam_pendente.as_ref().and_then(|p| p.chegou()) {
+            if let (Some(nova), Some(p)) = (chegou.filter(|_| !sample_library), steam_pendente.as_ref()) {
+                let marcas = marcar_foco(&ui, &lib, &visible);
+                lib = jogos_abertura::acertar(&lib, &p.usada, &nova);
+                game_roots = jogos_abertura::pastas_de_jogos(&nova, &jogos_daqui);
+                ui.instalados = jogos_abertura::ultimos(&nova, &jogos_daqui);
+                order = lib.sorted_by_title();
+                visible = filtrar(&lib, &order, &ui);
+                reencontrar_foco(&mut ui, &lib, &visible, marcas);
+                console_layout::refresh_home(&mut ui, &lib, &order);
+                sources.send(sources::Command::Covers(nova.jogos.iter().map(|(g, _)| g.cover_url.clone()).collect()));
+                covers_dirty = true;
+                dirty = true;
+                // Quem saiu e é da conta volta como "instalar pela Steam", na junção logo abaixo.
+                (steam_jogos, steam_versao) = (Vec::new(), u64::MAX);
+            }
+            steam_pendente = None;
         }
         if let Some(r) = steam.poll(&mut steam_versao) {
             dirty = true;
@@ -7259,6 +7309,7 @@ unsafe fn run() -> windows::core::Result<()> {
             continue;
         }
 
+        if frame == 0 { boot_mark("laco: lojas e contas"); }
         /* A VEZ DO QUADRO VEM ANTES DA LEITURA DO CONTROLE (ver `ritmo.rs`). Primeiro a
          * cadeia libera a vez e, com a tela em movimento, o quadro é segurado até a última
          * hora; só então o controle, o teclado e o mouse são lidos. O que chegar durante a
@@ -7746,6 +7797,7 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             dirty=true;
         }
+        if frame == 0 { boot_mark("laco: controle"); }
         let mut console_action=console_model::Action::None;
         if pending.guide {
             if diag(){eprintln!("diag guia: tratando; tela={:?} pagina={:?} jogo={}",ui.screen,ui.console.page,active_game.is_some());}
@@ -8094,7 +8146,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
                 Action::Settings|Action::Apps=>{
                     // Os aparelhos ligados agora, para a seção Controle e aparelhos.
-                    ui.aparelhos=aparelhos::listar();aplicar_aparelhos(&ui);
+                    aparelhos_lista.pedir();
                     ui.voltar_console=Some((layout::Screen::Settings,ui.console.page,ui.console.selected));
                     ui.screen=layout::Screen::Settings;ui.focus=Focus::Grid;ui.settings_focus=settings_screen::Focus::Categories;
                     // Pela seção, e não por número: o 5 fixo virou "Controle" quando Notificações entrou na lista.
@@ -8936,6 +8988,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if jogo_do_celular.is_some() || download_action.is_some() { break; }
         }
 
+        if frame == 0 { boot_mark("laco: telas do console"); }
         /* A acao da ficha e resolvida FORA do tratador de entrada porque ela
          * toca o mundo de fora: abre outro programa. O tratador decide o que
          * fazer; aqui se faz. */
@@ -10079,7 +10132,6 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     /* CADA APARELHO NA SUA TELA: A manda para o próximo monitor. */
                     (layout::SettingsSection::Controle, action) if action >= settings_screen::CONTROLE_FIXAS => {
-                        ui.aparelhos = aparelhos::listar();
                         if let Some(a) = ui.aparelhos.get(action - settings_screen::CONTROLE_FIXAS).cloned() {
                             ui.aparelho_escolhas.trocar(&a, &ui.monitors, &ui.monitor_id);
                             save_prefs(&ui);
@@ -10134,6 +10186,7 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
+        if frame == 0 { boot_mark("laco: ficha e configuracoes"); }
         // A ordem do Catálogo mudou, ou chegaram dados novos das listas.
         let trocou_ordem = ui.ordem_catalogo != ordem_aplicada;
         if trocou_ordem || std::mem::take(&mut listas_agora) {
@@ -15976,7 +16029,7 @@ mod ficha {
 /// Marcos da abertura, com o instante de cada um, para o `abertura.txt`.
 static BOOT_MARKS: std::sync::Mutex<Vec<(String, f64)>> = std::sync::Mutex::new(Vec::new());
 fn boot_mark(label: &str) {
-    if let Ok(mut marks) = BOOT_MARKS.lock() { if marks.len() < 64 { marks.push((label.to_string(), since_process_start_ms())); } }
+    if let Ok(mut marks) = BOOT_MARKS.lock() { if marks.len() < 128 { marks.push((label.to_string(), since_process_start_ms())); } }
 }
 
 fn mem_mark(label: &str) {
@@ -16340,4 +16393,56 @@ fn recomp_na_biblioteca(lib: &mut library::Library, r: &recomp::Retrato) -> Opti
     }
     *lib = novo;
     Some(capas)
+}
+
+/* QUANTO CUSTA CADA PEÇA DA ABERTURA QUE NÃO É DA PLACA, com os dados desta máquina:
+ * `cargo test --bin vitrine medida_da_abertura -- --ignored --nocapture`. Só lê. */
+#[cfg(test)]
+mod medida_da_abertura {
+    use super::*;
+
+    #[test]
+    #[ignore = "mede com os dados desta maquina"]
+    fn medida_da_abertura() {
+        covers::init_com();
+        fn vez<T>(nome: &str, mut f: impl FnMut() -> T) -> T {
+            let mut ms = Vec::new();
+            let mut r = None;
+            for _ in 0..3 { let t = Instant::now(); r = Some(f()); ms.push(t.elapsed().as_secs_f64() * 1000.0); }
+            println!("{nome:<34} {:8.2} {:8.2} {:8.2} ms", ms[0], ms[1], ms[2]);
+            r.unwrap()
+        }
+        // Sem a pasta de dados não há atlas guardado: é a primeira abertura de cada versão.
+        let dados = std::env::var_os("LOCALAPPDATA").unwrap();
+        std::env::remove_var("LOCALAPPDATA");
+        vez("letras 4K do zero", || build_atlas(3840.0).unwrap());
+        std::env::set_var("LOCALAPPDATA", dados);
+        for (nome, t) in BOOT_MARKS.lock().unwrap().iter() { println!("   {t:9.1} {nome}"); }
+        vez("shaders do zero", || (compile_now("vs", "vs_5_1"), compile_now("ps", "ps_5_1")));
+        let raiz = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap().join("Vitrine");
+        let capas = vez("covers::Cache::open", covers::Cache::open);
+        vez("covers::Cache::icons", covers::Cache::icons);
+        vez("capas: contar", || capas.len());
+        vez("capas: has_packed", || covers::has_packed(capas.root()));
+        vez("steam_games", installed::steam_games);
+        vez("lojas_pc::jogos", lojas_pc::jogos);
+        vez("emulators::cached", emulators::cached);
+        vez("gta6::jogo_instalado", conquistas_gta6::jogo_instalado);
+        let prefs = vez("download::Prefs::ler", || download::Prefs::ler(&raiz));
+        let pastas = vez("pastas_de_jogos", || prefs.pastas_de_jogos(&raiz));
+        for p in &pastas { vez(&format!("vitrine_games {}", p.display()), || installed::vitrine_games(p)); }
+        let jogos = vez("scan_com inteiro", || installed::scan_com(&pastas));
+        vez("raizes da steam", || installed::steam_root().map(|r| installed::steam_libraries(&r)));
+        vez("datas das pastas", || jogos.iter().filter_map(|g| std::fs::metadata(&g.install_dir).and_then(|m| m.created()).ok()).count());
+        let telas = vez("monitors::list", monitors::list);
+        vez("monitor_activation::available", || monitor_activation::available(&telas));
+        vez("input::controles", input::controles);
+        vez("aparelhos::listar_entradas", aparelhos::listar_entradas);
+        vez("fans::load", fans::load);
+        vez("inicio::ligado", inicio::ligado);
+        vez("elevacao::elevado", elevacao::elevado);
+        vez("settings::load", settings::load);
+        vez("sources::Catalogue::open", sources::Catalogue::open);
+        println!("{} jogos, {} telas", jogos.len(), telas.len());
+    }
 }

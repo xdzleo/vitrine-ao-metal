@@ -855,8 +855,19 @@ impl Cache {
         self.files().len()
     }
 
+    /// Quantas capas há, parando de contar em `teto`.
+    ///
+    /// A ABERTURA SÓ PRECISA SABER SE CABEM NA PLACA. O `len` lista, ordena e compara a pasta
+    /// inteira: com 87 mil capas, medido, 730 ms na primeira vez (80 com a pasta já em memória),
+    /// na thread que desenha. Aqui são as primeiras centenas de nomes e mais nada.
+    pub fn ate(&self, teto: usize) -> usize {
+        std::fs::read_dir(&self.root).map_or(0, |entradas| {
+            entradas.flatten().filter(|e| Path::new(&e.file_name()).extension().is_some_and(|x| x == "bc7" || x == "bc7g")).take(teto).count()
+        })
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.ate(1) == 0
     }
 }
 

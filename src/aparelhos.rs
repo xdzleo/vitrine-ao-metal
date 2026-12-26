@@ -80,7 +80,53 @@ impl Escolhas {
     }
 }
 
-/// Todos os aparelhos ligados agora: controles, teclados e mouses.
+/// Só pelas escolhas guardadas, sem perguntar ao Windows o que está ligado: os controles que a
+/// pessoa mandou para outra tela. Controle sem escolha está sempre no console, então ninguém
+/// fica de fora. É o que vale na abertura, até a lista de verdade chegar (`Lista`).
+impl Escolhas {
+    pub fn controles_fora_guardados(&self, monitores: &[crate::monitors::Monitor], console: &str) -> Vec<String> {
+        let guardados: Vec<Aparelho> = self.0.keys().filter(|id| id.starts_with("gi:"))
+            .map(|id| Aparelho { id: id.clone(), nome: String::new(), tipo: Tipo::Controle }).collect();
+        self.controles_fora(&guardados, monitores, console)
+    }
+}
+
+/// A LISTA, LIDA FORA DA TELA. Perguntar ao GameInput quais controles existem leva quase um
+/// segundo, sempre (medido: 950 ms, na primeira e nas outras vezes): na abertura isso segurava
+/// o primeiro quadro, e abrir as Configurações congelava a tela.
+pub struct Lista {
+    tx: crate::wake::Sender<Vec<Aparelho>>,
+    rx: std::sync::mpsc::Receiver<Vec<Aparelho>>,
+    lendo: bool,
+    /// Pediram durante uma leitura: o que ela trouxer pode já ter mudado.
+    de_novo: bool,
+}
+
+impl Lista {
+    pub fn nova() -> Self {
+        let (tx, rx) = crate::wake::channel();
+        Self { tx, rx, lendo: false, de_novo: false }
+    }
+
+    pub fn pedir(&mut self) {
+        if self.lendo {
+            self.de_novo = true;
+            return;
+        }
+        let tx = self.tx.clone();
+        self.lendo = std::thread::Builder::new().name("matrix-aparelhos".into()).spawn(move || { let _ = tx.send(listar()); }).is_ok();
+    }
+
+    /// A lista nova, quando chega.
+    pub fn chegou(&mut self) -> Option<Vec<Aparelho>> {
+        let nova = self.rx.try_recv().ok()?;
+        self.lendo = false;
+        if std::mem::take(&mut self.de_novo) { self.pedir(); }
+        Some(nova)
+    }
+}
+
+/// Todos os aparelhos ligados agora: controles, teclados e mouses. Demora: ver `Lista`.
 pub fn listar() -> Vec<Aparelho> {
     let mut out: Vec<Aparelho> = crate::input::controles()
         .into_iter()
@@ -189,6 +235,19 @@ mod tests {
 
     fn tela(id: &str, primaria: bool) -> Monitor {
         Monitor { id: id.into(), name: id.into(), primary: primaria, ..Default::default() }
+    }
+
+    #[test]
+    fn so_o_controle_mandado_para_outra_tela_fica_de_fora_na_abertura() {
+        let telas = [tela("tv", false), tela("pc", true)];
+        let mut e = Escolhas::default();
+        assert!(e.controles_fora_guardados(&telas, "tv").is_empty());
+        e.0.insert("gi:1".into(), "pc".into());
+        e.0.insert("gi:2".into(), "tv".into());
+        e.0.insert("ri:teclado".into(), "pc".into());
+        assert_eq!(e.controles_fora_guardados(&telas, "tv"), ["gi:1"]);
+        // Com uma tela só, todos comandam.
+        assert!(e.controles_fora_guardados(&telas[..1], "tv").is_empty());
     }
 
     #[test]

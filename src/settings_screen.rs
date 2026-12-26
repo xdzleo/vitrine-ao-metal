@@ -788,6 +788,20 @@ pub fn trocar_telas(ui: &mut UiState, novas: Vec<crate::monitors::Monitor>) {
     .min(action_count(Section::Tela, ui) - 1);
 }
 
+/// Chegou a lista de aparelhos: o foco fica no mesmo aparelho (ou na mesma linha, se ele saiu).
+pub fn trocar_aparelhos(ui: &mut UiState, novos: Vec<crate::aparelhos::Aparelho>) {
+    let n = ui.settings_action.checked_sub(CONTROLE_FIXAS).filter(|_| Section::ALL.get(ui.settings_section) == Some(&Section::Controle));
+    let (id, antes) = (n.and_then(|n| ui.aparelhos.get(n)).map(|a| a.id.clone()), ui.aparelhos.len());
+    ui.aparelhos = novos;
+    let Some(n) = n else { return };
+    let linha = match id {
+        Some(id) => ui.aparelhos.iter().position(|a| a.id == id).unwrap_or(n),
+        // As linhas só de bateria vêm depois dos aparelhos.
+        None => (n + ui.aparelhos.len()).saturating_sub(antes),
+    };
+    ui.settings_action = (CONTROLE_FIXAS + linha).min(action_count(Section::Controle, ui) - 1);
+}
+
 /// O recado de uma tela que o Windows não enxerga agora (o A e o X sobre ela).
 pub fn recado_da_ausente(nome: &str) -> String {
     format!("O Windows não está vendo {nome} agora: ligue a tela no botão dela ou confira o cabo e a entrada")
@@ -1720,6 +1734,29 @@ mod tests {
         navigate(&mut ui, 0, 0, 0, 0, false, false, false, true);
         assert_eq!(ui.settings_section, 0);
         assert_eq!(ui.settings_action, 0);
+    }
+
+    #[test]
+    fn a_lista_de_aparelhos_que_chega_nao_tira_o_foco_do_aparelho() {
+        use crate::aparelhos::{Aparelho, Tipo};
+        let a = |id: &str| Aparelho { id: id.into(), nome: id.into(), tipo: Tipo::Teclado };
+        let mut ui = UiState::default();
+        ui.settings_section = Section::ALL.iter().position(|s| *s == Section::Controle).unwrap();
+        ui.aparelhos = vec![a("k1"), a("k2")];
+        ui.settings_action = CONTROLE_FIXAS + 1;
+        trocar_aparelhos(&mut ui, vec![a("k0"), a("k1"), a("k2")]);
+        assert_eq!(ui.settings_action, CONTROLE_FIXAS + 2);
+        // Saiu: o foco não passa do fim.
+        trocar_aparelhos(&mut ui, vec![a("k0")]);
+        assert_eq!(ui.settings_action, action_count(Section::Controle, &ui) - 1);
+        // Numa linha fixa, ou em outra seção, nada se mexe.
+        ui.settings_action = 1;
+        trocar_aparelhos(&mut ui, vec![]);
+        assert_eq!(ui.settings_action, 1);
+        ui.settings_section = 0;
+        ui.settings_action = CONTROLE_FIXAS;
+        trocar_aparelhos(&mut ui, vec![a("k1")]);
+        assert_eq!(ui.settings_action, CONTROLE_FIXAS);
     }
 
     #[test]

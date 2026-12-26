@@ -67,7 +67,7 @@ pub enum Clique {
 }
 
 pub struct Avisos {
-    notificador: Option<ToastNotifier>,
+    notificador: std::cell::OnceCell<Option<ToastNotifier>>,
     tx: mpsc::Sender<Clique>,
     rx: mpsc::Receiver<Clique>,
     chamada: Option<ToastNotification>,
@@ -118,8 +118,13 @@ fn registrar() -> bool {
 impl Avisos {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        let notificador = registrar().then(|| ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID)).ok()).flatten();
-        Self { notificador, tx, rx, chamada: None }
+        Self { notificador: Default::default(), tx, rx, chamada: None }
+    }
+
+    /// Registrar o programa e pedir o notificador custa uns 6 ms: na primeira notificação, e não
+    /// na abertura.
+    fn notificador(&self) -> Option<&ToastNotifier> {
+        self.notificador.get_or_init(|| registrar().then(|| ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID)).ok()).flatten()).as_ref()
     }
 
     /// O próximo clique numa notificação, se houve.
@@ -128,7 +133,7 @@ impl Avisos {
     }
 
     fn mostrar(&self, corpo: &str, tag: &str) -> Option<ToastNotification> {
-        let notificador = self.notificador.as_ref()?;
+        let notificador = self.notificador()?;
         let doc = XmlDocument::new().ok()?;
         doc.LoadXml(&HSTRING::from(corpo)).ok()?;
         let toast = ToastNotification::CreateToastNotification(&doc).ok()?;
@@ -238,7 +243,7 @@ impl Avisos {
 
     /// Tira a notificação da chamada (atendida, recusada ou encerrada).
     pub fn fim_da_chamada(&mut self) {
-        if let (Some(n), Some(t)) = (self.notificador.as_ref(), self.chamada.take()) {
+        if let (Some(n), Some(t)) = (self.notificador.get().and_then(|n| n.as_ref()), self.chamada.take()) {
             let _ = n.Hide(&t);
         }
     }
