@@ -200,6 +200,35 @@ impl Baixador {
 
 /* ------------------------------ o trabalho ------------------------------ */
 
+/// O tempo de jogo do Xbox nos jogos que ele também tem (ver `preparo::com_tempo_do_xbox`).
+fn com_xbox(raiz: &Path, prontos: &mut [Pronto]) {
+    let mut v: Vec<(&mut Jogo, String)> = prontos.iter_mut().map(|p| { let n = p.ficha.ficha.nome.clone(); (&mut p.jogo, n) }).collect();
+    preparo::com_tempo_do_xbox(raiz, &mut v);
+}
+
+/// A biblioteca e mais os jogos que só estão na Steam, por um atalho antigo do Matrix (a pasta
+/// deles deixou de ser uma das nossas): para a pessoa são jogos do Matrix como os outros, e ficavam
+/// lá sem página. O tempo de jogo deles vem do histórico.
+fn com_os_antigos(raiz: &Path, steam: Option<&Path>, jogos: &mut Vec<Jogo>) {
+    let aqui: BTreeSet<String> = jogos.iter().map(|j| j.id.clone()).collect();
+    let livro = Livro::ler(raiz);
+    let (na_biblioteca, antigos): (Vec<Jogo>, Vec<Jogo>) = steam.map(|s| plano::dos_atalhos_antigos(s, &livro)).unwrap_or_default().into_iter().partition(|j| aqui.contains(&j.id));
+    /* PORT QUE SAIU DO CATÁLOGO: a biblioteca pode só ter o nome do arquivo dele ("Hookshot"), e o
+     * atalho de antes diz que jogo é ("The Legend of Zelda: Ocarina of Time (Hookshot)"). */
+    for j in jogos.iter_mut().filter(|j| j.port) {
+        if let Some(t) = na_biblioteca.iter().find(|a| a.id == j.id).map(|a| a.titulo.clone()).or_else(|| livro.nome_antigo(&j.id)) { j.titulo = t; }
+    }
+    if !antigos.is_empty() {
+        let sessao: serde_json::Value = std::fs::read(raiz.join("session.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        jogos.extend(antigos.into_iter().map(|mut j| {
+            let n = |k: &str| sessao["history"][&j.alvo][k].as_u64().unwrap_or(0);
+            (j.minutos, j.ultimo, j.vezes) = ((n("seconds") / 60) as u32, n("last_played"), n("sessions"));
+            j
+        }));
+    }
+    for j in jogos.iter_mut() { *j = preparo::com_o_jogo_do_port(std::mem::take(j)); }
+}
+
 struct Trabalho {
     raiz: PathBuf,
     shell: PathBuf,
@@ -327,6 +356,7 @@ impl Trabalho {
         jogos.retain(|j| j.exe().is_none_or(|_| crate::installed::is_playable_local_target(&j.alvo)));
         let edicoes = self.estado.lock().unwrap_or_else(|e| e.into_inner()).edicoes.clone();
         let steam = self.detectar();
+        com_os_antigos(&self.raiz, steam.as_deref(), &mut jogos);
         let vazia = Edicao::default();
         let edicao = |id: &str| edicoes.get(id).unwrap_or(&vazia);
         let todas_valem = jogos.iter().all(|j| preparo::em_dia(&self.raiz, j, edicao(&j.id)));
@@ -354,6 +384,7 @@ impl Trabalho {
             }
         }
         drop(fontes);
+        com_xbox(&self.raiz, &mut prontos);
         self.publicar(|e| e.ocupado = None);
         /* SUMIR DA BIBLIOTECA NÃO É SER APAGADO. Um HD externo desligado tira o jogo dela, e
          * os do Xbox e os ports chegam depois dos outros a cada abertura. Só sai da Steam o que

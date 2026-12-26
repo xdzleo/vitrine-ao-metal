@@ -734,6 +734,12 @@ pub fn no_disco(raizes: &[PathBuf]) -> Vec<(String, String, PathBuf, Vec<String>
     }).collect()
 }
 
+/// O port que abre por este executável: o nome do jogo original, o console dele e a capa do
+/// catálogo (vazios quando o estado não guardou).
+pub fn do_executavel(exe: &str) -> Option<(String, String, String)> {
+    estados().into_iter().find(|(_, e)| e.jogar.iter().any(|j| j.eq_ignore_ascii_case(exe))).map(|(_, e)| (e.do_jogo, e.plataforma, e.capa))
+}
+
 /// A pasta do port foi apagada: a aba volta a oferecer a instalação, com a cópia já escolhida.
 pub fn saiu_do_disco(id: &str) {
     mudar_estado(id, |e| { e.construido.clear(); e.jogar.clear(); e.instalado_em = 0; });

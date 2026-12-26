@@ -84,6 +84,11 @@ impl Livro {
             && self.contas.values().all(|c| c.atalhos.is_empty() && c.grid.is_empty() && c.guardadas.is_empty())
     }
 
+    /// Como o atalho antigo do Matrix para este jogo se chamava.
+    pub fn nome_antigo(&self, id: &str) -> Option<String> {
+        self.contas.values().find_map(|c| c.atalhos.get(id)?.antes.as_ref()?.get("AppName").filter(|n| !n.is_empty()).cloned())
+    }
+
     /// Os dois valendo: o que se grava antes de começar.
     fn junto(antigo: &Livro, novo: &Livro) -> Livro {
         fn soma_listas<T: Clone + PartialEq>(de: &BTreeMap<String, Vec<T>>, para: &mut BTreeMap<String, Vec<T>>) {
@@ -172,6 +177,28 @@ fn por(e: &mut Vec<(String, Valor)>, nome: &str, v: Valor) {
 fn do_matrix_antigo(e: &[(String, Valor)]) -> bool {
     let marca = matches!(campo(e, "tags"), Some(Valor::Mapa(t)) if t.iter().any(|(_, v)| matches!(v, Valor::Texto(t) if t == "Tungsten")));
     marca && texto(e, "LaunchOptions").is_empty()
+}
+
+/// Os jogos que estão na Steam por um atalho antigo do Matrix, como a pasta deles diz: o nome é o
+/// que o atalho tinha antes de a ficha o limpar. Só os que ainda existem no disco.
+pub fn dos_atalhos_antigos(steam: &Path, livro: &Livro) -> Vec<Jogo> {
+    let mut v: BTreeMap<String, Jogo> = BTreeMap::new();
+    for config in crate::atalhos::contas(steam) {
+        let Some(raiz) = std::fs::read(config.join("shortcuts.vdf")).ok().and_then(|b| crate::atalhos::ler_vdf(&b)) else { continue };
+        let nossos = config.parent().and_then(Path::file_name).and_then(|n| livro.contas.get(n.to_str()?));
+        for (_, lista) in raiz.iter().filter(|(k, _)| k.eq_ignore_ascii_case("shortcuts")) {
+            let Valor::Mapa(lista) = lista else { continue };
+            for (_, e) in lista {
+                let Valor::Mapa(e) = e else { continue };
+                let alvo = texto(e, "Exe").trim_matches('"').to_string();
+                if !do_matrix_antigo(e) || !crate::installed::is_playable_local_target(&alvo) { continue; }
+                let antes = nossos.and_then(|c| c.atalhos.values().find(|a| a.appid == inteiro(e, "appid"))?.antes.as_ref()?.get("AppName").cloned());
+                let j = Jogo { id: crate::cartuchos_abrir::id_do_alvo(&alvo), titulo: antes.unwrap_or_else(|| texto(e, "AppName").to_string()), alvo, so_ficha: true, ..Default::default() };
+                v.entry(j.id.clone()).or_insert(j);
+            }
+        }
+    }
+    v.into_values().collect()
 }
 
 fn opcoes(id: &str) -> String { format!("{} {id}", crate::cartuchos_abrir::OPCAO) }
@@ -305,6 +332,8 @@ fn planejar_conta<'p>(
                 }
             }
         }
+        // Sem o atalho antigo não há o que abrir: um novo passaria pela biblioteca, e ele não está nela.
+        if x.jogo.so_ficha && posicao.is_none() { continue; }
         if a.appid == 0 { a.appid = numero_novo(id, &usados); }
         usados.insert(a.appid);
         // Dois jogos do Matrix no mesmo atalho não existem; se acontecer, vale o primeiro.
@@ -323,6 +352,15 @@ fn planejar_conta<'p>(
                 ("icon", icone.unwrap_or_default()),
                 ("LaunchOptions", opcoes),
             ].into();
+            let mut novo = novo;
+            if x.jogo.so_ficha {
+                // O que abre o jogo volta a ser (ou continua sendo) o de antes.
+                for c in ["Exe", "StartDir", "LaunchOptions"] {
+                    let atual = posicao.and_then(|i| match &lista[i].1 { Valor::Mapa(e) => Some(texto(e, c)), _ => None });
+                    let era = a.antes.as_ref().and_then(|m| m.get(c)).map(String::as_str).or(atual).unwrap_or_default().to_string();
+                    novo.insert(c, era);
+                }
+            }
             let ultimo = x.jogo.ultimo.min(u32::MAX as u64) as u32;
             let i = posicao.unwrap_or_else(|| {
                 let proximo = lista.iter().filter_map(|(k, _)| k.parse::<usize>().ok()).max().map_or(0, |n| n + 1);
@@ -578,7 +616,10 @@ fn planejar_plugin(l: &Lugar, na_steam: &BTreeMap<u32, (&Pronto, bool)>, livro: 
             let f = &x.ficha;
             let mut ficha = f.ficha.clone();
             if !ligado(appid, f) { ficha.steam = 0; }
-            Some(ficha::registro(&ficha, appid, f.fixa || ficha.steam == 0, !f.conquistas.is_empty()))
+            /* COM CONQUISTAS A FICHA TAMBÉM FICA FIXA: ao abrir a página, o plugin troca a que não é
+             * fixa pela que ele tira da loja, e essa vem sem a linha "Conquistas" que o nativo tem. */
+            let fixa = f.fixa || ficha.steam == 0 || !f.conquistas.is_empty();
+            Some(ficha::registro(&ficha, appid, fixa, !f.conquistas.is_empty()))
         })),
         (ligacoes, "steam_store.json", Box::new(|appid, x| ligado(appid, &x.ficha).then(|| json!({
             "steam_appid": x.ficha.ficha.steam, "name": x.ficha.ficha.nome, "source": if x.ficha.escolhido { "manual" } else { "search" }
@@ -709,6 +750,7 @@ fn tem_pacote(l: &Lugar, x: &Pronto) -> bool {
 fn planejar_pacotes(l: &Lugar, dados: &Path, na_steam: &BTreeMap<u32, (&Pronto, bool)>, livro: &Livro, somas: &mut Somas, p: &mut Plano) {
     let packs = dados.join("packs");
     let mut novos: BTreeMap<String, (De, String, &str)> = BTreeMap::new();
+    let mut revisoes = BTreeMap::new();
     for (x, _) in na_steam.values().filter(|(x, _)| tem_pacote(l, x)) {
         let nome = pacote(&x.jogo.id);
         let lista: Vec<Value> = x.ficha.conquistas.iter().map(|c| {
@@ -716,21 +758,29 @@ fn planejar_pacotes(l: &Lugar, dados: &Path, na_steam: &BTreeMap<u32, (&Pronto, 
             if let Some(r) = c.raridade { v["rarity"] = json!((r as f64 * 10.0).round() / 10.0); }
             v
         }).collect();
+        let icones = pasta_do_jogo(l.raiz, &x.jogo.id).join("conquistas");
+        let mut resumo = String::new();
+        for (n, c) in x.ficha.conquistas.iter().enumerate() {
+            let de = icones.join(format!("{}.png", c.id));
+            if let Some(s) = somas.de(&de) {
+                resumo.push_str(&format!("{n}{s}"));
+                novos.insert(format!("{nome}/{n}.png"), (De::Arquivo(de), s, &x.jogo.id));
+            }
+        }
         /* O `exe` É UM NOME QUE NÃO EXISTE: o plugin casaria o pacote com todo atalho que abre
-         * o programa citado, e os nossos abrem todos o mesmo. Quem liga é `pack_choices.json`. */
+         * o programa citado, e os nossos abrem todos o mesmo. Quem liga é `pack_choices.json`. A SOMA DOS ÍCONES VAI NELE: o
+         * plugin só relê o pacote quando o texto muda (um ícone que chegou depois nunca aparecia), e
+         * recusa o pacote inteiro se vir um campo que não conhece. */
         let b = serde_json::to_vec(&json!({
-            "id": nome, "exe": [format!("{nome}.exe")],
+            "id": nome, "exe": [format!("{nome}-{}.exe", soma(resumo.as_bytes()))],
             "files": [obtidas(l.raiz, &x.jogo.id).to_string_lossy().replace('\\', "/")],
             "achievements": lista,
         })).unwrap_or_default();
         let s = soma(&b);
+        revisoes.insert(format!("pack_{nome}"), revisao(&b));
         novos.insert(format!("{nome}.json"), (De::Bytes(b), s, &x.jogo.id));
-        let icones = pasta_do_jogo(l.raiz, &x.jogo.id).join("conquistas");
-        for (n, c) in x.ficha.conquistas.iter().enumerate() {
-            let de = icones.join(format!("{}.png", c.id));
-            if let Some(s) = somas.de(&de) { novos.insert(format!("{nome}/{n}.png"), (De::Arquivo(de), s, &x.jogo.id)); }
-        }
     }
+    esquecer_listas_velhas(dados, &revisoes, livro, p);
     let nada: Vec<String> = Vec::new();
     for (rel, (de, s, id)) in novos {
         let lugar = packs.join(&rel);
@@ -748,6 +798,43 @@ fn planejar_pacotes(l: &Lugar, dados: &Path, na_steam: &BTreeMap<u32, (&Pronto, 
         let lugar = packs.join(rel);
         if somas.de(&lugar).is_some_and(|s| nossas.contains(&s)) { p.apagar.push(lugar); }
     }
+}
+
+/// A conta com que o plugin reconhece a versão de um pacote (djb2 do texto).
+fn revisao(texto: &[u8]) -> String {
+    format!("{:08x}", texto.iter().fold(5381u32, |h, b| h.wrapping_mul(33).wrapping_add(*b as u32)))
+}
+
+/// O plugin guarda a lista montada de cada pacote e a serve por um dia sem olhar o pacote de novo:
+/// uma imagem que chegou depois demorava até lá para aparecer. A lista montada de um pacote NOSSO
+/// que mudou, ou que saiu, é esquecida, e ele a monta outra vez ao abrir a Steam. Para isso a
+/// ligação do jogo com a lista sai junto (com ela, ele acha que não há o que fazer, e a página fica
+/// sem conquistas); o que já foi obtido, com a data em que ele viu, fica.
+fn esquecer_listas_velhas(dados: &Path, revisoes: &BTreeMap<String, String>, livro: &Livro, p: &mut Plano) {
+    let sairam: HashSet<String> = livro.pacotes.keys().filter_map(|r| r.strip_suffix(".json")).map(|n| format!("pack_{n}"))
+        .filter(|n| !revisoes.contains_key(n)).collect();
+    let Some(mut t) = Tabela::abrir(dados, "achievements.json", Some("schemas"), json!({ "version": 1, "schemas": {}, "shortcuts": {} })) else { return };
+    if !t.havia { return; }
+    let Some(listas) = t.jogos() else { return };
+    let antes = listas.len();
+    listas.retain(|k, v| !sairam.contains(k) && revisoes.get(k).is_none_or(|r| v["pack_rev"] == *r));
+    let mut mudou = listas.len() != antes;
+    let tem: HashSet<String> = listas.keys().cloned().collect();
+    if let Some(m) = t.inteiro.get_mut("shortcuts").and_then(Value::as_object_mut) {
+        let antes = m.len();
+        let nossa = |v: &Value| v["schema_appid"].as_str().filter(|_| v["source"] == "pack").map(str::to_string);
+        m.retain(|_, v| match nossa(v) {
+            Some(s) if sairam.contains(&s) => false,
+            Some(s) if revisoes.contains_key(&s) && !tem.contains(&s) => {
+                if let Some(o) = v.as_object_mut() { o.remove("source"); o.remove("schema_appid"); }
+                mudou = true;
+                v["unlocks"].as_object().is_some_and(|u| !u.is_empty())
+            }
+            _ => true,
+        });
+        mudou |= m.len() != antes;
+    }
+    if mudou { p.gravar.push((dados.join(t.nome), De::Bytes(serde_json::to_vec(&t.inteiro).unwrap_or_default()))); }
 }
 
 /// O que já foi obtido, no arquivo que o plugin lê: pode mudar com a Steam aberta. Devolve se

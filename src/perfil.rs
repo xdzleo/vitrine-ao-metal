@@ -116,6 +116,16 @@ pub fn carregar(xuid: &str) -> Option<Perfil> {
     (xuid.is_empty() || p.xuid.is_empty() || p.xuid == xuid).then_some(p)
 }
 
+/// O número de um jogo de Xbox 360 que está no perfil guardado, pelo nome. O perfil escreve "DBZ"
+/// onde o resto do mundo escreve "Dragon Ball Z".
+pub fn numero_do_360(nome: &str) -> Option<u32> { no_perfil_do_360(&carregar("")?.jogos, nome) }
+
+fn no_perfil_do_360(jogos: &[Jogo], nome: &str) -> Option<u32> {
+    let chave = |n: &str| n.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>().replace("dbz", "dragonballz");
+    let quero = Some(chave(nome)).filter(|c| !c.is_empty())?;
+    jogos.iter().find(|j| j.x360 && chave(&j.nome) == quero).and_then(|j| u32::try_from(j.title_id).ok())
+}
+
 /// As listas de 360 guardadas antes de `lista_360` vinham com TODAS as conquistas obtidas e
 /// a data-padrão de 2002 (a do catálogo): saem, e voltam certas quando o jogo for aberto ou
 /// o perfil baixado de novo. A lista nova nunca guarda essa data.
@@ -791,6 +801,15 @@ mod tests {
 
     fn c(obtida: bool, data: &str, gs: u32) -> Conquista {
         Conquista { obtida, data: data.into(), gs, ..Default::default() }
+    }
+
+    #[test]
+    fn o_360_do_perfil_pelo_nome() {
+        let j = |nome: &str, title_id, x360| Jogo { nome: nome.into(), title_id, x360, ..Default::default() };
+        let perfil = [j("Dragon Ball Z: Burst Limit", 7, false), j("DBZ: BURST LIMIT", 1111558108, true), j("", 9, true)];
+        assert_eq!(no_perfil_do_360(&perfil, "Dragon Ball Z: Burst Limit"), Some(0x4241_07DC));
+        assert_eq!(no_perfil_do_360(&perfil, "Dragon Ball Z: Budokai"), None);
+        assert_eq!(no_perfil_do_360(&perfil, " "), None);
     }
 
     /// A grade ao lado do avatar: conquistas, não capas; a mais nova primeiro, sem repetir.

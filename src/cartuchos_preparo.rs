@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Sobe quando o jeito de montar muda: tudo é refeito uma vez.
-const VERSAO: u32 = 5;
+const VERSAO: u32 = 7;
 /// Uma ficha guardada vale um mês (a loja muda pouco), e uma que saiu pela metade, uma hora.
 const VALE: u64 = 30 * 86_400;
 const VALE_PARCIAL: u64 = 3600;
@@ -45,6 +45,9 @@ pub struct Jogo {
     pub vezes: u64,
     /// Port por recompilação: o jogo de mesmo nome na Steam é outra versão.
     pub port: bool,
+    /// Está na Steam por um atalho antigo do Matrix e não está mais na biblioteca (a pasta dele não
+    /// é mais uma das nossas): ganha a página, e o atalho continua abrindo o jogo direto.
+    pub so_ficha: bool,
 }
 
 impl Jogo {
@@ -54,6 +57,17 @@ impl Jogo {
         let p = Path::new(&self.alvo);
         (p.is_absolute() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))).then_some(p)
     }
+}
+
+/// O port com o nome do jogo e o console que ele refaz: "Burst Limit Recompiled" é o Dragon Ball Z:
+/// Burst Limit de Xbox 360, e é por aí que se acham a ficha, a caixa e as conquistas.
+pub fn com_o_jogo_do_port(mut j: Jogo) -> Jogo {
+    let Some((nome, plataforma, capa)) = j.exe().filter(|_| j.port || j.so_ficha).and_then(|_| crate::recomp::do_executavel(&j.alvo)) else { return j };
+    j.port = true;
+    if !nome.is_empty() { j.titulo = nome; }
+    if j.plataforma.is_empty() { j.plataforma = plataforma; }
+    if j.capa.is_empty() { j.capa = capa; }
+    j
 }
 
 /// Uma conquista de verdade do jogo, no formato que o pacote do plugin leva.
@@ -424,7 +438,10 @@ fn montar(j: &Jogo, e: &Edicao, f: &Fontes, pasta: &Path, assinatura: String) ->
         let da_base = f.artes.as_ref().filter(|_| !j.console()).and_then(|a| a.de(&limpo));
         let console = f.consoles.as_ref().filter(|_| j.console()).and_then(|c| c.cover(&j.titulo, &j.plataforma));
         let caixa = console.or_else(|| f.capas.as_ref().filter(|_| !j.console()).and_then(|c| c.cover(&limpo)));
-        capa = [j.capa.starts_with("https://").then(|| j.capa.clone()), caixa].into_iter().flatten().find_map(|u| baixar(&u));
+        // A capa que o catálogo dá a um port é a do port; a da caixa do jogo ganha dela.
+        let mut capas = [j.capa.starts_with("https://").then(|| j.capa.clone()), caixa];
+        if j.port { capas.reverse(); }
+        capa = capas.into_iter().flatten().find_map(|u| baixar(&u));
         let de_lb = lb.as_ref().map(|l| (l.fundo.clone(), l.logo.clone(), l.capturas.clone())).unwrap_or_default();
         let fundos = guardada.iter().map(|g| g.fundo.clone()).chain([de_lb.0]).chain(da_base.iter().filter_map(|a| a.fundo.clone())).chain(de_lb.2.into_iter().take(1));
         cenario = fundos.filter(|u| u.starts_with("https://")).find_map(|u| baixar(&u)).map(|b| (b, false));
@@ -480,30 +497,134 @@ fn montar(j: &Jogo, e: &Edicao, f: &Fontes, pasta: &Path, assinatura: String) ->
 /// puro como posição na lista).
 fn id_da_conquista(chave: &str) -> String { format!("c{}", &soma(chave.as_bytes())[..12]) }
 
+/// O número do título de um jogo de Xbox 360, lido do arquivo dele.
+///
+/// O port não tem esse arquivo: vale o do jogo de mesmo nome no perfil do Xbox da pessoa.
+fn numero_do_360(j: &Jogo, nome: &str) -> Option<u32> {
+    if j.port { return Some(()).filter(|_| j.plataforma == "Xbox 360").and_then(|_| crate::perfil::numero_do_360(nome)); }
+    crate::emulators::system_of(&j.alvo).filter(|s| *s == crate::emulators::System::Xbox360)?;
+    crate::classic_art::title_id(&crate::emulators::rom_of(&j.alvo)?)
+}
+
+/// A lista do jogo de console que um port refaz, pelo nome. Só a do RetroAchievements: as dos
+/// emuladores deste PC são o andamento de outra cópia.
+fn lista_do_port(j: &Jogo, nome: &str, tempo: crate::trofeus_switch::Tempo) -> Result<Vec<crate::layout::AchievementRow>, String> {
+    use crate::conquistas_retro::{buscar, fonte, Estado};
+    if fonte(&j.plataforma) != "RetroAchievements" { return Err("sem lista".into()); }
+    let r = buscar(&crate::emulators::directory(), String::new(), &j.plataforma, &[nome.to_string()], tempo);
+    match r.estado { Estado::Pronto => Ok(r.linhas), Estado::SemConquistas => Err("sem lista".into()), _ => Err("agora não".into()) }
+}
+
+/// Como este jogo se chama no Xbox, para o tempo de jogo de lá. Os de outros consoles não têm par:
+/// a versão de PlayStation e a de Xbox são partidas diferentes.
+fn no_xbox(j: &Jogo, nome: &str) -> Option<crate::xbox::NoXbox> {
+    use crate::xbox::NoXbox::*;
+    if crate::conquistas_gta6::e_entrada_gta6(&j.titulo, &j.alvo) || crate::conquistas_gta6::arquivo_de(&j.alvo).is_some() { return Some(Numero(crate::conquistas_gta6::TITULO_XBOX)); }
+    if let Some(n) = numero_do_360(j, nome) { return Some(Numero(n as u64)); }
+    (!j.console() && !j.port).then(|| Nome(nome.to_string()))
+}
+
+/// O TEMPO DE JOGO COM O DO XBOX: o maior dos dois, nunca a soma (o Matrix avisa o Xbox enquanto
+/// se joga, então os mesmos minutos podem estar nos dois). O do Xbox fica guardado por uma hora.
+pub fn com_tempo_do_xbox(raiz: &Path, jogos: &mut [(&mut Jogo, String)]) {
+    tempo_com(&raiz.join("cartuchos").join("minutos-xbox.json"), jogos, |pedidos| {
+        let (quais, nomes): (Vec<usize>, Vec<_>) = pedidos.iter().enumerate().filter_map(|(n, (j, nome))| Some((n, no_xbox(j, nome)?))).unzip();
+        let mut v = vec![0; pedidos.len()];
+        if nomes.is_empty() { return Some(v); }
+        for (n, m) in quais.into_iter().zip(crate::xbox::minutos_da_conta(&nomes)?) { v[n] = m; }
+        Some(v)
+    });
+}
+
+fn tempo_com(arquivo: &Path, jogos: &mut [(&mut Jogo, String)], buscar: impl FnOnce(&[(Jogo, String)]) -> Option<Vec<u32>>) {
+    let antes: BTreeMap<String, u32> = std::fs::read(arquivo).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let novo = std::fs::metadata(arquivo).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|i| i.as_secs() < 3600);
+    let mut mapa = antes.clone();
+    if !novo || jogos.iter().any(|(j, _)| !antes.contains_key(&j.id)) {
+        let pedidos: Vec<(Jogo, String)> = jogos.iter().map(|(j, n)| ((**j).clone(), n.clone())).collect();
+        if let Some(v) = buscar(&pedidos) {
+            for ((j, _), m) in pedidos.iter().zip(v) { let x = mapa.entry(j.id.clone()).or_default(); *x = m.max(*x); }
+            if let Some(p) = arquivo.parent() { let _ = std::fs::create_dir_all(p); }
+            let _ = std::fs::write(arquivo, serde_json::to_vec(&mapa).unwrap_or_default());
+        }
+    }
+    for (j, _) in jogos { j.minutos = j.minutos.max(mapa.get(&j.id).copied().unwrap_or(0)); }
+}
+
+/// A descrição sem o que o Matrix junta para a tela dele: a medalha na frente ("Ouro · "), os
+/// pontos ("· 5 pontos") e o andamento ("· 3 de 10") no fim. Num nativo da Steam nada disso
+/// aparece, e o andamento mudaria o número da conquista a cada partida.
+fn so_a_descricao(texto: &str) -> &str {
+    let medalha = |t: &str| ["Platina", "Ouro", "Prata", "Bronze"].contains(&t);
+    let numero = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '.');
+    let conta = |t: &str| t.strip_suffix(" pontos").is_some_and(numero) || t.split_once(" de ").is_some_and(|(a, b)| numero(a) && numero(b));
+    let mut t = texto.trim();
+    if medalha(t) { return ""; }
+    if let Some((_, resto)) = t.split_once(" · ").filter(|(m, _)| medalha(m)) { t = resto; }
+    while let Some((antes, _)) = t.rsplit_once(" · ").filter(|(_, fim)| conta(fim)) { t = antes; }
+    if conta(t) { "" } else { t.trim() }
+}
+
+/// A loja diz que este jogo tem conquistas (categoria 22)?
+fn tem_lista_na_loja(ficha: &Ficha) -> bool { ficha.steam != 0 && ficha.categorias.contains(&ficha::CONQUISTAS) }
+
 /// As conquistas de verdade do jogo, as que o Matrix já mostra. Vazio: não tem. `None`: não deu
 /// para saber agora (fica a lista de antes).
 fn conquistas(j: &Jogo, p: &Preparado, f: &Fontes) -> Option<Vec<Conquista>> {
     let mut lista: Vec<Conquista> = Vec::new();
-    let repack = j.exe().filter(|_| crate::conquistas_gta6::arquivo_de(&j.alvo).is_none());
+    let repack = j.exe().filter(|_| !(j.port && j.console()) && crate::conquistas_gta6::arquivo_de(&j.alvo).is_none());
     if let Some(exe) = repack {
-        let Some((appid, linhas)) = crate::conquistas_extra::repack_com_hora(exe) else { return Some(lista) };
         // As de outro jogo (o 480 emprestado) não são deste.
-        if appid == 480 || (p.ficha.steam != 0 && p.ficha.steam != appid) { return Some(lista); }
+        let do_emulador = crate::conquistas_extra::repack_com_hora(exe).filter(|(n, l)| *n != 480 && !l.is_empty() && (p.ficha.steam == 0 || p.ficha.steam == *n));
+        let (appid, linhas) = match do_emulador {
+            Some(x) => x,
+            /* SEM EMULADOR DA STEAM NA PASTA (a cópia veio de outra loja): a lista oficial do jogo,
+             * toda por alcançar, que é o que o nativo mostra a quem não ganhou nenhuma. */
+            None if tem_lista_na_loja(&p.ficha) && f.do_disco => {
+                let mut oficial: Vec<_> = crate::conquistas_extra::steam_schema(p.ficha.steam).into_iter().map(|(api, i)| (api, i, None)).collect();
+                if oficial.is_empty() { return None; }
+                oficial.sort_by(|a, b| a.0.cmp(&b.0));
+                (p.ficha.steam, oficial)
+            }
+            None => return Some(lista),
+        };
         let raridade = raridades(appid, f);
         for (api, i, obtida) in linhas {
             let quanto = raridade.get(&api.to_ascii_lowercase()).copied();
             lista.push(Conquista { id: id_da_conquista(&api), nome: i.title, descricao: i.description, secreta: i.hidden, raridade: quanto, obtida, icone: i.icon });
         }
+    } else if let Some(arquivo) = crate::conquistas_gta6::arquivo_de(&j.alvo) {
+        /* PELO NÚMERO, QUE É O DO PRÓPRIO XBOX: a imagem e a raridade vêm de lá. A lista do menu
+         * rápido não serve: ela escreve o progresso na descrição, "(4%)", que nenhum nativo tem. */
+        let xbox = crate::conquistas_gta6::do_xbox();
+        for (n, c, obtida) in crate::conquistas_gta6::com_hora(&arquivo) {
+            let x = xbox.get(&n).cloned().unwrap_or_default();
+            lista.push(Conquista { id: id_da_conquista(&format!("gta6:{n}")), nome: c.nome, descricao: c.descricao, secreta: c.secreta, raridade: x.raridade, obtida, icone: x.imagem });
+        }
     } else {
         let tempo = crate::trofeus_switch::Tempo { horas: j.minutos as f64 / 60.0, vezes: j.vezes };
-        let linhas = match crate::conquistas_extra::lista_do_aberto(&j.alvo, &j.titulo, tempo) {
+        // Pelo nome certo do jogo; o do arquivo ("DBZ Budokai HD") é a segunda tentativa.
+        let pelo = |nome: &str| if j.port { lista_do_port(j, nome, tempo) } else { crate::conquistas_extra::lista_do_aberto(&j.alvo, nome, tempo) };
+        let achada = pelo(&p.ficha.nome).or_else(|e| if p.ficha.nome == j.titulo { Err(e) } else { pelo(&j.titulo) });
+        let linhas = match achada {
             Ok(l) => l,
             Err(motivo) if motivo.contains("agora") => return None,
-            Err(_) => return Some(lista),
+            /* XBOX 360 QUE AINDA NÃO ABRIU NO EMULADOR: o Xenia só cria a lista ao abrir o jogo. A
+             * oficial vem do Xbox, pelo número que está no arquivo, e nenhuma foi ganha ainda. */
+            Err(_) => match numero_do_360(j, &p.ficha.nome).filter(|_| f.do_disco) {
+                Some(n) => {
+                    for a in crate::xbox::lista_do_360(n)? {
+                        lista.push(Conquista { id: id_da_conquista(&format!("{}\u{1}{}", a.nome, a.descricao)), nome: a.nome, descricao: a.descricao, secreta: a.secreta, raridade: a.raridade, obtida: None, icone: a.imagem });
+                    }
+                    Vec::new()
+                }
+                None => return Some(lista),
+            },
         };
         for l in linhas {
+            let descricao = so_a_descricao(&l.description).to_string();
             lista.push(Conquista {
-                id: id_da_conquista(&format!("{}\u{1}{}", l.name, l.description)), nome: l.name, descricao: l.description, secreta: l.secret,
+                id: id_da_conquista(&format!("{}\u{1}{descricao}", l.name)), nome: l.name, descricao, secreta: l.secret,
                 raridade: l.raridade, obtida: l.unlocked.then_some(0), icone: l.icon_url,
             });
         }
@@ -515,16 +636,38 @@ fn conquistas(j: &Jogo, p: &Preparado, f: &Fontes) -> Option<Vec<Conquista>> {
     let mut vistos = std::collections::HashSet::new();
     lista.retain(|c| vistos.insert(c.id.clone()));
     lista.truncate(1000);
+    /* SEM IMAGEM, A DO XBOX: o mesmo jogo quase sempre tem as mesmas conquistas lá, e lá toda
+     * conquista tem imagem. Só entra a de mesmo nome, com as duas listas batendo. */
+    if f.do_disco && lista.iter().any(|c| c.icone.is_empty()) {
+        let ingles = if p.ficha.steam != 0 { crate::conquistas_extra::steam_schema_lang(p.ficha.steam, "english") } else { HashMap::new() };
+        let ingles: HashMap<String, String> = ingles.into_iter().map(|(api, i)| (id_da_conquista(&api), i.title)).collect();
+        let nomes: Vec<(String, String)> = lista.iter().map(|c| (c.nome.clone(), ingles.get(&c.id).cloned().unwrap_or_default())).collect();
+        for (c, imagem) in lista.iter_mut().zip(crate::xbox::imagens_para(&p.ficha.nome, &nomes)) {
+            if let Some(u) = imagem.filter(|_| c.icone.is_empty()) { c.icone = u; }
+        }
+    }
     let pasta = pasta_do_jogo(&f.raiz, &j.id).join("conquistas");
     let _ = std::fs::create_dir_all(&pasta);
+    // As imagens de uma lista de antes, que nenhuma conquista usa mais.
+    let usados: std::collections::HashSet<&str> = lista.iter().map(|c| c.id.as_str()).collect();
+    for e in std::fs::read_dir(&pasta).into_iter().flatten().flatten() {
+        if !lista.is_empty() && !e.path().file_stem().and_then(|n| n.to_str()).is_some_and(|n| usados.contains(n)) { let _ = std::fs::remove_file(e.path()); }
+    }
     let do_jogo = p.artes.get("icone").and_then(|a| std::fs::read(pasta.with_file_name(a)).ok());
     for c in &lista {
         let arquivo = pasta.join(format!("{}.png", c.id));
-        if arquivo.is_file() { continue; }
-        /* CONQUISTA SEM ÍCONE (as do GTA VI não têm): o do jogo. Sem arquivo nenhum o plugin põe a
+        // `.emprestado`: o que está lá é o ícone do jogo, até o da conquista chegar.
+        let emprestado = arquivo.with_extension("emprestado");
+        if arquivo.is_file() && (c.icone.is_empty() || !emprestado.is_file()) { continue; }
+        /* CONQUISTA SEM ÍCONE (as do GTA VI sem a conta do Xbox): o do jogo. Sem arquivo nenhum o plugin põe a
          * capa em cor até nas bloqueadas, e a Steam as mostra em cinza. */
-        let bytes = if c.icone.is_empty() { do_jogo.clone() } else { match crate::conquistas_emu::do_disco(&c.icone) { Some(local) => local, None => (f.baixar)(&c.icone) } };
-        if let Some(a) = bytes.and_then(|b| arte::quadrado(&b, 64, 0.5)) { let _ = std::fs::write(&arquivo, a.bytes); }
+        let dela = || match crate::conquistas_emu::do_disco(&c.icone) { Some(local) => local, None => (f.baixar)(&c.icone) };
+        let dela = if c.icone.is_empty() { None } else { dela().and_then(|b| arte::quadrado(&b, 64, 0.5)) };
+        if let Some(a) = dela {
+            if std::fs::write(&arquivo, a.bytes).is_ok() { let _ = std::fs::remove_file(&emprestado); }
+        } else if let Some(a) = do_jogo.as_ref().filter(|_| !arquivo.is_file()).and_then(|b| arte::quadrado(b, 64, 0.5)) {
+            if std::fs::write(&arquivo, a.bytes).is_ok() { let _ = std::fs::write(&emprestado, b""); }
+        }
     }
     Some(lista)
 }
@@ -842,6 +985,48 @@ mod tests {
     fn a_pasta_do_download_diz_o_nome_inteiro() {
         assert_eq!(nome_da_pasta(Path::new(r"C:\J\Dragon Ball Z- Budokai HD Collection [f19d2339]\4E4D0856\00007000\85475918A997")).as_deref(), Some("Dragon Ball Z- Budokai HD Collection"));
         assert_eq!(nome_da_pasta(Path::new(r"D:\roms\Chrono Trigger [USA]\a.sfc")), None);
+    }
+
+    #[test]
+    fn tempo_do_xbox_e_o_maior_dos_dois() {
+        let raiz = pasta("tempo");
+        let arq = raiz.join("minutos-xbox.json");
+        let (mut a, mut b) = (Jogo { id: "a".into(), minutos: 90, ..Default::default() }, Jogo { id: "b".into(), minutos: 5, ..Default::default() });
+        tempo_com(&arq, &mut [(&mut a, "A".into()), (&mut b, "B".into())], |p| { assert_eq!(p.len(), 2); Some(vec![30, 700]) });
+        assert_eq!((a.minutos, b.minutos), (90, 700));
+        // Dentro da hora não pergunta de novo; sem rede, vale o guardado.
+        b.minutos = 5;
+        tempo_com(&arq, &mut [(&mut b, "B".into())], |_| panic!("ainda vale"));
+        assert_eq!(b.minutos, 700);
+        let mut c = Jogo { id: "c".into(), minutos: 12, ..Default::default() };
+        tempo_com(&arq, &mut [(&mut c, "C".into())], |_| None);
+        assert_eq!(c.minutos, 12, "sem conta, o que o Matrix gravou");
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn so_o_que_tem_par_no_xbox_pergunta() {
+        use crate::xbox::NoXbox::*;
+        let j = |plataforma: &str, port| Jogo { titulo: "Hades".into(), alvo: r"C:\nada\hades.exe".into(), plataforma: plataforma.into(), port, ..Default::default() };
+        assert!(matches!(no_xbox(&j("", false), "Hades"), Some(Nome(n)) if n == "Hades"));
+        assert!(no_xbox(&j("PlayStation 2", false), "Hades").is_none());
+        assert!(no_xbox(&j("", true), "Hades").is_none());
+    }
+
+    #[test]
+    fn descricao_como_a_de_um_nativo() {
+        for (de, para) in [("Comece · 5 pontos", "Comece"), ("Ouro · Vença o chefe", "Vença o chefe"), ("Bronze", ""), ("Prata · 3 de 10", ""),
+            ("Bronze · Ache as luas · 3 de 10", "Ache as luas"), ("Ganhe 5 de 5", "Ganhe 5 de 5"), ("Fale · e ouça", "Fale · e ouça"), ("", "")] {
+            assert_eq!(so_a_descricao(de), para, "{de}");
+        }
+    }
+
+    #[test]
+    fn a_lista_oficial_so_quando_a_loja_diz_que_ha() {
+        let f = |steam, categorias: &[u32]| Ficha { steam, categorias: categorias.to_vec(), ..Default::default() };
+        assert!(tem_lista_na_loja(&f(1238080, &[1, 2, 22])));
+        assert!(!tem_lista_na_loja(&f(380840, &[1, 27])), "jogo da loja sem conquistas");
+        assert!(!tem_lista_na_loja(&f(0, &[22])), "jogo que não casou com a loja");
     }
 
     #[test]

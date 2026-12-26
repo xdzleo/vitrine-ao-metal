@@ -146,6 +146,22 @@ fn fichas_dos_jogos_de_verdade() {
     }
 }
 
+/// Desfaz tudo numa cópia da Steam e dos dados deste PC (`MATRIX_STEAM` e `LOCALAPPDATA`).
+#[test]
+#[ignore = "precisa das cópias"]
+fn desfazer_na_copia() {
+    let raiz = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Vitrine");
+    let steam = PathBuf::from(std::env::var_os("MATRIX_STEAM").expect("MATRIX_STEAM"));
+    for p in [&raiz, &steam] { assert!(p.to_string_lossy().replace('/', "\\").to_lowercase().contains("vtmp\\cartridges"), "só com as cópias: {}", p.display()); }
+    let livro = Livro::ler(&raiz);
+    assert!(!livro.vazio());
+    let shell = PathBuf::from(r"C:\Matrix\vitrine_shell.exe");
+    let p = plano::planejar(&Lugar { steam: &steam, raiz: &raiz, shell: &shell }, &[], &livro, &mut plano::Somas::default(), true);
+    assert!(p.problemas.is_empty(), "{:?}", p.problemas);
+    plano::executar(&raiz, &p, &livro).unwrap();
+    assert!(Livro::ler(&raiz).vazio(), "{:?}", Livro::ler(&raiz));
+}
+
 /// Os jogos que a biblioteca do Matrix tem agora, com as horas dela. O mesmo que `main` manda.
 fn biblioteca_de_verdade(raiz: &Path) -> Vec<Jogo> {
     let pastas = crate::download::Prefs::ler(raiz).pastas_de_jogos(raiz);
@@ -156,7 +172,7 @@ fn biblioteca_de_verdade(raiz: &Path) -> Vec<Jogo> {
         Jogo {
             id: crate::cartuchos_abrir::id_do_alvo(&alvo), plataforma: if alvo.starts_with("vitrine-emu:") { crate::console_do_alvo(&alvo).into() } else { String::new() },
             appid: crate::steam::appid_da_capa(&capa).unwrap_or(0), alvo, titulo, capa,
-            minutos: (n("seconds") / 60) as u32, ultimo: n("last_played"), vezes: n("sessions"), port,
+            minutos: (n("seconds") / 60) as u32, ultimo: n("last_played"), vezes: n("sessions"), port, so_ficha: false,
         }
     };
     let mut v: Vec<Jogo> = crate::installed::daqui(&pastas).into_iter()
@@ -185,13 +201,22 @@ fn levar_de_verdade() {
     let rede = Baixador::novo().unwrap();
     let pegar = |u: &str| rede.pegar(u);
     let fontes = Fontes::abrir(&raiz, Some(&steam), &pegar);
-    let prontos: Vec<Pronto> = biblioteca_de_verdade(&raiz).into_iter().map(|jogo| {
+    // Nos testes os ports leem uma pasta própria: ela recebe uma cópia do estado de verdade.
+    let ports = std::env::temp_dir().join(format!("vitrine-recomp-dados-{}", std::process::id()));
+    std::fs::create_dir_all(ports.join("estado")).unwrap();
+    for e in std::fs::read_dir(raiz.join("recomp").join("estado")).into_iter().flatten().flatten() { std::fs::copy(e.path(), ports.join("estado").join(e.file_name())).unwrap(); }
+    let mut biblioteca = biblioteca_de_verdade(&raiz);
+    com_os_antigos(&raiz, Some(&steam), &mut biblioteca);
+    let mut prontos: Vec<Pronto> = biblioteca.into_iter().map(|jogo| {
         let e = edicoes.get(&jogo.id).cloned().unwrap_or_default();
         let ficha = preparo::preparar(&jogo, &e, &fontes);
         println!("{} | {} | {} | steam {} | {} min, {} | {} de {} conquistas | falta {:?}", jogo.id, jogo.titulo, ficha.ficha.nome, ficha.ficha.steam, jogo.minutos, jogo.ultimo,
             ficha.conquistas.iter().filter(|c| c.obtida.is_some()).count(), ficha.conquistas.len(), preparo::falta(&ficha));
         Pronto { jogo, ficha: Arc::new(ficha), escolhidas: e.artes.keys().cloned().collect() }
     }).collect();
+    com_xbox(&raiz, &mut prontos);
+    let _ = std::fs::remove_dir_all(&ports);
+    for x in &prontos { println!("tempo com o do Xbox: {} | {} min", x.ficha.ficha.nome, x.jogo.minutos); }
     let lugar = Lugar { steam: &steam, raiz: &raiz, shell: &shell };
     let (mut somas, livro) = (plano::Somas::default(), Livro::ler(&raiz));
     let p = plano::planejar(&lugar, &prontos, &livro, &mut somas, oque == "desfazer");

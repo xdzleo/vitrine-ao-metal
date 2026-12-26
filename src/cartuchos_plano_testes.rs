@@ -256,6 +256,50 @@ fn o_atalho_antigo_do_matrix_vira_este_e_volta_a_ser_o_de_antes() {
 }
 
 #[test]
+fn o_atalho_antigo_fora_da_biblioteca_ganha_a_ficha_e_abre_como_antes() {
+    let mut m = Mentira::nova("soficha", true);
+    let exe = m.dir.join("Recomp").join("burst.exe");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, "x").unwrap();
+    let exe = exe.display().to_string();
+    let appid = 0x9abc_0001u32;
+    let sumido = com(0x9abc_0002, "Sumiu", r"C:\nao\existe.exe", Some("Tungsten"));
+    let da_pessoa = com(0x9abc_0003, "Dela", &std::env::current_exe().unwrap().display().to_string(), None);
+    m.por_atalhos(vec![com(appid, "Burst Limit (Burst Limit Recompiled)", &exe, Some("Tungsten")), sumido, da_pessoa]);
+    let antes = std::fs::read(m.vdf()).unwrap();
+
+    let achados = dos_atalhos_antigos(&m.steam, &Livro::ler(&m.raiz));
+    assert_eq!(achados.len(), 1, "{achados:?}");
+    assert_eq!((achados[0].titulo.as_str(), achados[0].alvo.as_str(), achados[0].so_ficha), ("Burst Limit (Burst Limit Recompiled)", exe.as_str(), true));
+    let mut x = m.com_conquistas(m.pronto("Burst Limit", 0));
+    let de = pasta_do_jogo(&m.raiz, &x.jogo.id);
+    x.jogo = achados[0].clone();
+    std::fs::rename(de, pasta_do_jogo(&m.raiz, &x.jogo.id)).unwrap();
+    m.levar(&[x.clone()]);
+    let e = m.atalhos();
+    assert_eq!(e.len(), 3);
+    assert_eq!((texto(&e[0], "AppName"), texto(&e[0], "Exe"), texto(&e[0], "LaunchOptions")), ("Burst Limit", format!("\"{exe}\"").as_str(), ""));
+    assert_eq!(m.dado("library_metadata.json")[appid.to_string()]["title"], "Burst Limit");
+    assert!(m.dado(&format!("packs/m{}.json", x.jogo.id)).is_object(), "com as conquistas");
+    // O nome limpo não muda quem ele é na volta seguinte.
+    assert_eq!(dos_atalhos_antigos(&m.steam, &Livro::ler(&m.raiz)), achados);
+    assert_eq!(Livro::ler(&m.raiz).nome_antigo(&x.jogo.id).as_deref(), Some("Burst Limit (Burst Limit Recompiled)"));
+    // Voltou à biblioteca: passa a abrir pelo Matrix; saiu de novo: abre direto outra vez.
+    let mut de_volta = x.clone();
+    de_volta.jogo.so_ficha = false;
+    m.levar(&[de_volta]);
+    assert!(texto(&m.atalhos()[0], "LaunchOptions").starts_with("--jogo "));
+    m.levar(&[x.clone()]);
+    assert_eq!(texto(&m.atalhos()[0], "Exe"), format!("\"{exe}\""));
+    m.desfazer();
+    assert_eq!(std::fs::read(m.vdf()).unwrap(), antes);
+    // Sem o atalho, nenhum é criado.
+    m.por_atalhos(Vec::new());
+    m.levar(&[x]);
+    assert!(m.atalhos().is_empty());
+}
+
+#[test]
 fn nativo_sem_logo_perde_o_logo_que_o_matrix_pos() {
     let mut m = Mentira::nova("semlogo", true);
     let mut x = m.pronto("AOT 2", 601050);
@@ -350,6 +394,64 @@ fn sem_o_plugin_vao_os_atalhos_e_as_artes() {
     std::fs::write(plugin::pasta_do_plugin(&m.steam).join("plugin.json"), "{}").unwrap();
     m.levar(&[x]);
     assert_eq!(m.dado("steam_store.json")["mappings"].as_object().unwrap().len(), 1);
+}
+
+#[test]
+fn icone_que_chega_depois_muda_o_texto_do_pacote() {
+    let mut m = Mentira::nova("icone", true);
+    let j = m.com_conquistas(m.pronto("Hades", 1145360));
+    m.levar(std::slice::from_ref(&j));
+    let arquivo = format!("packs/m{}.json", j.jogo.id);
+    let antes = m.dado(&arquivo);
+    std::fs::write(pasta_do_jogo(&m.raiz, &j.jogo.id).join("conquistas/cabc1.png"), "um ícone bem maior").unwrap();
+    m.levar(&[j]);
+    let depois = m.dado(&arquivo);
+    assert_eq!(antes["achievements"], depois["achievements"]);
+    assert_ne!(antes["exe"], depois["exe"], "é pelo texto que o plugin sabe que o pacote mudou");
+    let campos: Vec<&String> = depois.as_object().unwrap().keys().collect();
+    assert!(campos.iter().all(|c| ["id", "exe", "files", "achievements", "icons"].contains(&c.as_str())), "um campo a mais e o plugin recusa o pacote: {campos:?}");
+}
+
+#[test]
+fn a_lista_que_o_plugin_guardou_e_esquecida_quando_o_pacote_muda() {
+    assert_eq!(revisao(b"abc"), "0b885c8b");
+    let mut m = Mentira::nova("guardada", true);
+    let j = m.com_conquistas(m.pronto("Hades", 1145360));
+    m.levar(std::slice::from_ref(&j));
+    let chave = format!("pack_m{}", j.jogo.id);
+    let texto = std::fs::read(plugin::pasta_dos_dados(&m.steam).join(format!("packs/m{}.json", j.jogo.id))).unwrap();
+    // Como o plugin grava: a nossa, a de um pacote da pessoa e a de um jogo da Steam.
+    let guardadas = json!({ "version": 2,
+        "schemas": { &chave: { "icons": 3, "pack_rev": revisao(&texto) }, "pack_dela": { "pack_rev": "1" }, "620": { "total": 5 } },
+        "shortcuts": { "11": { "unlocks": { "cabc1": { "unlocked_time": 5 } }, "source": "pack", "schema_appid": &chave }, "12": { "unlocks": {}, "source": "pack", "schema_appid": "pack_dela" }, "13": { "unlocks": [], "schema_appid": 620 } } });
+    m.por_dado("achievements.json", guardadas.clone());
+    m.levar(std::slice::from_ref(&j));
+    assert_eq!(m.dado("achievements.json"), guardadas, "nada mudou: a lista dele serve");
+
+    std::fs::write(pasta_do_jogo(&m.raiz, &j.jogo.id).join("conquistas/cabc1.png"), "a imagem do Xbox").unwrap();
+    m.levar(&[j]);
+    let depois = m.dado("achievements.json");
+    assert_eq!(depois["schemas"], json!({ "pack_dela": { "pack_rev": "1" }, "620": { "total": 5 } }));
+    assert_eq!(depois["shortcuts"]["11"], json!({ "unlocks": { "cabc1": { "unlocked_time": 5 } } }), "solto da lista, com o que foi obtido");
+    assert_eq!((&depois["shortcuts"]["12"], &depois["shortcuts"]["13"]), (&guardadas["shortcuts"]["12"], &guardadas["shortcuts"]["13"]));
+
+    m.por_dado("achievements.json", guardadas);
+    m.desfazer();
+    let fim = m.dado("achievements.json");
+    assert_eq!(fim["schemas"], depois["schemas"]);
+    assert_eq!(fim["shortcuts"].as_object().unwrap().keys().collect::<Vec<_>>(), ["12", "13"], "só a do nosso sai");
+}
+
+#[test]
+fn da_loja_com_conquistas_fica_com_a_linha_delas() {
+    let mut m = Mentira::nova("linha22", true);
+    let jogos = [m.com_conquistas(m.pronto("Hades", 1145360)), m.pronto("Teeworlds", 380840)];
+    m.levar(&jogos);
+    let fichas = m.dado("library_metadata.json");
+    let da = |i: usize| &fichas[numero_novo(&jogos[i].jogo.id, &HashSet::new()).to_string()];
+    assert_eq!((&da(0)["custom_override"], &da(0)["steam_appid"]), (&json!(true), &json!(1145360)), "senão o plugin a troca por uma sem a 22");
+    assert!(da(0)["store_category_ids"].as_array().unwrap().contains(&json!(22)));
+    assert_eq!(da(1)["custom_override"], false, "sem conquistas, segue a loja");
 }
 
 #[test]

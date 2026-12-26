@@ -1218,6 +1218,9 @@ fn linha_da_conta() -> Row {
 /// `emulators.json`.
 static INSTALANDO: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// O emulador que abre este alvo e ainda não está pronto. `None`: pronto, ou não é de emulador.
+pub fn falta_o_emulador(alvo: &str) -> Option<System> { system_of(alvo).filter(|s| !Config::load().ready(*s)) }
+
 /// Um download terminou com uma ROM: deixa o emulador dela instalado e configurado.
 /// Devolve o recado final ("" quando a pasta não tem ROM).
 pub fn garantir(pasta: &Path, aviso: &dyn Fn(String)) -> Result<String, String> {

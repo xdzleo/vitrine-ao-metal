@@ -4378,6 +4378,8 @@ unsafe fn run() -> windows::core::Result<()> {
     };
     /* O JOGO PEDIDO PELO ATALHO DA STEAM (ver `cartuchos_abrir`), à espera de aparecer na
      * biblioteca: o clique pode ter sido o que abriu o Matrix, com a lista ainda chegando. */
+    // O pedido da Steam que espera o emulador ficar pronto: número, alvo, desde quando, última olhada.
+    let mut atalho_sem_emulador: Option<(String, String, std::time::Instant, std::time::Instant)> = None;
     let mut jogo_do_atalho: Option<(String, std::time::Instant)> = if sample_library || shot.is_some() { None } else { cartuchos_abrir::recolher(&raiz_vitrine).map(|id| (id, std::time::Instant::now())) };
     let mut atalho_olhado = std::time::Instant::now();
     let mut atalho_abrindo: Option<(String, std::time::Instant)> = None;
@@ -9021,6 +9023,19 @@ unsafe fn run() -> windows::core::Result<()> {
         /* O ATALHO DA STEAM ENTRA PELA MESMA PORTA. O número só acha jogo que já está na
          * biblioteca; o que não aparecer em dois minutos é recusado, e a Steam para de esperar. */
         let id_aberto = active_game.as_ref().map(|g| cartuchos_abrir::id_do_alvo(&g.target));
+        /* O JOGO PEDIDO ESPERAVA O EMULADOR, que o primeiro clique mandou instalar: pronto ele, o
+         * jogo abre sozinho. Quem veio da Steam não está olhando o Matrix para clicar de novo. */
+        if let Some((id, alvo, desde, olhado)) = atalho_sem_emulador.as_mut() {
+            if id_aberto.is_some() || jogo_do_atalho.is_some() || desde.elapsed() > std::time::Duration::from_secs(600) {
+                atalho_sem_emulador = None;
+            } else if olhado.elapsed() >= std::time::Duration::from_secs(1) {
+                *olhado = std::time::Instant::now();
+                if emulators::falta_o_emulador(alvo).is_none() {
+                    jogo_do_atalho = Some((std::mem::take(id), std::time::Instant::now()));
+                    atalho_sem_emulador = None;
+                }
+            }
+        }
         if let Some((id, desde)) = jogo_do_atalho.clone() {
             if id_aberto.as_ref() == Some(&id) {
                 jogo_do_atalho = None;
@@ -9033,7 +9048,9 @@ unsafe fn run() -> windows::core::Result<()> {
                     jogo_do_celular = Some(i);
                     ui.status = format!("Abrindo {}, pedido pela Steam", lib.title(i));
                     jogo_do_atalho = None;
-                    atalho_abrindo = Some((id, std::time::Instant::now()));
+                    let agora = std::time::Instant::now();
+                    if emulators::falta_o_emulador(lib.target(i)).is_some() { atalho_sem_emulador = Some((id, lib.target(i).to_owned(), agora, agora)); }
+                    else { atalho_abrindo = Some((id, agora)); }
                 } else if desde.elapsed() > std::time::Duration::from_secs(120) {
                     jogo_do_atalho = None;
                     cartuchos_abrir::dizer(&raiz_vitrine, Some((&id, cartuchos_abrir::Situacao::Recusado)));
@@ -16076,7 +16093,7 @@ fn jogos_para_steam(lib: &library::Library, ui: &layout::UiState) -> Vec<cartuch
             minutos: lib.minutes[g],
             ultimo: lib.last_played[g],
             vezes: jogado.map_or(0, |p| p.sessions),
-            port: lib.source[g] == library::Source::Recomp,
+            port: lib.source[g] == library::Source::Recomp, so_ficha: false,
         }
     }).collect();
     v.sort_by(|a, b| a.id.cmp(&b.id));
