@@ -190,7 +190,7 @@ Xbox, PlayStation e Switch Pro. Os ícones na tela acompanham o seu.
 
 ## 📖 Saiba mais
 
-🆕 [Novidades da 3.2.1](docs/RELEASE-3.2.1.md) · 🛟 [Recuperação](docs/RECUPERACAO.md) ·
+🆕 [Novidades da 3.2.2](docs/RELEASE-3.2.2.md) · 🛟 [Recuperação](docs/RECUPERACAO.md) ·
 📥 [Downloads e clássicos](docs/DOWNLOADS-CLASSICOS.md) · 📦 [Extração e repacks](docs/HATCHZIP-E-REPACKS.md) ·
 👥 [Duas telas](docs/DUAS-TELAS.md) · 🎨 [O visual](DESIGN.md) · 🔧 [Compilar e medir](docs/DESENVOLVIMENTO.md)
 
