@@ -50,12 +50,13 @@ pub enum System {
     WonderSwan,
     WonderSwanColor,
     ThreeDo,
+    Psp,
 }
 impl System {
     /// Os de emulador próprio. Os outros são do RetroArch.
     pub const STANDALONE: [Self; 6] = [Self::Ps1, Self::Ps2, Self::Ps3, Self::Xbox360, Self::Switch, Self::Switch2];
     /// O Switch 2 vem antes do Switch: a pasta dele decide antes da extensão comum.
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::Ps1, Self::Ps2, Self::Ps3, Self::Xbox360, Self::Switch2, Self::Switch,
         Self::Atari2600, Self::Atari7800, Self::Lynx, Self::Jaguar, Self::Coleco, Self::Intellivision,
         Self::Nes, Self::Fds, Self::Snes, Self::N64, Self::VirtualBoy,
@@ -63,7 +64,7 @@ impl System {
         Self::Sg1000, Self::MasterSystem, Self::GameGear, Self::Genesis, Self::Sega32x,
         Self::SegaCd, Self::Saturn, Self::Dreamcast,
         Self::PcEngine, Self::PcEngineCd, Self::NeoGeoPocket, Self::NeoGeoPocketColor,
-        Self::WonderSwan, Self::WonderSwanColor, Self::ThreeDo,
+        Self::WonderSwan, Self::WonderSwanColor, Self::ThreeDo, Self::Psp,
     ];
     pub fn is_retro(self) -> bool {
         crate::retro::info(self).is_some()
@@ -106,6 +107,7 @@ impl System {
             Self::WonderSwan => "WonderSwan",
             Self::WonderSwanColor => "WonderSwan Color",
             Self::ThreeDo => "3DO",
+            Self::Psp => "PSP",
         }
     }
     pub fn emulator(self) -> &'static str {
@@ -300,15 +302,13 @@ fn start_with(uri: &str, config: &Config) -> Result<windows::Win32::Foundation::
     let game = decode(uri)?;
     let (executable, roots) = if game.system.is_retro() {
         if !config.ready(game.system) {
-            return Err("Baixe o RetroArch em Configurações > Emuladores".into());
+            return Err(preparar_ao_fundo(game.system, &game.rom));
         }
         (config.retroarch.clone(), Vec::new())
     } else {
-        let setup = config
-            .setups
-            .iter()
-            .find(|s| s.system == game.system)
-            .ok_or("Configure o emulador em Configurações > Emuladores")?;
+        let Some(setup) = config.setups.iter().find(|s| s.system == game.system && s.executable.is_file()) else {
+            return Err(preparar_ao_fundo(game.system, &game.rom));
+        };
         if profile(&setup.executable) != Some(game.system) {
             return Err(
                 "Executável do emulador indisponível. Confira as configurações de Emuladores.".into(),
@@ -446,7 +446,9 @@ fn is_rom(system: System, path: &Path, explicit: bool) -> bool {
             // Os primeiros jogos de PS2 saíram em CD: num CHD, só a pasta diz.
             "chd" => match chd_kind(path) {
                 Some(Chd::Cd) => explicit || crate::retro::hint_ps2(path),
-                k => k.map_or(explicit, |k| k == Chd::Dvd),
+                // O UMD do PSP também é "DVD" no CHD: ia para o PCSX2, que não o abre.
+                Some(Chd::Dvd) => !e_psp(path),
+                k => k.is_none() && explicit,
             },
             // PS2 em CD: o PCSX2 abre o .bin, e não o .cue.
             "bin" | "img" => playstation_do_disco(path) == Some(System::Ps2),
@@ -551,6 +553,7 @@ fn is_rom(system: System, path: &Path, explicit: bool) -> bool {
                 (System::SegaCd | System::Saturn | System::ThreeDo | System::PcEngineCd, "chd") => {
                     chd_kind(path) == Some(Chd::Cd) && path_hint(path) == Some(retro)
                 }
+                (System::Psp, "iso" | "cso" | "chd" | "pbp") => e_psp(path),
                 (System::Dreamcast, "chd") => {
                     chd_kind(path) == Some(Chd::Gd)
                         || (chd_kind(path) == Some(Chd::Cd) && path_hint(path) == Some(retro))
@@ -632,6 +635,43 @@ fn pbp_de_ps1(path: &Path) -> Option<bool> {
     f.seek(SeekFrom::Start(u32::from_le_bytes(cabeca[36..40].try_into().ok()?) as u64)).ok()?;
     let mut marca = [0u8; 12];
     Some(f.read_exact(&mut marca).is_ok() && (marca.starts_with(b"PSISOIMG") || marca.starts_with(b"PSTITLEIMG")))
+}
+
+/// É um disco (ou um jogo da loja) de PSP? O volume do disco diz "PSP GAME".
+fn e_psp(path: &Path) -> bool {
+    let volume = match path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase().as_str() {
+        "pbp" => return pbp_de_ps1(path) == Some(false),
+        "cso" => cso_volume(path),
+        "chd" => (chd_kind(path) == Some(Chd::Dvd)).then(|| chd_volume(path)).flatten(),
+        _ => iso_volume(path),
+    };
+    volume.is_some_and(|v| v.starts_with(b"PSP GAME"))
+}
+
+/// O setor 16 de um ISO 9660, a partir do identificador de sistema.
+fn volume_do_setor(setor: &[u8]) -> Option<Vec<u8>> {
+    (setor.get(1..6)? == b"CD001").then(|| setor[8..].iter().take(32).copied().collect())
+}
+
+fn iso_volume(path: &Path) -> Option<Vec<u8>> {
+    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(SeekFrom::Start(16 * 2048)).ok()?;
+    let mut setor = [0u8; 40];
+    f.read_exact(&mut setor).ok()?;
+    volume_do_setor(&setor)
+}
+
+/// O mesmo num `.chd` de DVD, que é comprimido em blocos.
+fn chd_volume(path: &Path) -> Option<Vec<u8>> {
+    let mut disco = chd::Chd::open(std::io::BufReader::new(std::fs::File::open(path).ok()?), None).ok()?;
+    let bloco = disco.header().hunk_size() as usize;
+    if !(2048..=1 << 24).contains(&bloco) {
+        return None;
+    }
+    let onde = 16 * 2048;
+    let (mut cru, mut dados) = (Vec::new(), disco.get_hunksized_buffer());
+    disco.hunk((onde / bloco) as u32).ok()?.read_hunk_in(&mut cru, &mut dados).ok()?;
+    volume_do_setor(dados.get(onde % bloco..)?)
 }
 
 /// O volume dentro de um `.cso`, a partir do identificador de sistema.
@@ -870,6 +910,23 @@ pub fn has_rom(folder: &Path) -> Option<System> {
     found
 }
 
+/// O nome que aparece na tela. O de dentro do alvo (`game_name`) não muda nunca: é por ele que
+/// o tempo jogado e os favoritos acham o jogo.
+fn nome_na_tela(game: &Game) -> String {
+    /* O jogo baixado do Xbox 360 é um arquivo de nome "85475918A997C237F3B3": o nome de verdade
+     * está no cabeçalho dele. */
+    if game.system == System::Xbox360 && game.rom.extension().is_none() {
+        let mut nome = [0u8; 0x80];
+        let lido = std::fs::File::open(&game.rom).and_then(|mut f| { f.seek(SeekFrom::Start(0x411))?; f.read_exact(&mut nome) });
+        if lido.is_ok() {
+            let letras: Vec<u16> = nome.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).take_while(|&c| c != 0).collect();
+            let nome = String::from_utf16_lossy(&letras).trim().to_string();
+            if !nome.is_empty() && !nome.contains(char::REPLACEMENT_CHARACTER) { return nome; }
+        }
+    }
+    crate::download::sem_porcento(&game.name)
+}
+
 /// O nome do jogo: o da pasta quando o arquivo é genérico (default.xex, EBOOT.BIN).
 fn game_name(path: &Path) -> String {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -918,7 +975,47 @@ fn chave(p: &Path) -> String {
     sem_verbatim(p).to_string_lossy().replace('/', "\\").to_ascii_lowercase()
 }
 
-pub fn scan(config: &Config) -> Vec<Game> {
+/// As pastas de jogo de uma raiz de downloads com este estado no `vitrine.jogo`.
+fn marcadas(raiz: &Path, estado: &str) -> Vec<PathBuf> {
+    let linha = format!("estado={estado}");
+    std::fs::read_dir(raiz).into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| std::fs::read(p.join("vitrine.jogo")).is_ok_and(|b| String::from_utf8_lossy(&b).lines().any(|l| l.trim() == linha)))
+        .collect()
+}
+
+/// Há jogo de console baixado que não está na lista guardada? As versões anteriores deixavam de
+/// fora o de console sem emulador pronto, e o de PSP elas nem conheciam: o ISO dele ficou
+/// marcado como instalador de PC, e aqui a marca é corrigida.
+pub fn faltando() -> bool {
+    let lista: Vec<Game> = read_json(&directory().join("classics.json"));
+    let listados: Vec<String> = lista.iter().map(|g| chave(&g.rom)).collect();
+    let mut falta = false;
+    for raiz in downloads_roots() {
+        for estado in ["instalar", "arquivos"] {
+            for pasta in marcadas(&raiz, estado) {
+                let de_psp = std::fs::read_dir(&pasta).into_iter().flatten().flatten().any(|e| is_rom(System::Psp, &e.path(), false));
+                if !de_psp || crate::download::varrer_pasta(&pasta).1 != "classico" { continue; }
+                let marca = pasta.join("vitrine.jogo");
+                let Ok(texto) = std::fs::read_to_string(&marca) else { continue };
+                let novo: Vec<String> = texto.lines().map(|l| match l.split_once('=') {
+                    Some(("alvo", _)) => format!("alvo={}", pasta.display()),
+                    Some(("estado", _)) => "estado=classico".into(),
+                    _ => l.to_string(),
+                }).collect();
+                let _ = crate::update_store::atomic(&marca, (novo.join("\n") + "\n").as_bytes());
+            }
+        }
+        falta |= marcadas(&raiz, "classico").iter().any(|pasta| {
+            let dela = format!("{}\\", chave(pasta));
+            !listados.iter().any(|r| r.starts_with(&dela)) && has_rom(pasta).is_some()
+        });
+    }
+    falta
+}
+
+pub fn scan(config: &Config) -> Vec<Game> { scan_em(config, downloads_roots()) }
+
+fn scan_em(config: &Config, baixados: Vec<PathBuf>) -> Vec<Game> {
     /* CADA PASTA É PERCORRIDA UMA VEZ, testando os consoles dela: a pasta de
      * downloads vale para todo console pronto (35 passadas por ela seria
      * ler o disco 35 vezes). Lá dentro a regra é a estrita (`explicit =
@@ -930,15 +1027,22 @@ pub fn scan(config: &Config) -> Vec<Game> {
         }
     }
     // A pasta de downloads de agora e as de antes da troca: a ROM baixada ontem continua aqui.
-    for downloads in downloads_roots() {
+    for downloads in baixados {
         let ready: Vec<System> = System::ALL
             .into_iter()
             .filter(|&s| config.ready(s))
             .filter(|&s| !config.setups.iter().any(|x| x.system == s && x.roots.iter().any(|r| chave(r) == chave(&downloads))))
             .collect();
+        /* O JOGO BAIXADO APARECE MESMO SEM O EMULADOR DELE: só o console pronto era procurado,
+         * e quando o emulador não instalava (ou a pessoa fechava no meio) o jogo sumia, sem
+         * aviso. Só nas pastas que o download já marcou como jogo de console: nas outras há
+         * arquivo de PC que parece ROM. Abrir um deles instala o emulador (`start_with`). */
+        let faltam: Vec<System> = System::ALL.into_iter().filter(|&s| !config.ready(s)).collect();
+        let marcadas = if faltam.is_empty() { Vec::new() } else { marcadas(&downloads, "classico") };
         if !ready.is_empty() {
             plan.push((downloads, false, ready));
         }
+        plan.extend(marcadas.into_iter().map(|p| (p, false, faltam.clone())));
     }
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -985,7 +1089,7 @@ fn installed(games: Vec<Game>) -> Vec<crate::installed::Game> {
             let cover_url = crate::classic_art::key(&game);
             crate::installed::Game {
             target: target(&game),
-            name: game.name,
+            name: nome_na_tela(&game),
             app_id: 0,
             cover_url,
             store: crate::installed::Store::Classics,
@@ -1105,14 +1209,24 @@ static INSTALANDO: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Um download terminou com uma ROM: deixa o emulador dela instalado e configurado.
 /// Devolve o recado final ("" quando a pasta não tem ROM).
 pub fn garantir(pasta: &Path, aviso: &dyn Fn(String)) -> Result<String, String> {
-    let Some(system) = has_rom(pasta) else { return Ok(String::new()) };
+    match has_rom(pasta) { Some(system) => garantir_de(system, aviso), None => Ok(String::new()) }
+}
+
+fn garantir_de(system: System, aviso: &dyn Fn(String)) -> Result<String, String> {
     let _uma = INSTALANDO.lock().unwrap_or_else(|e| e.into_inner());
     let mut config = Config::load();
     let mut lembrete = String::new();
     if !config.ready(system) {
         aviso(format!("Preparando o {} para o jogo de {}…", system.emulator(), system.label()));
-        if system.is_retro() {
+        if system.is_retro() && config.retroarch.is_file() {
+            // O RetroArch já está aí: falta só o núcleo deste console.
+            crate::emu_baixar::instalar_nucleo(system, &config.retroarch, aviso)?;
+        } else if system.is_retro() {
             config.retroarch = crate::emu_baixar::instalar_retroarch(aviso)?;
+            if !config.ready(system) {
+                config.save()?;
+                return Err(format!("O núcleo do {} não veio: tente abrir o jogo de novo.", system.label()));
+            }
         } else {
             let exe = crate::emu_baixar::instalar(system, aviso)?;
             config.setup(system).executable = exe;
@@ -1126,6 +1240,26 @@ pub fn garantir(pasta: &Path, aviso: &dyn Fn(String)) -> Result<String, String> 
     // Nos retrô a BIOS é só um lembrete: há núcleos que abrem sem ela.
     let falta = if system.is_retro() { crate::retro::missing_bios(system, &config.retroarch) } else { falta_para_abrir(system, &config) };
     Ok(if falta.is_empty() { format!("Jogo de {} pronto nos Clássicos.{lembrete}", system.label()) } else { falta })
+}
+
+/// Alguém abriu um jogo sem o emulador dele pronto: instala ao fundo, e a notificação diz
+/// quando dá para jogar.
+fn preparar_ao_fundo(system: System, rom: &Path) -> String {
+    static ANDANDO: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let (nome, rom) = (system.emulator(), rom.to_path_buf());
+    let recado = format!("Preparando o {nome} para os jogos de {}. O Matrix avisa quando der para jogar.", system.label());
+    let mut andando = ANDANDO.lock().unwrap_or_else(|e| e.into_inner());
+    if andando.contains(&nome) {
+        return recado;
+    }
+    andando.push(nome);
+    let iniciou = std::thread::Builder::new().name("matrix-emulador".into()).spawn(move || {
+        let fim = garantir_de(system, &|_| {}).unwrap_or_else(|e| format!("{}: {e}", rom.file_stem().unwrap_or_default().to_string_lossy()));
+        ANDANDO.lock().unwrap_or_else(|e| e.into_inner()).retain(|n| *n != nome);
+        crate::notificacoes::de_jogo("Clássicos", &fim);
+    });
+    if iniciou.is_err() { andando.retain(|n| *n != nome); }
+    recado
 }
 
 /// O que falta para um jogo deste console abrir (a BIOS, as chaves), já como frase.
@@ -1757,7 +1891,7 @@ mod tests {
             retroarch: PathBuf::new(),
             setups: vec![Setup { system: System::Xbox360, executable: PathBuf::new(), roots: vec![dir.clone(), verbatim] }],
         };
-        assert_eq!(scan(&config).len(), 1);
+        assert_eq!(scan_em(&config, Vec::new()).len(), 1);
         // Discos de um .m3u escritos com `.\` não viram cartões soltos.
         std::fs::write(dir.join("Disco/Jogo (Disco 1).cue"), b"FILE \"x.bin\" BINARY").unwrap();
         std::fs::write(dir.join("Disco/Jogo.m3u"), b".\\Jogo (Disco 1).cue\r\n").unwrap();
@@ -1765,7 +1899,7 @@ mod tests {
             retroarch: PathBuf::new(),
             setups: vec![Setup { system: System::Ps1, executable: PathBuf::new(), roots: vec![dir.join("Disco")] }],
         };
-        let jogos: Vec<String> = scan(&ps1).into_iter().map(|g| g.name).collect();
+        let jogos: Vec<String> = scan_em(&ps1, Vec::new()).into_iter().map(|g| g.name).collect();
         assert_eq!(jogos, vec!["Jogo".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1907,6 +2041,67 @@ mod tests {
         jogos.sort();
         assert_eq!(jogos, ["Ps1 Crash.cue", "Ps1 Final.pbp", "Ps2 God Hand.cso", "Ps2 Ico.bin", "Saturn Panzer.m3u"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn iso_de_psp(caminho: &Path) {
+        let mut iso = vec![0u8; 17 * 2048];
+        iso[16 * 2048] = 1;
+        iso[16 * 2048 + 1..16 * 2048 + 6].copy_from_slice(b"CD001");
+        iso[16 * 2048 + 8..16 * 2048 + 40].copy_from_slice(b"PSP GAME                        ");
+        std::fs::write(caminho, iso).unwrap();
+    }
+
+    /// O defeito de verdade: o jogo terminava de baixar e sumia, porque o emulador do console
+    /// dele não estava instalado (ou porque o app nem conhecia o PSP).
+    #[test]
+    fn o_jogo_baixado_aparece_mesmo_sem_o_emulador() {
+        let raiz = std::env::temp_dir().join(format!("vitrine-some-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let pasta = |nome: &str, estado: &str| {
+            let p = raiz.join(nome);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("vitrine.jogo"), format!("titulo={nome}\nalvo={}\nestado={estado}\n", p.display())).unwrap();
+            p
+        };
+        let psp = pasta("Crash [1]", "classico");
+        iso_de_psp(&psp.join("Crash%20-%20Mind%20over%20Mutant.iso"));
+        assert_eq!(has_rom(&psp), Some(System::Psp));
+        assert_eq!(crate::download::varrer_pasta(&psp).1, "classico", "e não um instalador de PC");
+        let x360 = pasta("Budokai [2]", "classico").join("4E4D0856/00007000");
+        std::fs::create_dir_all(x360.join("85475918A997C237F3B3.data")).unwrap();
+        let mut god = vec![0u8; 0x2000];
+        god[..4].copy_from_slice(b"LIVE");
+        for (i, c) in "DBZ Budokai HD".encode_utf16().enumerate() { god[0x411 + i * 2..0x413 + i * 2].copy_from_slice(&c.to_be_bytes()); }
+        std::fs::write(x360.join("85475918A997C237F3B3"), god).unwrap();
+        // Numa pasta de jogo de PC, o que parece ROM continua de fora.
+        iso_de_psp(&pasta("Jogo de PC [3]", "jogavel").join("dados.iso"));
+        let jogos = scan_em(&Config::default(), vec![raiz.clone()]);
+        assert_eq!(jogos.iter().map(|g| g.system).collect::<Vec<_>>(), [System::Xbox360, System::Psp]);
+        let na_tela: Vec<String> = installed(jogos.clone()).into_iter().map(|g| g.name).collect();
+        assert_eq!(na_tela, ["DBZ Budokai HD", "Crash - Mind over Mutant"]);
+        // O alvo não muda com o nome da tela: é a chave do tempo jogado.
+        assert_eq!(decode(&target(&jogos[1])).unwrap().name, "Crash%20-%20Mind%20over%20Mutant");
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Só lê: o que a busca acha neste PC, com as pastas e os emuladores de verdade.
+    #[test]
+    #[ignore = "mostra os jogos desta máquina"]
+    fn jogos_desta_maquina() {
+        for g in installed(scan(&Config::load())) { println!("{} · {}", g.name, g.install_dir.display()); }
+    }
+
+    /// `VITRINE_CHD_PSP=<jogo.chd>`: um CHD de PSP de verdade.
+    #[test]
+    #[ignore = "precisa de um CHD de PSP"]
+    fn chd_de_psp_de_verdade() {
+        let p = PathBuf::from(std::env::var_os("VITRINE_CHD_PSP").unwrap());
+        let t = std::time::Instant::now();
+        println!("{:?} {:?}", chd_kind(&p), chd_volume(&p).map(|v| String::from_utf8_lossy(&v).into_owned()));
+        println!("{:?}", t.elapsed());
+        assert!(is_rom(System::Psp, &p, false));
+        assert!(!is_rom(System::Ps2, &p, false) && !is_rom(System::Ps2, &p, true));
+        assert_eq!(System::ALL.into_iter().filter(|&s| is_rom(s, &p, false)).collect::<Vec<_>>(), [System::Psp]);
     }
 
     #[test]

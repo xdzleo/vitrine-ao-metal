@@ -516,6 +516,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&raiz);
     }
 
+    /// O núcleo do PSP e os dados dele, do buildbot, numa pasta temporária.
+    #[test]
+    #[ignore = "baixa o núcleo do PSP de verdade"]
+    fn nucleo_do_psp_de_verdade() {
+        let raiz = std::env::temp_dir().join(format!("vitrine-psp-{}", std::process::id()));
+        std::fs::create_dir_all(&raiz).unwrap();
+        let exe = raiz.join("retroarch.exe");
+        std::fs::write(&exe, b"x").unwrap();
+        instalar_nucleo(System::Psp, &exe, &|m| println!("{m}")).unwrap();
+        assert!(crate::retro::core_path(&exe, "ppsspp").metadata().unwrap().len() > 1_000_000);
+        assert!(raiz.join("system/PPSSPP/ppge_atlas.zim").is_file());
+        assert!(crate::emulators::Config { setups: Vec::new(), retroarch: exe }.ready(System::Psp));
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
     /// Rede de verdade: `VITRINE_RETRO_REAL=1 LOCALAPPDATA=<pasta fora da Temp>`.
     #[test]
     #[ignore = "baixa o RetroArch, os núcleos e capas reais"]
@@ -700,8 +715,38 @@ pub fn instalar_retroarch(aviso: &dyn Fn(String)) -> Result<PathBuf, String> {
     Ok(exe)
 }
 
+/// Só o núcleo de um console, num RetroArch que já está instalado.
+pub fn instalar_nucleo(system: System, retroarch: &Path, aviso: &dyn Fn(String)) -> Result<(), String> {
+    let core = crate::retro::info(system).ok_or("este console não é do RetroArch")?.core;
+    let cores = retroarch.parent().ok_or("pasta do RetroArch inválida")?.join("cores");
+    std::fs::create_dir_all(&cores).map_err(|e| e.to_string())?;
+    aviso(format!("Baixando o núcleo do {}…", system.label()));
+    baixar_nucleo(core, &cores).map_err(|e| format!("RetroArch, {core}: {e}"))?;
+    if let Err(e) = crate::emu_config::preparar(system, retroarch) {
+        aviso(format!("Núcleo instalado, mas não deu para configurar: {e}"));
+    }
+    Ok(())
+}
+
+/// As fontes e os textos que o núcleo do PSP procura em `system\PPSSPP`, do mesmo buildbot.
+fn dados_do_psp(cores_dir: &Path) -> Result<(), String> {
+    let system = cores_dir.parent().ok_or("pasta do RetroArch inválida")?.join("system");
+    if system.join("PPSSPP").join("ppge_atlas.zim").is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&system).map_err(|e| e.to_string())?;
+    let pacote = system.join("PPSSPP.zip");
+    crate::download::baixar_uma_vez(&format!("{BUILDBOT}/assets/system/PPSSPP.zip"), &pacote, 0)?;
+    let fim = crate::hatch::extrair(&pacote, &system, &Arc::new(crate::hatch::Progresso::default()));
+    let _ = std::fs::remove_file(&pacote);
+    if fim == crate::hatch::Fim::Ok { Ok(()) } else { Err(fim.frase().to_string()) }
+}
+
 /// `<núcleo>_libretro.dll` do buildbot (a mais recente), direto em `cores`.
 fn baixar_nucleo(core: &str, cores_dir: &Path) -> Result<(), String> {
+    if core == "ppsspp" {
+        dados_do_psp(cores_dir)?;
+    }
     let zip_path = cores_dir.join(format!("{core}_libretro.dll.zip"));
     crate::download::baixar_uma_vez(
         &format!("{BUILDBOT}/nightly/windows/x86_64/latest/{core}_libretro.dll.zip"),

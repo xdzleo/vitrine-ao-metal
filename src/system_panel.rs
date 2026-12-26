@@ -125,6 +125,8 @@ pub enum Command {
     /// Um download terminou com uma ROM nesta pasta: o emulador dela é instalado e
     /// configurado, se ainda não há um, e os Clássicos são procurados de novo.
     ClassicoPronto(std::path::PathBuf),
+    /// Na abertura: o jogo de console já baixado que ficou fora da lista entra nela.
+    ClassicosPerdidos,
     /// Usuário e senha do RetroAchievements (a senha não fica guardada).
     RaLogin(String, zeroize::Zeroizing<String>),
 }
@@ -212,6 +214,18 @@ impl Service {
                             let recado=crate::emulators::garantir(&pasta,&|m|manda(Event::Emulador(m))).unwrap_or_else(|e|e);
                             if let Ok(games)=crate::emulators::rescan(){manda(Event::Classics(games,Snapshot::default()));}
                             if !recado.is_empty(){crate::notificacoes::de_jogo("Clássicos",&recado);manda(Event::Emulador(recado));}
+                        });
+                        continue;
+                    },
+                    Command::ClassicosPerdidos=>{
+                        let events=events.clone();
+                        let _=std::thread::Builder::new().name("matrix-classicos".into()).spawn(move||{
+                            crate::prioridade::abaixo_da_tela();
+                            if !crate::emulators::faltando(){return;}
+                            if let Ok(games)=crate::emulators::rescan(){
+                                let _=events.send(Event::Classics(games,Snapshot::default()));
+                                unsafe{let _=PostMessageW(HWND(hwnd as *mut _),WM_UPDATE,windows::Win32::Foundation::WPARAM(0),windows::Win32::Foundation::LPARAM(0));}
+                            }
                         });
                         continue;
                     },

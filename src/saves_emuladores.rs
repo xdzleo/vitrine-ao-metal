@@ -294,6 +294,20 @@ fn retroarch(u: &mut Unidade, game: &crate::emulators::Game, dir: &Path) {
         return;
     }
 
+    /* O PSP TEM UM CARTÃO: cada jogo grava pastas com o código dele em `PSP/SAVEDATA`, e a mesma
+     * partida pode ter várias. Vai o cartão inteiro, como no Dreamcast. */
+    if game.system == System::Psp {
+        u.compartilhada("psp-memoria", "PSP · cartão de memória");
+        // O RetroArch pode separar os saves por núcleo: vale a pasta que existe, ou a que ele vai criar.
+        let por_nucleo = saves.join(&nome_do_nucleo).join("PSP").join("SAVEDATA");
+        let junto = saves.join("PSP").join("SAVEDATA");
+        let separa = ini(&cfg, "", "sort_savefiles_enable").as_deref() == Some("true");
+        let base = if por_nucleo.is_dir() || (separa && !junto.is_dir()) { por_nucleo } else { junto };
+        u.arquivos = com_lugar("psp-saves", &base, &base);
+        u.bases.push(("psp-saves".into(), base));
+        return;
+    }
+
     let (estados, estados_no_jogo) = pasta_retro(&cfg, dir, &game.rom, "savestate_directory", "savestates_in_content_dir", "states");
     let mut nomes = vec![game.rom.file_stem().unwrap_or_default().to_string_lossy().to_string()];
     nomes.extend(de_dentro_do_zip(&game.rom));
@@ -430,6 +444,11 @@ pub(super) mod tests {
 
         escrever(&d.join("system/dc/vmu_save_A1.bin"), b"vmu");
         escrever(&d.join("system/dc/dc_boot.bin"), b"bios");
+        // O PSP tem um cartão só, com uma pasta por partida; o RetroArch pode pô-lo na pasta do núcleo.
+        std::fs::create_dir_all(d.join("saves/PSP/SAVEDATA/ULUS10323DATA00")).unwrap();
+        std::fs::write(d.join("saves/PSP/SAVEDATA/ULUS10323DATA00/PARAM.SFO"), b"x").unwrap();
+        let u = na_pasta(&g("Crash", System::Psp), &d.join("retroarch.exe"), &d, &[]).unwrap();
+        assert_eq!(u.arquivos.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(), ["psp-saves/ULUS10323DATA00/PARAM.SFO"]);
         let u = na_pasta(&g("Sonic Adventure", System::Dreamcast), &d.join("retroarch.exe"), &d, &[]).unwrap();
         assert_eq!((u.chave.as_str(), modelos(&u)), ("dreamcast-vmu", vec!["retroarch-system/dc/vmu_save_A1.bin"]), "a BIOS nunca vai para a nuvem");
         let _ = std::fs::remove_dir_all(&d);

@@ -2458,9 +2458,28 @@ async fn native_info(http: &reqwest::Client, uri: &str) -> Option<(String, u64)>
     (!name.is_empty() && size > 0).then(|| (name.to_string(), size))
 }
 
+/// "Crash%20-%20Mind%20over%20Mutant" vira "Crash - Mind over Mutant". O que não for um texto
+/// escrito assim volta igual ("100% Orange Juice").
+pub fn sem_porcento(nome: &str) -> String {
+    let b = nome.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let par = (b[i] == b'%').then(|| nome.get(i + 1..i + 3)).flatten().filter(|p| p.bytes().all(|c| c.is_ascii_hexdigit())).and_then(|p| u8::from_str_radix(p, 16).ok());
+        match par {
+            Some(v) => { out.push(v); i += 3; }
+            None => { out.push(b[i]); i += 1; }
+        }
+    }
+    String::from_utf8(out).ok().filter(|s| !s.chars().any(char::is_control)).unwrap_or_else(|| nome.to_string())
+}
+
 fn nome_de_uri(uri: &str, titulo: &str) -> String {
     let sem_consulta = uri.split(['?', '#']).next().unwrap_or(uri);
     let bruto = sem_consulta.rsplit('/').next().unwrap_or("");
+    // Só num endereço: o nome que um servidor informa já é o nome.
+    let decodificado = if uri.contains("://") { sem_porcento(bruto) } else { bruto.to_string() };
+    let bruto = decodificado.as_str();
     let candidato = if bruto.trim().is_empty() {
         titulo
     } else {
@@ -4214,6 +4233,10 @@ mod tests {
             nome_de_uri("https://x/Jogo.zip?token=abc&x=1", "T"),
             "Jogo.zip"
         );
+        assert_eq!(nome_de_uri("https://x/Dragon%20Ball%20Z%20%28Europe%2C%20Australia%29%20%28En%2CJa%2CFr%2CDe%2CEs%2CIt%29.zip", "T"), "Dragon Ball Z (Europe, Australia) (En,Ja,Fr,De,Es,It).zip");
+        assert_eq!(nome_de_uri("100%25.zip", "T"), "100%25.zip", "nome informado pelo servidor não é endereço");
+        assert_eq!(sem_porcento("100% Orange Juice"), "100% Orange Juice");
+        assert_eq!(sem_porcento("Pok%C3%A9mon"), "Pokémon");
         // URL terminada em barra não gera arquivo sem nome: cai no título.
         assert_eq!(nome_de_uri("https://x/pasta/", "Meu Jogo"), "Meu Jogo");
         // E nada de caractere proibido pelo Windows sobrevive.

@@ -31,6 +31,8 @@ lowlat-audio = { git = "https://github.com/nomi-san/lowlat", rev = "ba6de98ad941
 roxmltree = "0.21"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
 flate2 = "1"
+# O disco dentro de um `.chd` (só o volume dele): é o que separa um jogo de PSP de um de PS2.
+chd = "0.4"
 # A camada Xbox inteira: login por varredura de memoria, perfil, lista de
 # titulos, conquistas e tempo jogado. Biblioteca, nao servico: sem HTTP no meio.
 xau-core = { path = "vendor/xau-rs/crates/xau-core" }

@@ -56,6 +56,8 @@ pub fn info(system: System) -> Option<Retro> {
         WonderSwan => r("mednafen_wswan", &["ws"], "Bandai_-_WonderSwan", &[]),
         WonderSwanColor => r("mednafen_wswan", &["wsc"], "Bandai_-_WonderSwan_Color", &[]),
         ThreeDo => r("opera", &[], "The_3DO_Company_-_3DO", &[&["panafz10.bin", "panafz1.bin", "panafz10e-anvil.bin", "goldstar.bin", "sanyotry.bin"]]),
+        // Sem extensão própria: `.iso`, `.cso`, `.chd` e `.pbp` são também dos PlayStations (ver `is_rom`).
+        Psp => r("ppsspp", &[], "Sony_-_PlayStation_Portable", &[]),
         _ => None,
     }
 }
@@ -333,7 +335,7 @@ mod tests {
     #[test]
     fn every_retro_system_has_core_and_thumbnails() {
         let retro: Vec<System> = System::ALL.into_iter().filter(|s| info(*s).is_some()).collect();
-        assert_eq!(retro.len(), 30);
+        assert_eq!(retro.len(), 31);
         for s in retro {
             let r = info(s).unwrap();
             assert!(!r.core.is_empty() && !r.thumbnails.is_empty(), "{s:?}");

@@ -4162,6 +4162,7 @@ unsafe fn run() -> windows::core::Result<()> {
     jogo_sem_foco::querer_cedo(!std::env::args().any(|a| a == "--background-test" || a == "--console-test"));
     let sessions = game_session::Service::start();
     let system_panel=system_panel::Service::start(hwnd,console_test);
+    if !console_test && !background_test && !sample_library && shot.is_none() { let _=system_panel.send(system_panel::Command::ClassicosPerdidos); }
     // Só nasce quando a página abre: não pesa na abertura da Vitrine.
     let mut remote:Option<remote_play::Service>=None;
     let mut remote_last:Option<system_panel::Snapshot>=None;

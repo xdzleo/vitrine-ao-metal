@@ -526,7 +526,7 @@ pub fn key(game: &crate::emulators::Game) -> String {
      * - PS1 e PS2: libretro pelo nome da ROM;
      * - Switch: Nintendo e GameTDB pelo Title ID (ver `switch_cover`). */
     // `EBOOT.PBP` é o nome de todos: o do jogo é o da pasta.
-    let stem = game.rom.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let stem = crate::download::sem_porcento(&game.rom.file_stem().unwrap_or_default().to_string_lossy());
     let stem = if stem.eq_ignore_ascii_case("eboot") { game.name.clone() } else { stem };
     let mut any = Vec::new();
     match game.system {

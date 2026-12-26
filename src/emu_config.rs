@@ -61,6 +61,10 @@ impl Maquina {
         let pedido = match self.altura { 0..=800 => 100, 801..=1200 => 150, 1201..=1600 => 200, _ => 300 };
         pedido.min(match self.vram_mb { 0..=3500 => 100, 3501..=7500 => 150, 7501..=11500 => 200, _ => 300 })
     }
+    fn psp(self) -> String {
+        let vezes = self.vezes(272, if self.vram_mb > 3500 { 8 } else if self.vram_mb > 1500 { 4 } else { 2 });
+        format!("{}x{}", 480 * vezes, 272 * vezes)
+    }
     fn dreamcast(self) -> &'static str {
         match (self.altura, self.vram_mb) {
             (_, 0..=1500) | (0..=800, _) => "1280x960",
@@ -927,12 +931,13 @@ fn retroarch(o: &mut Obra, m: Maquina) -> Result<(), String> {
     }
     o.arquivo("retroarch.cfg", Formato::Plano, |a, e| aplicar(a, &v, e))?;
     let teto = if m.vram_mb > 3500 { 8 } else if m.vram_mb > 1500 { 4 } else { 2 };
-    let nucleos: [(&str, Vec<Ajuste>); 3] = [
+    let nucleos: [(&str, Vec<Ajuste>); 4] = [
         ("Mupen64Plus-Next", vec![
             padrao("", "mupen64plus-rdp-plugin", "gliden64", "gliden64"),
             padrao("", "mupen64plus-EnableNativeResFactor", "0", m.vezes(240, teto)),
         ]),
         ("Flycast", vec![padrao("", "reicast_internal_resolution", "640x480", m.dreamcast())]),
+        ("PPSSPP", vec![padrao("", "ppsspp_internal_resolution", "480x272", m.psp())]),
         ("Opera", vec![padrao("", "opera_high_resolution", "disabled", "enabled")]),
     ];
     for (nome, ajustes) in nucleos {
@@ -1070,6 +1075,21 @@ mod tests {
     }
     fn sessao() -> RaSession {
         RaSession { user: "Fulano".into(), token: "abcDEF1234567890".into() }
+    }
+
+    /// O PSP sai na altura da tela, só com um dos tamanhos que o núcleo aceita.
+    #[test]
+    fn o_psp_sai_na_resolucao_da_tela() {
+        let d = std::env::temp_dir().join(format!("vitrine-psp-opt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        preparar_em(System::Psp, &d, M, None).unwrap();
+        let opt = std::fs::read_to_string(d.join("config/PPSSPP/PPSSPP.opt")).unwrap();
+        assert!(opt.contains("ppsspp_internal_resolution = \"1920x1088\""), "{opt}");
+        std::fs::remove_dir_all(&d).unwrap();
+        for (altura, vram_mb, certo) in [(720, 1024, "960x544"), (1440, 8192, "2880x1632"), (2160, 24000, "3840x2176")] {
+            assert_eq!(Maquina { altura, vram_mb, ..M }.psp(), certo);
+        }
     }
 
     #[test]

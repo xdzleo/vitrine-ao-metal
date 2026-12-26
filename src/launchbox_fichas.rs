@@ -149,7 +149,7 @@ pub fn plataforma_do_codigo(codigo: &str) -> Option<&'static str> {
 
 /// Uma plataforma do LaunchBox que é um dos consoles da Biblioteca.
 pub fn e_de_console(plataforma: &str) -> bool {
-    const FORA_DOS_EMULADORES: [&str; 11] = ["PlayStation 4", "PlayStation 5", "PSP", "PS Vita", "Xbox", "Xbox One", "Wii", "Wii U", "GameCube", "Nintendo 3DS", "Arcade"];
+    const FORA_DOS_EMULADORES: [&str; 10] = ["PlayStation 4", "PlayStation 5", "PS Vita", "Xbox", "Xbox One", "Wii", "Wii U", "GameCube", "Nintendo 3DS", "Arcade"];
     crate::emulators::System::ALL.iter().map(|s| s.label()).chain(FORA_DOS_EMULADORES)
         .any(|nome| plataforma_do_codigo(nome) == Some(plataforma))
 }
