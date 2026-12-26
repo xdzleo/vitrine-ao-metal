@@ -164,7 +164,7 @@ pub fn desenhar(a: &Abrindo, list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, 
         list.shade(0.0, h * 0.42, w, h * 0.58, [0.0, 0.0, 0.0, 0.82 * o], 0.0);
         // Com a pergunta, o logotipo sobe para cima dela.
         let topo = a.escolha.as_ref().map(|e| e.linha(e.primeira() as f32, w, h)[1] - atlas.font(fonts.sub).line_height - 30.0 * s);
-        if topo.is_some() { list.shade(0.0, 0.0, w, h, [0.0, 0.0, 0.0, 0.55 * o], 0.0); }
+        if topo.is_some() { list.ramp(0.0, 0.0, w * 0.66, h, [0.0, 0.0, 0.0, 0.72 * o], [0.0, 0.0, 0.0, 0.0], 0.0); }
         let (x, pe) = (96.0 * s, topo.map_or(h - 176.0 * s, |t| t - 34.0 * s));
         let depois = o * suave((t - 0.12) / 0.40);
         let com_logo = a.appid != 0 && ui.logo_de == a.appid;
