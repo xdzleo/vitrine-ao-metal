@@ -35,6 +35,8 @@ pub struct Settings {
     pub pular_launcher: bool,
     /// O jogo aberto vai para o SSD na troca, em vez de fechar ("quick_resume=0" desliga). Ver `retomar`.
     pub quick_resume: bool,
+    /// Os jogos do Matrix na biblioteca da Steam ("cartuchos_steam=1" liga). Ver `cartuchos`.
+    pub cartuchos_steam: bool,
     /// Perguntar num cartão quando um programa novo pede a rede ("avisos_firewall=1" liga). De
     /// fábrica o Firewall bloqueia calado, sem nada na tela. Ver `aviso_firewall`.
     pub avisos_firewall: bool,
@@ -117,7 +119,7 @@ impl Default for Settings {
     fn default() -> Self {
         // O som vem ligado porque é o que um console faz. Quem não quiser
         // desliga uma vez e a escolha fica.
-        Self { bridge_auto:true, pular_launcher: true, quick_resume: true, avisos_firewall: false, sound: true, controller_icons: Default::default(), monitor: String::new(), games_follow: true, animations_always: false, easyfps: false, notificacao: String::new(), fullscreen_always: true, esconder_barra: true, barras_todas: true, controle_total: true, zona_morta: 0, teclado_opacidade: OPACIDADE_DE_FABRICA, games_background: false, steam_overlay_off: false, steam_bridge: false, aparelhos: Default::default(), abertura: true, celular: true, ordem_catalogo: Default::default(), ordem_biblioteca: String::new(), tema: String::new(), ps5_video: String::new(), ps5_video_som: false, ps5_barra: String::new(), ps5_revelar: false }
+        Self { bridge_auto:true, pular_launcher: true, quick_resume: true, cartuchos_steam: false, avisos_firewall: false, sound: true, controller_icons: Default::default(), monitor: String::new(), games_follow: true, animations_always: false, easyfps: false, notificacao: String::new(), fullscreen_always: true, esconder_barra: true, barras_todas: true, controle_total: true, zona_morta: 0, teclado_opacidade: OPACIDADE_DE_FABRICA, games_background: false, steam_overlay_off: false, steam_bridge: false, aparelhos: Default::default(), abertura: true, celular: true, ordem_catalogo: Default::default(), ordem_biblioteca: String::new(), tema: String::new(), ps5_video: String::new(), ps5_video_som: false, ps5_barra: String::new(), ps5_revelar: false }
     }
 }
 
@@ -128,6 +130,10 @@ pub fn path() -> PathBuf {
         .join("Vitrine")
         .join("preferencias.txt")
 }
+
+/// Esta escolha já foi gravada alguma vez? Uma versão que não a conhece a tira do arquivo.
+pub fn gravada(chave: &str) -> bool { std::fs::read_to_string(path()).is_ok_and(|t| tem_chave(&t, chave)) }
+fn tem_chave(texto: &str, chave: &str) -> bool { texto.lines().any(|l| l.split_once('=').is_some_and(|(k, _)| k.trim() == chave)) }
 
 /// Lê as preferências, ou os padrões.
 pub fn load() -> Settings {
@@ -148,6 +154,7 @@ fn parse(text: &str) -> Settings {
             continue;
         };
         if key.trim() == "assistente_apps" { out.bridge_auto = !matches!(value.trim(), "0" | "false" | "nao"); }
+        if key.trim() == "cartuchos_steam" { out.cartuchos_steam = matches!(value.trim(), "1" | "true" | "sim"); }
         if key.trim() == "quick_resume" { out.quick_resume = !matches!(value.trim(), "0" | "false" | "nao"); }
         if key.trim() == "avisos_firewall" { out.avisos_firewall = matches!(value.trim(), "1" | "sim" | "true"); }
         if key.trim() == "pular_launcher" { out.pular_launcher = !matches!(value.trim(), "0" | "false" | "nao"); }
@@ -200,7 +207,7 @@ pub fn save(settings: &Settings) {
 }
 
 fn serialize(settings: &Settings) -> String {
-    serialize_base(settings) + &format!("jogo_sem_foco={}\noverlay_steam={}\nconquistas_steam={}\nabertura={}\ncelular={}\ncatalogo={}\nbiblioteca={}\ntema={}\nps5_video={}\nps5_video_som={}\nps5_barra={}\nps5_revelar={}\nbarra_tarefas={}\nbarras_todas={}\ncontrole_total={}\nmouse_zona_morta={}\nteclado_opacidade={}\npular_launcher={}\nquick_resume={}\navisos_firewall={}\n", u8::from(settings.games_background), u8::from(!settings.steam_overlay_off), u8::from(settings.steam_bridge), u8::from(settings.abertura), u8::from(settings.celular), settings.ordem_catalogo, settings.ordem_biblioteca, settings.tema, settings.ps5_video, u8::from(settings.ps5_video_som), settings.ps5_barra, u8::from(settings.ps5_revelar), u8::from(settings.esconder_barra), u8::from(settings.barras_todas), u8::from(settings.controle_total), settings.zona_morta, settings.teclado_opacidade, u8::from(settings.pular_launcher), u8::from(settings.quick_resume), u8::from(settings.avisos_firewall)) + &settings.aparelhos.linhas()
+    serialize_base(settings) + &format!("jogo_sem_foco={}\noverlay_steam={}\nconquistas_steam={}\nabertura={}\ncelular={}\ncatalogo={}\nbiblioteca={}\ntema={}\nps5_video={}\nps5_video_som={}\nps5_barra={}\nps5_revelar={}\nbarra_tarefas={}\nbarras_todas={}\ncontrole_total={}\nmouse_zona_morta={}\nteclado_opacidade={}\npular_launcher={}\nquick_resume={}\navisos_firewall={}\ncartuchos_steam={}\n", u8::from(settings.games_background), u8::from(!settings.steam_overlay_off), u8::from(settings.steam_bridge), u8::from(settings.abertura), u8::from(settings.celular), settings.ordem_catalogo, settings.ordem_biblioteca, settings.tema, settings.ps5_video, u8::from(settings.ps5_video_som), settings.ps5_barra, u8::from(settings.ps5_revelar), u8::from(settings.esconder_barra), u8::from(settings.barras_todas), u8::from(settings.controle_total), settings.zona_morta, settings.teclado_opacidade, u8::from(settings.pular_launcher), u8::from(settings.quick_resume), u8::from(settings.avisos_firewall), u8::from(settings.cartuchos_steam)) + &settings.aparelhos.linhas()
 }
 
 fn serialize_base(settings: &Settings) -> String {
@@ -246,7 +253,7 @@ mod tests {
     #[test]
     fn a_volta_preserva_a_escolha() {
         for (n, preference) in [crate::controller_glyphs::Preference::Auto,crate::controller_glyphs::Preference::Xbox,crate::controller_glyphs::Preference::PlayStation].into_iter().enumerate() {
-            let original=Settings { sound:false,pular_launcher:n % 2 == 0,quick_resume:n % 2 == 1,avisos_firewall:n % 2 == 0,controller_icons:preference,bridge_auto:false,monitor:r"\\?\DISPLAY#SAM75CB#5&31df0dc&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),games_follow:false,animations_always:n % 2 == 0,easyfps:n % 2 == 1,notificacao:if n % 2 == 0 { "rune-neon".into() } else { "aurora".into() }, fullscreen_always: n % 2 == 1, esconder_barra: n % 2 == 0, barras_todas: n % 2 == 1, controle_total: n % 2 == 0, zona_morta: n as u8 * 15, teclado_opacidade: 100 - n as u8 * 25, games_background: n % 2 == 1, steam_overlay_off: n % 2 == 0, steam_bridge: n % 2 == 1, abertura: n % 2 == 1, celular: n % 2 == 0, ordem_catalogo: if n % 2 == 0 { "metacritic".into() } else { String::new() }, ordem_biblioteca: if n % 2 == 0 { "recentes".into() } else { String::new() }, tema: if n % 2 == 1 { "ps5ish".into() } else { String::new() }, ps5_video: if n % 2 == 1 { "micro".into() } else { "trailer".into() }, ps5_video_som: n % 2 == 0, ps5_barra: if n % 2 == 0 { "som,inicio;captura".into() } else { String::new() }, ps5_revelar: n % 2 == 1, aparelhos: { let mut e = Escolhas::default(); if n % 2 == 0 { e.0.insert("gi:ab".into(), "tv".into()); } e } };
+            let original=Settings { sound:false,pular_launcher:n % 2 == 0,quick_resume:n % 2 == 1,cartuchos_steam:n % 2 == 1,avisos_firewall:n % 2 == 0,controller_icons:preference,bridge_auto:false,monitor:r"\\?\DISPLAY#SAM75CB#5&31df0dc&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),games_follow:false,animations_always:n % 2 == 0,easyfps:n % 2 == 1,notificacao:if n % 2 == 0 { "rune-neon".into() } else { "aurora".into() }, fullscreen_always: n % 2 == 1, esconder_barra: n % 2 == 0, barras_todas: n % 2 == 1, controle_total: n % 2 == 0, zona_morta: n as u8 * 15, teclado_opacidade: 100 - n as u8 * 25, games_background: n % 2 == 1, steam_overlay_off: n % 2 == 0, steam_bridge: n % 2 == 1, abertura: n % 2 == 1, celular: n % 2 == 0, ordem_catalogo: if n % 2 == 0 { "metacritic".into() } else { String::new() }, ordem_biblioteca: if n % 2 == 0 { "recentes".into() } else { String::new() }, tema: if n % 2 == 1 { "ps5ish".into() } else { String::new() }, ps5_video: if n % 2 == 1 { "micro".into() } else { "trailer".into() }, ps5_video_som: n % 2 == 0, ps5_barra: if n % 2 == 0 { "som,inicio;captura".into() } else { String::new() }, ps5_revelar: n % 2 == 1, aparelhos: { let mut e = Escolhas::default(); if n % 2 == 0 { e.0.insert("gi:ab".into(), "tv".into()); } e } };
             assert_eq!(parse(&serialize(&original)),original);
         }
         assert!(!parse("som=1\n").animations_always, "sem a linha, segue o Windows");
@@ -254,5 +261,11 @@ mod tests {
         assert_eq!((parse("som=1\n").zona_morta, parse("mouse_zona_morta=x\n").zona_morta, parse("mouse_zona_morta=99\n").zona_morta), (0, 0, 30));
         assert_eq!(parse("som=1\n").controller_icons,crate::controller_glyphs::Preference::Auto);
         assert_eq!(parse("icones_controle=corrompido\n").controller_icons,crate::controller_glyphs::Preference::Auto);
+    }
+
+    #[test]
+    fn a_escolha_que_falta_no_arquivo_nao_e_um_nao() {
+        assert!(super::tem_chave("som=1\n cartuchos_steam = 0\n", "cartuchos_steam"));
+        assert!(!super::tem_chave("som=1\n# cartuchos_steam\n", "cartuchos_steam"));
     }
 }

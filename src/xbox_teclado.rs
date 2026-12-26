@@ -123,6 +123,7 @@ fn pedido(ui: &UiState, alvo: Typing) -> &'static str {
         Typing::RecompCaminho => "Digite o caminho do arquivo ou da pasta",
         Typing::RecompBusca => "Digite o nome do port ou do jogo",
         Typing::ModsBusca => "Digite o nome do mod",
+        Typing::FichaSteam => "É o que a página do jogo vai mostrar na Steam",
         Typing::BridgeText => "O texto vai para o aplicativo aberto",
         Typing::SystemText if ui.system.ra_step == 1 => "Digite o nome da sua conta",
         _ => "Digite e confirme com o Menu",

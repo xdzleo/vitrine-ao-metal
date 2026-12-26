@@ -705,6 +705,64 @@ pub fn lista_do_repack(exe: &Path) -> Option<(u32, Vec<Linha>)> {
     Some((appid, juntar(&steam_schema(appid), &obtidas)))
 }
 
+/// Quando cada conquista foi obtida (segundos desde 1970), nos formatos que guardam a hora.
+/// Só serve junto de `obtidas_do_texto`: uma hora sozinha não diz que a conquista saiu.
+fn horas_do_texto(text: &str, format: Format) -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    let mut por = |nome: &str, hora: Option<u64>| {
+        // Antes de 2003 não havia Steam: é zero, ou lixo.
+        if let Some(h) = hora.filter(|h| (1_041_379_200..4_102_444_800).contains(h)) { out.insert(nome.to_string(), h); }
+    };
+    match format {
+        Format::Goldberg => {
+            let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+            for a in v.as_array().into_iter().flatten() { por(a["name"].as_str().unwrap_or(""), a["earned_time"].as_u64()); }
+            for (n, a) in v.as_object().into_iter().flatten() { por(n, a["earned_time"].as_u64()); }
+        }
+        Format::Default | Format::OnlineFix => {
+            for (nome, chaves) in ini(text) {
+                let hora = ["UnlockTime", "Time", "timestamp", "unlock_time"].iter().find_map(|k| chaves.get(*k)).and_then(|v| v.trim().parse().ok());
+                por(&nome, hora);
+            }
+        }
+        Format::Razor => for l in text.lines() {
+            let p: Vec<&str> = l.split(' ').collect();
+            if let [nome, "1", hora, ..] = p[..] { por(nome, hora.trim().parse().ok()); }
+        },
+        _ => {}
+    }
+    out
+}
+
+/// Uma conquista de um repack com o nome interno e a hora: (nome interno, ficha dela, obtida).
+/// Obtida `Some(0)`: saiu, e não se sabe quando.
+pub type ComHora = (String, Info, Option<u64>);
+
+/// A lista da Steam deste repack com as obtidas e a hora de cada uma, na ordem dos nomes
+/// internos (sempre a mesma, para quem compara com a leitura anterior).
+pub fn repack_com_hora(exe: &Path) -> Option<(u32, Vec<ComHora>)> {
+    let appid = appid_do_repack(exe)?;
+    let mut obtidas: HashMap<String, u64> = HashMap::new();
+    for (path, id, format) in achievement_files() {
+        if id != appid { continue; }
+        let nomes = unlocked(&path, format);
+        let horas = if nomes.is_empty() { HashMap::new() } else { std::fs::read(&path).map(|b| horas_do_texto(&String::from_utf8_lossy(&b), format)).unwrap_or_default() };
+        for n in nomes {
+            let hora = horas.get(&n).copied().unwrap_or(0);
+            let guardada = obtidas.entry(n.to_ascii_lowercase()).or_insert(hora);
+            // Dois emuladores com a mesma conquista: a primeira vez que se sabe.
+            if *guardada == 0 || (hora != 0 && hora < *guardada) { *guardada = hora; }
+        }
+    }
+    let mut lista: Vec<ComHora> = steam_schema(appid).into_iter().map(|(api, mut i)| {
+        if i.title.is_empty() { i.title = pretty(&api); }
+        let quando = obtidas.get(&api.to_ascii_lowercase()).copied();
+        (api, i, quando)
+    }).collect();
+    lista.sort_by(|a, b| a.0.cmp(&b.0));
+    Some((appid, lista))
+}
+
 /// A lista da Steam com as obtidas marcadas (ver `lista_do_repack`).
 fn juntar(esquema: &HashMap<String, Info>, obtidas: &HashSet<String>) -> Vec<Linha> {
     let mut linhas: Vec<Linha> = esquema

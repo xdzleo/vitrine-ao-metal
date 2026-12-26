@@ -4,6 +4,8 @@
 #![allow(dead_code)]
 #[path = "../deep_link.rs"]
 mod deep_link;
+#[path = "../cartuchos_abrir.rs"]
+mod cartuchos_abrir;
 #[path = "../controller_family.rs"]
 mod controller_family;
 mod controller_glyphs {
@@ -638,6 +640,37 @@ fn main() {
 }
 unsafe fn run() -> windows::core::Result<()> {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    /* JOGO ABERTO PELO ATALHO DA STEAM: só o número dele é lido, e o resto da linha não é
+     * opção. Este processo é o que a Steam vê como "o jogo", então ele espera o jogo fechar. */
+    if args.first().is_some_and(|a| a == cartuchos_abrir::OPCAO) {
+        let id = args.get(1).map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
+        if !cartuchos_abrir::id_valido(&id) { record(&root(), "atalho-recusado", std::process::id(), None); return Ok(()); }
+        let _ = cartuchos_abrir::pedir(&root(), &id);
+        record(&root(), "atalho-da-steam", std::process::id(), None);
+        let janela = || FindWindowW(windows::core::w!("vitrine"), None).ok();
+        match janela() {
+            // O Matrix aberto recebe daqui: este processo veio da Steam, que está na frente, e
+            // passa adiante o direito de vir para a frente. (Ele também vigia a pasta.)
+            Some(j) => {
+                let mut pid = 0;
+                GetWindowThreadProcessId(j, Some(&mut pid));
+                if pid != 0 { let _ = AllowSetForegroundWindow(pid); }
+                let _ = PostMessageW(j, deep_link::WM_LINK, WPARAM(0), LPARAM(0));
+            }
+            None => {
+                /* SEM O QUE A STEAM DEIXA NO AMBIENTE (o número do atalho, o overlay): o Matrix e
+                 * os jogos que ele abrir depois não são este atalho. */
+                if elevacao::elevado() || !elevacao::abrir_elevado() {
+                    let mut c = std::process::Command::new(std::env::current_exe().unwrap_or_default());
+                    for (k, _) in std::env::vars_os() { if k.to_string_lossy().to_ascii_lowercase().starts_with("steam") { c.env_remove(k); } }
+                    let _ = c.spawn();
+                }
+            }
+        }
+        // Quatro minutos para o jogo aparecer: abrir o Matrix, achar o jogo e o jogo carregar.
+        cartuchos_abrir::esperar(&root(), &id, 240, Duration::from_secs(1), || janela().is_some());
+        return Ok(());
+    }
     /* LINK DO SITE: o que vem depois de `--link` é da internet e não é opção.
      * Sem esvaziar a lista, um link forjado passaria `--recovery` ou `--`. */
     let veio_de_link = args.first().is_some_and(|a| a == deep_link::OPCAO);

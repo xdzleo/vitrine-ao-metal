@@ -193,6 +193,12 @@ unsafe fn exe_de(pid: u32) -> String {
     if ok { String::from_utf16_lossy(&caminho[..n as usize]) } else { String::new() }
 }
 
+/// O ícone do programa num quadrado RGBA (o lado e os pontos), para quem não tem outra arte.
+pub(crate) fn icone_do_programa(exe: &str) -> Option<(u32, Vec<u8>)> {
+    crate::covers::init_com();
+    unsafe { icone_de(exe) }.map(|p| (LADO as u32, p))
+}
+
 /// O ícone grande do programa, em RGBA de 128 por 128 (o lado do cache de ícones).
 /// O Shell entrega o ícone com o alfa já multiplicado: o cache guarda sem multiplicar.
 unsafe fn icone_de(exe: &str) -> Option<Vec<u8>> {

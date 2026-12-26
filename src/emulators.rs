@@ -284,6 +284,8 @@ pub(crate) fn decode(uri: &str) -> Result<Game, String> {
         .map_err(|_| "Alvo inválido")?;
     serde_json::from_slice(&bytes).map_err(|_| "Alvo de emulador inválido".into())
 }
+/// O arquivo do jogo de um alvo de emulador (o alvo é um código, não um caminho).
+pub fn rom_of(uri: &str) -> Option<PathBuf> { decode(uri).ok().map(|g| g.rom) }
 /// O console de um alvo de emulador, para escolher quem vigia as conquistas.
 pub fn system_of(uri: &str) -> Option<System> {
     decode(uri).ok().map(|g| g.system)
@@ -1215,6 +1217,9 @@ fn linha_da_conta() -> Row {
 /// Uma instalação por vez: a da tela e a de um download que terminou gravam o mesmo
 /// `emulators.json`.
 static INSTALANDO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// O emulador que abre este alvo e ainda não está pronto. `None`: pronto, ou não é de emulador.
+pub fn falta_o_emulador(alvo: &str) -> Option<System> { system_of(alvo).filter(|s| !Config::load().ready(*s)) }
 
 /// Um download terminou com uma ROM: deixa o emulador dela instalado e configurado.
 /// Devolve o recado final ("" quando a pasta não tem ROM).

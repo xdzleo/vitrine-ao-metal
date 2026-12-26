@@ -261,6 +261,47 @@ pub fn aviso(id: u32, lista: &BTreeMap<u32, Entrada>) -> Earned {
     }
 }
 
+/// O que só o Xbox tem de cada conquista, pelo número dela: a imagem e quantos por cento dos
+/// jogadores já a têm.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DoXbox { pub imagem: String, pub raridade: Option<f32> }
+
+/// A parte do Xbox, guardada por uma semana. Sem conta ou sem rede, a guardada (mesmo velha).
+/// Bloqueia: só fora da linha da tela.
+pub fn do_xbox() -> BTreeMap<u32, DoXbox> {
+    do_xbox_em(&crate::emulators::directory().join("conquistas-dados").join("xbox-gta6.json"), || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(60), crate::xbox::lista_da_conta(TITULO_XBOX)).await.ok()? })
+    })
+}
+
+fn do_xbox_em(arquivo: &Path, buscar: impl FnOnce() -> Option<Vec<crate::xbox::Achievement>>) -> BTreeMap<u32, DoXbox> {
+    let guardado: BTreeMap<u32, DoXbox> = std::fs::read(arquivo).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let novo = data_de(arquivo).and_then(|t| SystemTime::now().duration_since(t).ok()).is_some_and(|i| i < Duration::from_secs(7 * 24 * 3600));
+    if novo && !guardado.is_empty() { return guardado; }
+    let Some(lista) = buscar() else { return guardado };
+    let mut mapa: BTreeMap<u32, DoXbox> = lista.into_iter().filter(|a| a.icon_url.starts_with("http"))
+        .filter_map(|a| Some((a.id.parse().ok()?, DoXbox { imagem: a.icon_url, raridade: a.raridade }))).collect();
+    if mapa.is_empty() { return guardado; }
+    /* A ÚLTIMA (a de ter todas) é a 1000 no Xbox e a 55 na lista do mod. Sobrando uma só de cada
+     * lado, uma é a outra; com mais, não se sabe, e ficam sem. */
+    let nossas = self::lista();
+    let sem: Vec<u32> = nossas.keys().copied().filter(|n| !mapa.contains_key(n)).collect();
+    let sobra: Vec<u32> = mapa.keys().copied().filter(|n| !nossas.contains_key(n)).collect();
+    if let ([falta], [outra]) = (&sem[..], &sobra[..]) {
+        if let Some(x) = mapa.remove(outra) { mapa.insert(*falta, x); }
+    }
+    if let Some(p) = arquivo.parent() { let _ = std::fs::create_dir_all(p); }
+    let _ = std::fs::write(arquivo, serde_json::to_vec(&mapa).unwrap_or_default());
+    mapa
+}
+
+/// Todas, na ordem dos números, com a hora das obtidas (0: não se sabe).
+pub fn com_hora(arquivo: &Path) -> Vec<(u32, Entrada, Option<u64>)> {
+    let prog = progresso(&ler(arquivo).unwrap_or_default());
+    lista().into_iter().map(|(id, e)| (id, e, prog.get(&id).filter(|(pct, _)| *pct >= 100).map(|(_, q)| *q))).collect()
+}
+
 /// A lista do menu rápido: todas, com as obtidas na frente.
 pub fn linhas(arquivo: &Path) -> Vec<crate::layout::AchievementRow> {
     let texto = ler(arquivo).unwrap_or_default();
@@ -391,6 +432,45 @@ mod tests {
     use super::*;
 
     const ARQUIVO: &str = "; Local Achievements\n\n[[achievements.ini]]\nlanguage = auto\npopup = on\n\n[[achievements.txt]]\n# VODKA achievement progress, kept on this PC only: <id>\t<percent>\t<unlocked at, Unix seconds>\n1\t100\t1797754108\n13\t7\t0\n34\t40\t0\n\n[[tally.txt]]\n1\t2\t3\n";
+
+    #[test]
+    fn imagens_do_xbox_pelo_numero_e_guardadas() {
+        let dir = std::env::temp_dir().join(format!("tungsten-gta6-xbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let arq = dir.join("x.json");
+        let a = |id: &str, icon_url: &str| crate::xbox::Achievement { id: id.into(), icon_url: icon_url.into(), raridade: Some(12.5), ..Default::default() };
+        assert!(do_xbox_em(&arq, || None).is_empty(), "sem conta, nada");
+        let m = do_xbox_em(&arq, || Some(vec![a("7", "https://x/7.png"), a("8", ""), a("nove", "https://x/9.png")]));
+        assert_eq!(m, BTreeMap::from([(7, DoXbox { imagem: "https://x/7.png".into(), raridade: Some(12.5) })]));
+        assert_eq!(do_xbox_em(&arq, || panic!("a guardada é desta semana")), m);
+        let _ = std::fs::remove_file(&arq);
+        let nossas = lista();
+        let (ultima, resto) = (*nossas.keys().last().unwrap(), nossas.len() - 1);
+        let m = do_xbox_em(&arq, || Some(nossas.keys().take(resto).chain([&1000]).map(|n| a(&n.to_string(), &format!("https://x/{n}"))).collect()));
+        assert_eq!((m.len(), m[&ultima].imagem.as_str()), (nossas.len(), "https://x/1000"), "a última tem outro número no Xbox");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lista_pelo_numero_sem_progresso_na_descricao() {
+        let arq = std::env::temp_dir().join(format!("tungsten-gta6-hora-{}.txt", std::process::id()));
+        let ids: Vec<u32> = lista().into_keys().take(2).collect();
+        std::fs::write(&arq, format!("# id pct hora\n{} 100 1700000000\n{} 4 0\n", ids[0], ids[1])).unwrap();
+        let l = com_hora(&arq);
+        assert_eq!((l.len(), l[0].0, l[0].2, l[1].2), (lista().len(), ids[0], Some(1_700_000_000), None));
+        assert_eq!(l[1].1, lista()[&ids[1]]);
+        let _ = std::fs::remove_file(&arq);
+    }
+
+    /// Ao vivo, só lê: quantas das conquistas têm a imagem no Xbox.
+    #[test]
+    #[ignore = "usa a conta do Xbox guardada; só lê"]
+    fn imagens_do_xbox_de_verdade() {
+        let m = do_xbox();
+        eprintln!("{} de {} com imagem; sem: {:?}", m.len(), lista().len(), lista().keys().filter(|k| !m.contains_key(k)).collect::<Vec<_>>());
+        eprintln!("{:?}", m.iter().next());
+        assert!(!m.is_empty());
+    }
 
     #[test]
     fn le_o_progresso_do_arquivo_de_partes() {

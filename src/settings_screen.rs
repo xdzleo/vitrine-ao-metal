@@ -373,6 +373,24 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
             icon::REFRESH,
             End::Toggle(ui.quick_resume),
         ),
+        (Section::Aplicativos, 6) => (
+            "Jogos do Matrix na Steam",
+            ui.cartuchos_frases[0].as_str(),
+            icon::LIBRARY,
+            End::Toggle(ui.cartuchos_steam),
+        ),
+        (Section::Aplicativos, 7) => (
+            ui.cartuchos.nome_do_botao_do_plugin(),
+            ui.cartuchos_frases[1].as_str(),
+            icon::DOWNLOAD,
+            End::Arrow,
+        ),
+        (Section::Aplicativos, 8) => (
+            "Atualizar a Steam agora",
+            ui.cartuchos_frases[2].as_str(),
+            icon::REFRESH,
+            End::Arrow,
+        ),
         (Section::Aplicativos, _) => (
             "Assistente automático",
             "Ativar a navegação por controle ao abrir um launcher.",

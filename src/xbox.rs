@@ -1170,6 +1170,91 @@ async fn events_bundle() -> Option<Arc<xau_core::events::EventsBundle>> {
 ///
 /// UM LUGAR SÓ, PARA A ENTRADA E PARA A RENOVAÇÃO: a renovação montava um cliente
 /// sem os eventos, e depois dela nenhum jogo que só aceita telemetria destrancava mais.
+/// As conquistas de um título pela conta de PC guardada, sem abrir a sessão. SÓ LÊ. `None`: sem
+/// conta, sem rede, ou o Xbox não trouxe a lista.
+pub(crate) async fn lista_da_conta(titulo: u64) -> Option<Vec<Achievement>> {
+    let xauth = crate::xbox_windows::renovar().await.ok()??;
+    let (xauth, perfil) = validate::validate_candidates(std::iter::once(xauth), 1).await.ok()??;
+    let client = XboxClient::new(XboxClientOptions { xauth, ..Default::default() }).ok()?;
+    let r = client.get_achievements_for_title(perfil.xuid.as_deref()?, &titulo.to_string()).await.ok()?;
+    Some(do_titulo_lista(r.achievements, titulo)).filter(|l| !l.is_empty())
+}
+
+/// Como se acha o jogo no Xbox: pelo número dele, ou pelo nome.
+pub(crate) enum NoXbox { Numero(u64), Nome(String) }
+
+/// Quantos minutos a conta tem em cada um destes jogos no Xbox, na mesma ordem (0: não jogou lá,
+/// ou o jogo não existe lá). SÓ LÊ. `None`: sem conta ou sem rede. Bloqueia.
+pub(crate) fn minutos_da_conta(jogos: &[NoXbox]) -> Option<Vec<u32>> {
+    if jogos.is_empty() || !crate::xbox_windows::tem_conta() { return None; }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        let xauth = crate::xbox_windows::renovar().await.ok()??;
+        let (xauth, perfil) = validate::validate_candidates(std::iter::once(xauth), 1).await.ok()??;
+        let client = XboxClient::new(XboxClientOptions { xauth, ..Default::default() }).ok()?;
+        let mut titulos = Vec::with_capacity(jogos.len());
+        for j in jogos {
+            titulos.push(match j { NoXbox::Numero(n) => *n, NoXbox::Nome(n) => resolve_title(n).await.unwrap_or(0) }.to_string());
+        }
+        let mut ids: Vec<String> = titulos.iter().filter(|t| *t != "0").cloned().collect();
+        ids.sort();
+        ids.dedup();
+        let mapa = if ids.is_empty() { Default::default() } else { client.get_minutes_played_map(perfil.xuid.as_deref()?, &ids, None).await.ok()? };
+        Some(titulos.iter().map(|t| mapa.get(t).map_or(0, |m| (*m).clamp(0, u32::MAX as i64) as u32)).collect())
+    }).await.ok()? })
+}
+
+/// Uma conquista da lista de um jogo de Xbox 360: nome, descrição, se é secreta, a imagem e
+/// quantos por cento dos jogadores a têm.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Do360 { pub numero: u64, pub nome: String, pub descricao: String, pub secreta: bool, pub imagem: String, pub raridade: Option<f32> }
+
+/// A lista oficial de um jogo de Xbox 360, pelo número que está no próprio arquivo do jogo. SÓ LÊ.
+/// `None`: sem conta ou sem rede. Bloqueia.
+pub(crate) fn lista_do_360(titulo: u32) -> Option<Vec<Do360>> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        let xauth = crate::xbox_windows::renovar().await.ok()??;
+        let (xauth, perfil) = validate::validate_candidates(std::iter::once(xauth), 1).await.ok()??;
+        let url = xau_core::xbox::constants::query_achievements_360_url(perfil.xuid.as_deref()?, &titulo.to_string());
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().ok()?;
+        let r = http.get(url).header("authorization", xauth).header("x-xbl-contract-version", "3").header("accept-language", "pt-BR").send().await.ok()?;
+        Some(ler_360(titulo, &r.error_for_status().ok()?.json::<serde_json::Value>().await.ok()?))
+    }).await.ok()? })
+}
+
+/// A imagem de cada uma fica num endereço feito do número do jogo e do da imagem, em hexadecimal.
+fn ler_360(titulo: u32, v: &serde_json::Value) -> Vec<Do360> {
+    v["achievements"].as_array().into_iter().flatten().filter_map(|a| {
+        let texto = |k: &str| a[k].as_str().unwrap_or("").trim().to_string();
+        let descricao = Some(texto("lockedDescription")).filter(|d| !d.is_empty()).unwrap_or_else(|| texto("description"));
+        Some(Do360 {
+            numero: a["id"].as_u64()?, nome: Some(texto("name")).filter(|n| !n.is_empty())?, descricao, secreta: a["isSecret"] == true,
+            imagem: a["imageId"].as_u64().filter(|i| *i != 0).map(|i| format!("https://image-ssl.xboxlive.com/global/t.{titulo:08x}/ach/0/{i:x}")).unwrap_or_default(),
+            raridade: a["rarity"]["currentPercentage"].as_f64().map(|p| p as f32),
+        })
+    }).collect()
+}
+
+/// As imagens que o Xbox tem para as conquistas deste jogo que vieram SEM IMAGEM, na ordem de
+/// `nomes` (o nome em português e o em inglês; vazio: não se sabe). Bloqueia e só lê.
+pub(crate) fn imagens_para(jogo: &str, nomes: &[(String, String)]) -> Vec<Option<String>> {
+    let lista = tokio::runtime::Builder::new_current_thread().enable_all().build().ok().and_then(|rt| rt.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(90), async { lista_da_conta(resolve_title(jogo).await.filter(|t| *t != 0)?).await }).await.ok()?
+    }));
+    casar_imagens(&lista.unwrap_or_default(), nomes)
+}
+
+/// Nome por nome, e só se as listas são do MESMO JOGO (a regra de `conquistas_batem`: um terço
+/// da menor). Nome repetido no Xbox não diz qual é, e fica sem.
+fn casar_imagens(xbox: &[Achievement], nomes: &[(String, String)]) -> Vec<Option<String>> {
+    let por_nome = unique_achievement_names(xbox);
+    let pares: Vec<Option<&Achievement>> = nomes.iter().map(|(pt, en)| achar_no_xbox(&por_nome, pt, Some(en))).collect();
+    let menor = xbox.len().min(nomes.len());
+    if menor == 0 || pares.iter().flatten().count() * 3 < menor { return vec![None; nomes.len()]; }
+    pares.into_iter().map(|a| a.map(|a| a.icon_url.clone()).filter(|u| u.starts_with("http"))).collect()
+}
+
 async fn cliente_da_sessao(xauth: String) -> Result<(XboxClient, Option<usize>), xau_core::Error> {
     let events_bundle = events_bundle().await;
     let events_token = match crate::xbox_windows::token_de_eventos(&xauth).await {
@@ -2631,6 +2716,42 @@ fn unique_achievement_names(list: &[Achievement]) -> std::collections::HashMap<S
 #[cfg(test)]
 mod bridge_regressions {
     use super::*;
+
+    #[test]
+    fn lista_do_360_com_a_imagem_de_cada_uma() {
+        let v = serde_json::json!({ "achievements": [
+            { "id": 9, "titleId": 1313671254, "name": "Vitória", "description": "Você venceu.", "lockedDescription": "Vença.", "isSecret": false, "imageId": 26, "rarity": { "currentPercentage": 41.5 } },
+            { "id": 10, "name": "", "imageId": 3 }, { "id": 11, "name": "Sem imagem", "description": "D", "isSecret": true }] });
+        let l = ler_360(0x4E4D_0856, &v);
+        assert_eq!(l.len(), 2);
+        assert_eq!((l[0].numero, l[0].descricao.as_str(), l[0].imagem.as_str(), l[0].raridade), (9, "Vença.", "https://image-ssl.xboxlive.com/global/t.4e4d0856/ach/0/1a", Some(41.5)));
+        assert_eq!((l[1].descricao.as_str(), l[1].secreta, l[1].imagem.as_str()), ("D", true, ""));
+        assert!(ler_360(1, &serde_json::json!({})).is_empty());
+    }
+
+    /// `VITRINE_360=4E4D0856`: ao vivo, só lê.
+    #[test]
+    #[ignore = "usa a conta do Xbox guardada; só lê"]
+    fn lista_do_360_de_verdade() {
+        let n = u32::from_str_radix(&std::env::var("VITRINE_360").unwrap(), 16).unwrap();
+        let l = lista_do_360(n).expect("sem resposta");
+        eprintln!("{} conquistas, {} com imagem", l.len(), l.iter().filter(|a| !a.imagem.is_empty()).count());
+        for a in l.iter().take(3) { eprintln!("{a:?}"); }
+    }
+
+    #[test]
+    fn imagem_do_xbox_so_do_mesmo_jogo_e_do_mesmo_nome() {
+        let a = |id: &str, name: &str| Achievement { id: id.into(), name: name.into(), icon_url: format!("https://x/{id}.png"), ..Default::default() };
+        let n = |pt: &str, en: &str| (pt.to_string(), en.to_string());
+        let xbox = [a("1", "Primeiro Sangue"), a("2", "The End"), a("3", "Repetida"), a("4", "Repetida")];
+        let r = casar_imagens(&xbox, &[n("Primeiro sangue!", ""), n("O fim", "The End"), n("Repetida", ""), n("Outra", "")]);
+        assert_eq!(r, [Some("https://x/1.png".into()), Some("https://x/2.png".into()), None, None]);
+        // Um nome comum em listas grandes não faz delas o mesmo jogo.
+        let outro: Vec<_> = (0..9).map(|k| n(&format!("Coisa {k}"), "")).chain([n("Primeiro Sangue", "")]).collect();
+        let grande: Vec<_> = (0..9).map(|k| a(&format!("{}", k + 10), &format!("Feito {k}"))).chain([a("1", "Primeiro Sangue")]).collect();
+        assert!(casar_imagens(&grande, &outro).iter().all(Option::is_none));
+        assert_eq!(casar_imagens(&[], &[n("A", "")]), [None]);
+    }
 
     /// O 403 é da conta, o 401 é do token, e o resto passa.
     #[test]
