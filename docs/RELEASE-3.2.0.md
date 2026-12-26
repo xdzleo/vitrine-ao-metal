@@ -37,7 +37,7 @@
 
 - Ao abrir outro jogo, o anterior vai para o SSD (a RAM e a memória da placa) e depois volta de onde parou. A
   lista dos guardados fica no menu rápido.
-- **Vem ligado.** Para desligar: Configurações > Aplicativos e launchers > Quick resume.
+- **Vem ligado.** Para desligar: Configurações > Aplicativos > Quick resume.
 - Só em placa NVIDIA, jogo de 64 bits, sem proteção contra trapaça, que não seja online e aberto pelo Matrix.
 
 ## No celular
@@ -51,8 +51,8 @@
 
 - **Barra de tarefas do Windows:** a peça do Matrix que a esconde agora sai da memória quando termina. Antes as
   cópias se acumulavam no Explorer, e a barra podia continuar escondida.
-- **Aviso do Firewall:** o cartão "permitir ou bloquear" vem desligado. Quem quiser liga de volta em
-  Configurações.
+- **Aviso do Firewall:** o cartão "permitir ou bloquear" não aparece mais. Com o Matrix aberto, um programa
+  novo que pede para receber conexões fica bloqueado, sem nada na tela.
 
 ## O que saber
 
@@ -62,8 +62,8 @@
 - **Desligar o PC fecha os jogos guardados.** Pelo Matrix, você é avisado antes.
 - **As telas novas, a página do celular com o Matrix aberto e a correção da barra** passaram nos testes
   automáticos, mas ainda não foram usadas no dia a dia.
-- **Sem o cartão do Firewall**, o Matrix não pergunta mais quando um jogo pede para receber conexões. Se não der
-  para criar sala ou receber amigos num jogo, libere-o no Firewall do Windows.
+- **Se não der para criar sala ou receber amigos num jogo novo**, libere-o no Firewall do Windows. Para o Matrix
+  voltar a perguntar, ponha `avisos_firewall=1` em `%LOCALAPPDATA%\Vitrine\preferencias.txt`.
 
 ## Créditos
 
