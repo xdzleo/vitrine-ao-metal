@@ -31,10 +31,10 @@
 
 Sem Electron, sem navegador desenhando a tela, sem motor de jogo por baixo. Só Win32, DirectX 12 e muito cuidado.
 
-![133 MB de memória, 0,099 ms por quadro, 1 chamada de desenho, 225 ms para abrir, 2 ms de resposta, menos de 2% de um núcleo parado, 97 ms para 1.009 capas, 2,6 ms para achar 51 jogos](docs/img/numeros.png)
+![133 MB de memória, 0,099 ms por quadro, 1 chamada de desenho, 4 vezes menos memória de vídeo por capa, 2 ms de resposta, menos de 2% de um núcleo parado, 97 ms para 1.009 capas, 1.383 testes automáticos](docs/img/numeros.png)
 
-<sub>📏 Medido, não estimado, em versões anteriores, numa RTX 5090 com Ryzen 9800X3D. Memória, quadro e abertura são de medições
-diferentes; as capas são com o cache do Windows quente (a frio, 131 ms). No seu PC os números mudam.
+<sub>📏 Medido, não estimado, em versões anteriores, numa RTX 5090 com Ryzen 9800X3D. As medidas são
+de momentos diferentes; as capas são com o cache do Windows quente (a frio, 131 ms). No seu PC os números mudam.
 <a href="docs/DESENVOLVIMENTO.md">Como foi medido</a>.</sub>
 
 ## 🎮 Tudo num lugar só
