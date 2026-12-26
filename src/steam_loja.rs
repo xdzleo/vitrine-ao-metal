@@ -748,9 +748,10 @@ fn acompanhar(appid: u32, steam: &str, aux: Option<&std::path::Path>, r: &Compar
     let (mut chamado, mut quedas) = (false, 0u32);
     loop {
         // O pausado não precisa de um auxiliar aberto: o manifesto diz quando ele sai da pausa.
-        let ouvinte = aux.filter(|_| steam_aberta() && (chamado || !manifesto(appid).is_some_and(|m| m.pausado())))
-            .and_then(|aux| ouvir(appid, steam, aux));
-        let tentou = ouvinte.is_some();
+        let tentar = aux.filter(|_| steam_aberta() && (chamado || !manifesto(appid).is_some_and(|m| m.pausado())));
+        // Conta como tentativa mesmo sem abrir: senão ele era pedido a cada 3 s, sem a linha andar.
+        let tentou = tentar.is_some();
+        let ouvinte = tentar.and_then(|aux| ouvir(appid, steam, aux));
         let (mut voltas, mut parado) = (0u32, 0u32);
         if let Some(ouvinte) = ouvinte {
             // A Steam atualiza os bytes aos saltos: a velocidade é medida nos últimos
