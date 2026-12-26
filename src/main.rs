@@ -35,6 +35,7 @@ mod instalado_onde;
 mod barra_tarefas;
 mod foco_trava;
 mod saida_da_pessoa;
+mod pergunta_steam;
 mod barra_console;
 mod encaixe;
 mod memoria_telas;
@@ -3681,6 +3682,8 @@ unsafe fn run() -> windows::core::Result<()> {
     // A arte do jogo em tela cheia, do clique até a janela dele aparecer.
     let mut abrindo: Option<tela_abrindo::Abrindo> = None;
     let mut abrindo_em = Instant::now();
+    // A Steam parou para perguntar alguma coisa antes de abrir o jogo (ver `pergunta_steam`).
+    let mut pergunta: Option<pergunta_steam::Vigia> = None;
     // O jogo aberto indo para o SSD antes de o outro abrir (ver `retomar`): o que a tela diz.
     let mut guardando = String::new();
     let mut ultimo_botao = Instant::now();
@@ -6318,6 +6321,18 @@ unsafe fn run() -> windows::core::Result<()> {
                 resume_auto=true;resume_tentativas=0;
                 sessions.send(game_session::Command::Resume);
             }
+        }
+        /* A STEAM PAROU E PERGUNTOU, NUMA JANELA ATRÁS DO "ABRINDO": ela vem para a frente, com o
+         * controle de mouse. Sem isso a espera não acabava nunca. */
+        match abrindo.as_ref().filter(|a|a.appid!=0&&a.abriu.is_none()&&active_game.is_none()&&!background_test) {
+            Some(a)=>{
+                if !pergunta.as_ref().is_some_and(|p|p.e_de(a.appid)) { pergunta=installed::steam_root().map(|r|pergunta_steam::Vigia::novo(a.appid,&a.nome,&r)); }
+                if let Some(janela)=pergunta.as_mut().filter(|_|launcher_stage.is_none()&&ui.screen!=layout::Screen::UiBridge).and_then(|p|p.janela()) {
+                    if diag(){eprintln!("diag steam: ela espera uma resposta em {:?}",janela.title);}
+                    bridge.send(ui_bridge::Command::Present(janela));dirty=true;
+                }
+            }
+            None=>pergunta=None,
         }
         /* O ACERTO QUE FICOU PARA DEPOIS. A TV desligada no meio do jogo deixava a janela da
          * Tungsten do tamanho dela para sempre: o aviso do Windows vem uma vez só, e ao fechar o
@@ -12323,7 +12338,9 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         if easyfps_preview { easyfps::draw(&mut quads,&atlas,&fonts,&ui.easyfps,notification_scale); }
         if let Some(a) = abrindo.as_ref().filter(|_| abrindo_a_vista) {
-            let recado = if save_pendente.is_some() { ui.status.as_str() } else { guardando.as_str() };
+            let recado = if save_pendente.is_some() { ui.status.as_str() }
+                else if pergunta.as_ref().is_some_and(|p| p.perguntando()) { "A Steam está esperando uma resposta sua na janela dela." }
+                else { guardando.as_str() };
             tela_abrindo::desenhar(a, &mut quads, &atlas, &fonts, &ui, width as f32, height as f32, recado);
         }
         if abertura.ativa() {
