@@ -1,7 +1,8 @@
 # Matrix 3.2.0 — torrent mais rápido, vários jogos baixando juntos, o PC pelo celular e o quick resume (experimental)
 
-> Atualize pelo menu (a partir da 1.10.0) ou instale o Setup por cima: contas, jogos, capas e ajustes
-> continuam onde estavam.
+> **Desta vez, instale pelo Setup, por cima da versão que você tem.** O repositório mudou de nome, e as versões
+> até a 3.1 não encontram a atualização pelo menu. A partir da 3.2, o menu volta a funcionar. Contas, jogos, capas
+> e ajustes continuam onde estavam.
 
 **Os destaques**
 

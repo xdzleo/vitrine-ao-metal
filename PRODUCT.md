@@ -22,7 +22,7 @@ Continuar o último jogo. Achar um jogo na biblioteca. Baixar e acompanhar. Ajus
 
 ## Compromissos da marca
 Nome: Matrix. Símbolo: um M de treze células acesas numa grade de cinco por cinco, verde sobre preto.
-O nome interno (pasta de dados, executáveis, repositório) continua Vitrine.
+O nome interno (pasta de dados e executáveis) continua Vitrine.
 
 ## Limites
 - Um desenho por quadro (uma chamada só no DirectX 12), sem desfoque de tela inteira e sem animação parada.
